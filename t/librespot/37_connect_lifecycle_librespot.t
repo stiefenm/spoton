@@ -160,6 +160,7 @@ my ($on_pause_block_03) = $connect =~ /(sub _onPause \{.*?\nsub )/s;
     sub control {
         my ($self, $verb, %args) = @_;
         push @{ $self->{calls} }, [ $verb, {%args} ];
+        $self->{onControl}->($verb) if ref $self->{onControl} eq 'CODE';    # the D-16 cases: state at call time
         return exists $self->{outcome}{$verb} ? $self->{outcome}{$verb} : 'ok';
     }
     sub notify {
@@ -256,7 +257,9 @@ $INC{'Plugins/SpotOn/Soloist/Control.pm'}       = __FILE__;
 }
 
 my %role_src;
-for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers)) {
+# _songIsLiveConnect: _onPause calls it inside the connectClaimGate chain (the D-16 cases below
+# run that chain with gate => 1; without the real sub they would die instead of classifying).
+for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _songIsLiveConnect)) {
     ($role_src{$name}) = $connect =~ /(sub \Q$name\E \{.*?\n\})\n/s;
 }
 my $role_compiled = !grep { !defined } values %role_src;
@@ -272,6 +275,9 @@ $role_compiled &&= eval(
     . "my %_claim;\n"
     . "my %_hold;\n"                                # 90.2-01 (_onPlaylistJump, _onLmsStop)
     . "sub isSpotifyConnect { return \$SPOTIFY_CONNECT; }\n"
+    # test-only view on the harness's own %_claim (the D-16 cases: is the claim released or kept)
+    . "sub _t_claim_only { %_claim = (); \$_claim{ \$_[0] } = 1 if defined \$_[0]; return; }\n"
+    . "sub _t_claim_has  { return exists \$_claim{ \$_[0] } ? 1 : 0; }\n"
     . "sub _holdCancel { return; }\n"
     . "sub _holdJumpLanded { return undef; }\n"
     . "sub _holdAdvancedPlaying { return 0; }\n"    # 90.2 review R2 CR-01 (_onLmsStop)
@@ -319,6 +325,133 @@ if ($role_compiled) {
     my $r = role_run(Test::RoleMock->new(mode => 'browse'), '_onLmsStop');
     is_deeply($r->{calls}, [ [ 'pause', { isStop => 1, source => 'lms_stop' } ] ],
         "90.2-review3: _onLmsStop runs in this harness (browse stop -> control('pause', isStop => 1))");
+}
+
+
+# ------------------------------------------------------------
+# debug claim-lms-c2-fail (2026-12-01): an LMS `playlist clear` on a live,
+# PLAYING librespot Connect session.
+#
+# `playlist clear` stops the controller (which queues the `playlist stop`
+# notification) and THEN empties the song queue (Slim::Player::Playlist
+# stopAndClear -> StreamingController resetSongqueue). When _onPause handles
+# the notification, playingSong() is undef, so the D-16 stale-claim guard
+# finds no live connect song and reads the session it was playing a moment
+# ago as a stale claim. It released the claim and told the daemon nothing:
+# a playing daemon without a claim. Such a daemon answers the next play tap
+# in the app with `change` only (dropped by the connect-guard), never with
+# `resume` (the helper sends it only after a Paused event), and LMS stays on
+# stop. Rig run 95-07-sc4-gh202-claim-lms-judged-1-261130-2250, check C2.
+#
+# The rule that tells the two apart is the one _onLmsStop and
+# Control::requestPause already use (WR-08): LMS's playmode when the
+# notification is delivered. `play` = something else is starting (the
+# Browse `playlist play` D-16 was written for): silent release, as before.
+# Any other playmode on a stop, with the session not known to be paused:
+# the user stopped a live session, so the daemon is paused first and the
+# claim released afterwards.
+#
+# L1 is the defect (RED before the fix). C0 is its control: the same
+# assertion on the unfixed code path for a plain stop, where the queue
+# still holds the live connect song (the assertion can pass). N1-N5 keep
+# the fix from over-reaching; each one is the target of one mutant.
+# ------------------------------------------------------------
+{
+    package Test::LiveSong37;
+    sub new        { return bless { url => $_[1] }, $_[0]; }
+    sub track      { return $_[0]; }
+    sub url        { return $_[0]->{url}; }
+    sub streamUrl  { return $_[0]->{url}; }
+    sub pluginData { return { live => 1 }; }
+
+    package Test::LiveClient37;
+    our @ISA = ('Test::JumpClient');
+    sub playingSong { return $_[0]->{song}; }
+}
+if ($role_compiled) {
+    require Time::HiRes;
+    my $PAUSE_STOP = [ [ 'pause', { isStop => 1, source => 'lms_stop' } ] ];
+
+    # One _onPause call on a player that holds the Connect claim (librespot role, gate => 1).
+    # Defaults = the run-1 shape: queue reset (playingSong undef), start 36 s ago (past the
+    # 12 s grace), no pendingConnect, session not paused, LMS playmode stop, `playlist stop`.
+    my $d16 = sub {
+        my (%a) = @_;
+        role_reset();
+        Test::RoleHarness::_t_claim_only($MAC37);
+        $Test::RoleHarness::SPOTIFY_CONNECT = 1;
+        local $Slim::Player::Source::PLAYMODE = exists $a{playmode} ? $a{playmode} : 'stop';
+        my $c = $a{client} || Test::JumpClient->new($MAC37);
+        $c->pluginData(connectStartTime     => Time::HiRes::time() - (exists $a{startAge} ? $a{startAge} : 36));
+        $c->pluginData(connectSessionPaused => $a{sessionPaused} ? 1 : 0);
+        $c->pluginData(pendingConnect       => 1) if $a{pending};
+        my @claimAtCall;
+        my $role = role_run(Test::RoleMock->new(gate => 1, onControl => sub { push @claimAtCall, Test::RoleHarness::_t_claim_has($MAC37); }),
+            '_onPause', client => $c, cmd => ($a{cmd} || [ 'playlist', 'stop' ]), params => ($a{params} || {}));
+        return {
+            calls   => $role->{calls},
+            claimAtCall => [@claimAtCall],
+            claim   => Test::RoleHarness::_t_claim_has($MAC37),
+            pending => $c->pluginData('pendingConnect'),
+            silent  => scalar(grep { /D-16: stale Connect claim .* NOT forwarding pause to daemon/ } @Test::RoleLog::INFO),
+            forward => scalar(grep { /D-16: .* forwarding pause to daemon/ && !/NOT forwarding/ } @Test::RoleLog::INFO),
+        };
+    };
+
+    # C0 (control, green before and after): a plain stop keeps the live connect song in the
+    # queue, the guard classifies it live and the unchanged tail forwards the pause.
+    my $live = Test::LiveClient37->new($MAC37);
+    $live->{song} = Test::LiveSong37->new('spoton://connect-1796075471620');
+    my $c0 = $d16->(client => $live);
+    is_deeply($c0->{calls}, $PAUSE_STOP,
+        "claim-lms C0 (control): a plain stop on the live connect song forwards one pause to the daemon");
+    is($c0->{claim}, 1, "claim-lms C0 (control): and keeps the claim (no D-16 release on a live connect song)");
+
+    # L1 (the defect): the same stop after `playlist clear` emptied the queue.
+    my $l1 = $d16->();
+    is_deeply($l1->{calls}, $PAUSE_STOP,
+        "claim-lms L1: playlist clear on a live, PLAYING Connect session (queue reset, playmode stop, session not paused) forwards exactly one pause to the daemon");
+    is($l1->{claim}, 0, "claim-lms L1: and the claim is released afterwards, as before");
+    is_deeply($l1->{claimAtCall}, [1],
+        "claim-lms L1: the pause is issued while the claim is still held (forward first, release second - the role samples the claim when a command is issued)");
+    is($l1->{pending}, 0, "claim-lms L1: pendingConnect is cleared with the release, as before");
+    is("silent=$l1->{silent} forward=$l1->{forward}", 'silent=0 forward=1',
+        "claim-lms L1: the log names the forward and no longer says NOT forwarding");
+
+    # N1: playmode `play` at delivery = something else is starting (Browse `playlist play`
+    # stops the previous item internally). The silent release D-16 was written for.
+    my $n1 = $d16->(playmode => 'play');
+    is_deeply($n1->{calls}, [], "claim-lms N1: playmode play at delivery - no control call (a Browse start must not pause the daemon)");
+    is("claim=$n1->{claim} silent=$n1->{silent} forward=$n1->{forward}", 'claim=0 silent=1 forward=0',
+        "claim-lms N1: playmode play - the stale claim is released silently, as before");
+
+    # N2: the session is already known to be paused (the rig row's planned state: the app
+    # pause arrived, the daemon's stop event set connectSessionPaused). Nothing to pause.
+    my $n2 = $d16->(sessionPaused => 1);
+    is_deeply($n2->{calls}, [], "claim-lms N2: session already paused - no control call");
+    is("claim=$n2->{claim} silent=$n2->{silent} forward=$n2->{forward}", 'claim=0 silent=1 forward=0',
+        "claim-lms N2: session already paused - silent release, as before");
+
+    # N3: pendingConnect protects the start window (the claim exists before the connect song
+    # does). No release; the stop takes the unchanged tail (one pause, claim kept).
+    my $n3 = $d16->(pending => 1);
+    is("claim=$n3->{claim} pending=$n3->{pending} silent=$n3->{silent} forward=$n3->{forward}", 'claim=1 pending=1 silent=0 forward=0',
+        "claim-lms N3: pendingConnect set - no D-16 release, the claim and the mark stay");
+    is_deeply($n3->{calls}, $PAUSE_STOP, "claim-lms N3: pendingConnect set - one pause through the unchanged tail, not two");
+
+    # N4: inside the start grace (1 s after the Connect start): the stop is the echo of
+    # SpotOn's own `playlist play`. No release and nothing forwarded.
+    my $n4 = $d16->(startAge => 1);
+    is_deeply($n4->{calls}, [], "claim-lms N4: inside the start grace - no control call");
+    is("claim=$n4->{claim} silent=$n4->{silent} forward=$n4->{forward}", 'claim=1 silent=0 forward=0',
+        "claim-lms N4: inside the start grace - no D-16 release");
+
+    # N5: the forward is labelled as a stop (isStop => 1, source lms_stop), so it is sent for
+    # a stop only. An LMS pause that reaches the guard keeps the silent release.
+    my $n5 = $d16->(cmd => [ 'playlist', 'pause' ], params => { _newvalue => 1 }, playmode => 'pause');
+    is_deeply($n5->{calls}, [], "claim-lms N5: an LMS pause (not a stop) in the D-16 branch - no control call");
+    is("claim=$n5->{claim} silent=$n5->{silent} forward=$n5->{forward}", 'claim=0 silent=1 forward=0',
+        "claim-lms N5: an LMS pause in the D-16 branch - silent release, as before");
 }
 
 

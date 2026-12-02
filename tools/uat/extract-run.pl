@@ -891,6 +891,38 @@ my @DMN_CATS = (
     # of the literals the pattern matches.
     { name => 'Daemon-Log: phase-92 helper markers (lost session end, start that never got Playing, dropped expiry; helper 4.1.0)',
       pat  => qr/stop inactive marked lost|paused start: no Playing within|paused start expiry dropped/, count => 1 },
+    # 95-02 (D-04, GH #236): the helper's serial evidence of a /stream relay opening, three INFO lines (`[spoton/unified]`, message
+    # text only): `/stream: first audio page after relay start relay_gen=.. serial=.. granule=.. source=kept|live s0=..
+    # get_mono_ms=.. start_mono_ms=.. mono_ms=..` (the serial of the first audio page the relay served), `/stream: relay left
+    # start serial relay_gen=.. from=.. to=.. s0_audio_pages=.. s0_granule_span=.. mono_ms=..` (the width of the old-track window)
+    # and `/control/next|prev: skip received mono_ms=.. sink_serial=.. dispatched=.. status=..`. mono_ms is ONE process-wide
+    # monotonic clock in all three, so the order of the GET and the POST inside one second is readable although the unified log
+    # stamps whole seconds. Reading rule: from=<start serial> with s0_audio_pages > 0 and a first-audio serial equal to s0 is the
+    # old track served at the start of the new stream; a first-audio serial different from s0 is a clean opening. Before this entry
+    # the lines were only counted, never printed (rule 4). The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: phase-95 D-04 serial evidence (opening page per relay, exit from the opening serial, skip receipt; helper)',
+      pat  => qr/\[spoton\/unified\] \/stream: first audio page after relay start |\[spoton\/unified\] \/stream: relay left start serial |\[spoton\/unified\] \/control\/(?:next|prev): skip received /, count => 1 },
+    # 95-02 (D-04, GH #236): the lines that open a /stream relay, the context of the D-04 lines above. Message text only:
+    # `[spoton/unified] /stream: GET request received` (DEBUG, the request), `/stream: relay starting, drained <n> stale chunks[,
+    # kept <n> audio chunks]` (DEBUG, the backlog the relay took over), `[spoton/unified] OGG serial change: <a> -> <b>` (INFO, the
+    # sink moved to a new stream; the pattern stops before the dash of the source text) and `[spoton] /stream relay start <dash>
+    # resyncing LMS position to <s>s (GH #128)` (INFO, spoton::connect, the position notice pushed to LMS). The unified log
+    # stamps whole seconds, so the order of these lines inside one second is the file order, not a time order. Before this entry
+    # the lines were only counted, never printed (rule 4). The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: phase-95 stream opening anatomy (request, backlog drain, serial switch, position resync; helper)',
+      pat  => qr/\[spoton\/unified\] \/stream: GET request received|\[spoton\/unified\] \/stream: relay starting, drained |\[spoton\/unified\] OGG serial change: \d+ -> \d+|\[spoton\] \/stream relay start \S+ resyncing LMS position/, count => 1 },
+    # 95-04 (D-95-03, CONN-03, GH #236): the helper's old-serial drop after a skip-driven relay start, four INFO lines
+    # (`[spoton/unified]`, message text only): `/control/next|prev: skip mark armed gen=.. s0=.. ttl_ms=3000` (a next/prev that
+    # reached a live Spirc left the mark), `/stream: skip filter armed relay_gen=.. gen=.. s0=.. at=start|loop` (the relay now drops
+    # the pages of serial s0; at=loop is the GET-before-POST order), `/stream: skip filter disarmed relay_gen=.. gen=..
+    # reason=new_serial|expired dropped_pages=.. after_ms=..` (the drop ended) and `/stream: relay start without position resync
+    # relay_gen=.. reason=skip gen=..` (no GH #128 resync for a start inside a mark). Reading rule: reason=new_serial is the
+    # normal end (the new serial's first page arrived; dropped_pages is how many old pages were held back); reason=expired on a
+    # REAL skip means the 3000 ms mark was shorter than the load and goes to the 95-07 report, never silently widened. The texts
+    # are pinned by the test skip95_log_lines_are_pinned in librespot-spoton/src/unified.rs. Before this entry the lines were only
+    # counted, never printed (rule 4). The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: phase-95 CONN-03 old-serial drop (mark, drop state, resync suppression; helper)',
+      pat  => qr/\[spoton\/unified\] \/control\/(?:next|prev): skip mark armed |\[spoton\/unified\] \/stream: skip filter armed |\[spoton\/unified\] \/stream: skip filter disarmed |\[spoton\/unified\] \/stream: relay start without position resync /, count => 1 },
 );
 
 # Rauschkategorien des Daemon-Logs: eigene Behandlung, aber sie zaehlen als

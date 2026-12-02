@@ -507,6 +507,19 @@ my %handled = map { $_ => 1 } (($ce // '') =~ /\$cmd eq '([a-z_]+)'/g);
 is_deeply([ sort keys %handled ], \@SEVEN, '_connectEvent dispatches exactly the seven spottyconnect verbs');
 
 
+# 94-01 (CONN-01): the core half of the lazy-daemon role seam. The values of the hook live in
+# t/soloist/57 (1) and t/librespot/57 (0); here the CORE side is pinned from the core's own file
+# (DaemonManager.pm is core, not a backend file): it asks the role hook, and no _lazy* sub names
+# a Soloist module, so the CI amputation legs can delete either backend and still load the core.
+{
+    my $dm_src = slurp("$project_dir/Plugins/SpotOn/Unified/DaemonManager.pm");
+    my $hooks  = () = $dm_src =~ /lazyWhenConnectOff/g;
+    cmp_ok($hooks, '>=', 1, '94-01: DaemonManager asks the role hook lazyWhenConnectOff');
+    my $lazy_body = join "\n", ($dm_src =~ /(sub _lazy\w+ \{.*?\n\})\n/gs);
+    ok(length($lazy_body), '94-01: the _lazy* subs of the core are present');
+    unlike($lazy_body, qr/Backend::Soloist|SoloistDaemon|Plugins::SpotOn::Soloist/, '94-01: no _lazy* sub names a Soloist module');
+}
+
 # 90.1-02 T2 (D-01, D-03): the source checks of the claimPerAccount capability and of the state() key
 # set live in t/soloist/57_backend_role_soloist.t and t/librespot/57_backend_role_librespot.t. t/core
 # reads no backend file: each CI amputation leg deletes one of them and runs t/core.

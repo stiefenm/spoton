@@ -891,6 +891,17 @@ sub accountIdForHelper {
 }
 sub authHealthListsPlayers { return 0; }
 
+# lazyWhenConnectOff($class) -> 0
+# 94-01 (CONN-01): librespot is never lazy. Its daemon IS the Connect receiver and the
+# Browse stream source for every player; the core asks this hook before it skips a
+# start or stops an idle daemon (DaemonManager::_lazyApplies).
+sub lazyWhenConnectOff { return 0; }
+
+# canStartNow($class) -> 1
+# 94 review WR-04: the pure "could a daemon start on demand" read of the core's
+# lazyIdleFor. librespot is never lazy, so the answer only matters for symmetry.
+sub canStartNow { return 1; }
+
 # quality / qualityInfo -- the Spotify streaming-quality control (D-17) is a
 # Soloist feature; librespot has none.
 sub quality     { return 'unsupported'; }

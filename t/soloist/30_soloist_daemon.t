@@ -683,25 +683,153 @@ END
     is($daemon->_control, undef, "stop() clears _control");
 }
 
-# Test 4: _pollWsPort ignores a port file with mtime older than _spawnTime
-# (stale-file guard stays WS-only).
+# Test 4 (GH #244, replaces the former mtime-vs-_spawnTime rule): the
+# stale-file guard is an IDENTITY check. start() records the identity of a
+# ws.port that survived its pre-spawn unlink (_staleWsPortSig); exactly that
+# file is refused, and the daemon's own replacement of it is accepted.
 {
+    require Plugins::SpotOn::Unified::WsPortFile;
     my $daemon = bless [], 'Plugins::SpotOn::Unified::SoloistDaemon';
     $daemon->mac('aa:bb:cc:dd:ee:14');
     $daemon->_proc(Test::FakeDaemonProc->new(1));
     $daemon->_wsPortPollAttempts(0);
-    $daemon->_spawnTime(time() + 60);    # spawnTime "in the future" vs. the file's mtime below
+    $daemon->_spawnTime(time());
 
     my $dataDir    = tempdir(CLEANUP => 1);
     my $wsPortFile = catfile($dataDir, 'ws.port');
     open(my $wfh, '>', $wsPortFile) or die $!;
     print $wfh "9999\n";
-    close($wfh);    # mtime is "now" -- strictly before _spawnTime -- stale
+    close($wfh);
+    my (undef, $staleId) = Plugins::SpotOn::Unified::WsPortFile::readPort($wsPortFile);
+    $daemon->_staleWsPortSig($staleId);
 
     Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon, $dataDir);
-
     is($daemon->_wsPort, undef,
-        "CR-S3: _pollWsPort ignores a port file with mtime older than _spawnTime (stale-file guard stays WS-only)");
+        "#244: _pollWsPort refuses the ws.port that existed before the spawn (recorded stale identity)");
+
+    open($wfh, '>', $wsPortFile) or die $!;
+    print $wfh "23457\n";
+    close($wfh);
+    Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon, $dataDir);
+    is($daemon->_wsPort, 23457,
+        "#244: _pollWsPort accepts the daemon's own replacement of that file");
+    Plugins::SpotOn::Unified::SoloistDaemon::stop($daemon);
+}
+
+# Test 5 (GH #244, THE regression): a filesystem whose clock lags the LMS host
+# (network/FUSE-backed /config) stamps every fresh ws.port with an mtime BEFORE
+# _spawnTime. The old guard `mtime >= _spawnTime` refused it on all 100 polls,
+# stop()ped a healthy daemon after 10 s and looped forever with the backoff.
+{
+    my $daemon = bless [], 'Plugins::SpotOn::Unified::SoloistDaemon';
+    $daemon->mac('aa:bb:cc:dd:ee:15');
+    $daemon->_proc(Test::FakeDaemonProc->new(1));
+    $daemon->_wsPortPollAttempts(0);
+    $daemon->_spawnTime(time());
+
+    my $dataDir    = tempdir(CLEANUP => 1);
+    my $wsPortFile = catfile($dataDir, 'ws.port');
+    open(my $wfh, '>', $wsPortFile) or die $!;
+    print $wfh "34567\n";
+    close($wfh);
+    utime(time() - 100, time() - 100, $wsPortFile);    # the FS clock is 100 s behind the host
+
+    Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon, $dataDir);
+    is($daemon->_wsPort, 34567,
+        "#244: _pollWsPort accepts a fresh ws.port whose mtime lags the host clock (no clock comparison)");
+    Plugins::SpotOn::Unified::SoloistDaemon::stop($daemon);
+}
+
+# Test 6 (GH #244): start() removes the stale port files and remembers the
+# identity of a ws.port it could NOT remove (_clearStalePortFiles).
+{
+    my $daemon = bless [], 'Plugins::SpotOn::Unified::SoloistDaemon';
+    my $dataDir = tempdir(CLEANUP => 1);
+    for my $f (qw(ws.addr ws.port soloist.pid)) {
+        open(my $fh, '>', catfile($dataDir, $f)) or die $!;
+        print $fh "12345\n";
+        close($fh);
+    }
+    $daemon->_clearStalePortFiles($dataDir);
+    ok(!-e catfile($dataDir, $_), "#244: _clearStalePortFiles removes stale $_") for qw(ws.addr ws.port soloist.pid);
+    is($daemon->_staleWsPortSig, undef, "#244: nothing survived -> no stale identity recorded");
+}
+
+SKIP: {
+    skip 'unlink cannot be made to fail as root', 4 if $> == 0;
+
+    my $daemon = bless [], 'Plugins::SpotOn::Unified::SoloistDaemon';
+    $daemon->mac('aa:bb:cc:dd:ee:17');
+    $daemon->_proc(Test::FakeDaemonProc->new(1));
+    $daemon->_wsPortPollAttempts(0);
+    $daemon->_spawnTime(time());
+
+    my $dataDir    = tempdir(CLEANUP => 1);
+    my $wsPortFile = catfile($dataDir, 'ws.port');
+    open(my $wfh, '>', $wsPortFile) or die $!;
+    print $wfh "8888\n";
+    close($wfh);
+    chmod 0500, $dataDir;    # unlink() now fails: the stale file survives
+    $daemon->_clearStalePortFiles($dataDir);
+    ok(-e $wsPortFile, "#244 precondition: the stale ws.port survived the unlink");
+    ok(defined $daemon->_staleWsPortSig, "#244: _clearStalePortFiles recorded the identity of the survivor");
+
+    Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon, $dataDir);
+    is($daemon->_wsPort, undef, "#244: the surviving stale ws.port is not read as this run's port");
+
+    chmod 0700, $dataDir;
+    open($wfh, '>', $wsPortFile) or die $!;
+    print $wfh "8889\n";
+    close($wfh);
+    Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon, $dataDir);
+    is($daemon->_wsPort, 8889, "#244: the daemon's replacement of the stale file is accepted");
+    Plugins::SpotOn::Unified::SoloistDaemon::stop($daemon);
+}
+
+# Test 7 (GH #244): when the poll is exhausted, a second WARN names the state
+# of ws.port (present/absent, size, mtime minus spawn, content shape, entries,
+# fs type), so a report from an environment we cannot reproduce decides the
+# cause instead of guessing it.
+{
+    require Plugins::SpotOn::Unified::WsPortFile;
+    my $daemon = bless [], 'Plugins::SpotOn::Unified::SoloistDaemon';
+    $daemon->mac('aa:bb:cc:dd:ee:18');
+    $daemon->_proc(Test::FakeDaemonProc->new(1));
+    $daemon->_wsPortPollAttempts(0);
+    $daemon->_spawnTime(time());
+
+    my $dataDir    = tempdir(CLEANUP => 1);
+    my $wsPortFile = catfile($dataDir, 'ws.port');
+    open(my $wfh, '>', $wsPortFile) or die $!;
+    print $wfh "7777\n";
+    close($wfh);
+    my (undef, $id) = Plugins::SpotOn::Unified::WsPortFile::readPort($wsPortFile);
+    $daemon->_staleWsPortSig($id);    # refused on every poll -> exhaustion
+
+    @Slim::Utils::Log::logged = ();
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Unified::SoloistDaemon::stop = sub { 1 };
+    Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon, $dataDir) for 1 .. $CRS3_MAX_ATTEMPTS;
+
+    my @state = grep { defined $_ && /ws\.port state/ } @Slim::Utils::Log::logged;
+    is(scalar(@state), 1, "#244: exhaustion with a live process logs exactly one ws.port state line");
+    like($state[0] // '', qr/mac=aa:bb:cc:dd:ee:18/, "#244: the state line names the player");
+    like($state[0] // '', qr/ws\.port present.*size=5.*mtime_minus_spawn=-?\d+s.*content=decimal/,
+        "#244: the state line carries size, mtime-minus-spawn and content shape of the refused file");
+    ok(scalar(grep { defined $_ && /did not announce ws\.port in time - stopping/ } @Slim::Utils::Log::logged),
+        "#244: the original did-not-announce warning is still logged unchanged");
+
+    # no file at all
+    my $daemon2 = bless [], 'Plugins::SpotOn::Unified::SoloistDaemon';
+    $daemon2->mac('aa:bb:cc:dd:ee:19');
+    $daemon2->_proc(Test::FakeDaemonProc->new(1));
+    $daemon2->_wsPortPollAttempts(0);
+    $daemon2->_spawnTime(time());
+    my $emptyDir = tempdir(CLEANUP => 1);
+    @Slim::Utils::Log::logged = ();
+    Plugins::SpotOn::Unified::SoloistDaemon::_pollWsPort($daemon2, $emptyDir) for 1 .. $CRS3_MAX_ATTEMPTS;
+    my ($absent) = grep { defined $_ && /ws\.port state/ } @Slim::Utils::Log::logged;
+    like($absent // '', qr/ws\.port absent/, "#244: the state line says absent when the daemon never wrote the file");
 }
 
 # ============================================================

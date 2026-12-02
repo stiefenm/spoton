@@ -116,6 +116,19 @@ Then the report cannot be downloaded from the page. Use the LMS server log inste
 
 ## Known Issues
 
+### Plugin update fails: "digest does not match" right after a release
+
+**Symptoms:** Shortly after a new SpotOn release, the plugin page reports `digest does not match ... SpotOn will not be installed`, with an "expected" sha that is the new release and a "got" sha that is something else.
+
+**Cause:** LMS keeps the downloaded plugin archive as `DownloadedPlugins/SpotOn.zip`. A partial or stale download cached from an earlier attempt, or a brief CDN hiccup just after the release, leaves a file whose checksum no longer matches the one in the repository. The repository itself uses a version-pinned download URL, so the fixed file always matches its sha once it is fetched cleanly.
+
+**Solution:** Clear the cached download and let LMS fetch it fresh:
+1. Stop LMS
+2. Remove `cache/DownloadedPlugins/SpotOn.zip` (Docker: `/config/cache/DownloadedPlugins/SpotOn.zip`)
+3. Start LMS and update SpotOn again
+
+The official 3rd-party repository can also take a short while to publish a new version; waiting a few minutes and retrying resolves a transient mismatch.
+
 ### Daemon doesn't start (Docker)
 
 **Symptoms:** Log shows `SpotOn daemon did not announce HTTP stream port (timeout) - aborting` repeatedly, followed by `crashed 3 times within less than 5 minutes - disabling discovery for 30 min`.

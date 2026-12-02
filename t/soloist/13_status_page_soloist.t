@@ -239,6 +239,10 @@ sub getClient {
     my ($mac) = @_;
     return Test::FakeStatusClient->new($mac);
 }
+# 94-02: Status.pm enumerates the connected clients for the lazy-idle entries (one per mac); @CLIENTS is
+# controllable per test and empty by default, so every older cell sees no lazy player.
+our @CLIENTS;
+sub clients { return @CLIENTS }
 sub AUTOLOAD { }
 sub can { 1 }
 1;
@@ -246,6 +250,7 @@ sub can { 1 }
 package Test::FakeStatusClient;
 sub new { my ($class, $mac) = @_; return bless { mac => $mac }, $class; }
 sub name      { return $_[0]->{mac} }
+sub id        { return $_[0]->{mac} }
 sub can       { my ($self, $method) = @_; return $method eq 'name' ? 1 : 0; }
 sub isPlaying { return 1; }
 sub isSynced  { return 0; }
@@ -429,6 +434,11 @@ write_stub($stub_dir, 'Plugins::SpotOn::Unified::DaemonManager', <<'END');
 package Plugins::SpotOn::Unified::DaemonManager;
 our @HELPERS = ();
 sub helperInstances { return @HELPERS }
+# 94-02 (D-04/D-05): the public lazy-idle read. The real predicate (connected, non-slave, paired, Connect off,
+# no registered helper) is proven against the REAL DaemonManager in t/soloist/94_lazy_daemon_soloist.t; here the
+# decision is a per-mac fixture (%LAZY) so these cells pin what Status.pm does with it.
+our %LAZY = ();
+sub lazyIdleFor { my ($class, $c) = @_; return $LAZY{ ref $c ? $c->{mac} : $c } ? 1 : 0; }
 # 84.1 plan 03 (D-04): Status.pm's _collectDaemons now reads these for its
 # controlMode/health fields -- undef for every MAC in this stub (no test
 # here exercises the health tick itself, only that the fields exist and
@@ -616,7 +626,7 @@ require Plugins::SpotOn::Plugin;
 # Tests
 # ============================================================
 
-plan tests => 50;   # 90.1-04: +6 account cells (A1); 79-81 D-54: +5 Connect card cells (D54-A1..A4), +6 Audio Keys cells (D54-B1..B5); 79-60: +11 Auth Health Connect cells (Soloist daemons per account); 84-09: soloist half of t/13_status_page.t (T-7/WR-05 over the REAL Backend::Soloist state()); the rest is t/core/13_status_page_core.t
+plan tests => 60;   # 94-02: +10 (lazy entry next to a real Soloist role, per-account connect row, diagnostic Daemons line); 90.1-04: +6 account cells (A1); 79-81 D-54: +5 Connect card cells (D54-A1..A4), +6 Audio Keys cells (D54-B1..B5); 79-60: +11 Auth Health Connect cells (Soloist daemons per account); 84-09: soloist half of t/13_status_page.t (T-7/WR-05 over the REAL Backend::Soloist state()); the rest is t/core/13_status_page_core.t
 
 # Test 1: Status.pm compiles
 require_ok('Plugins::SpotOn::Status');
@@ -1008,4 +1018,61 @@ require Plugins::SpotOn::Unified::DaemonManager;   # 84-09: load the stub BEFORE
         local $Plugins::SpotOn::Unified::DaemonManager::BACKEND = 'librespot';
         is($state->(), 'ok', "D54-B3 (D-54): backend librespot, key unset -> ok (today's default)");
     }
+}
+
+# ============================================================
+# 94-02 (CONN-01, D-04/D-05): the lazy-idle entry next to a REAL Soloist role. The decision
+# (connected, non-slave, paired, Connect off, no registered helper; no entry for a Connect-on,
+# unpaired, unknown or slave player) is DaemonManager->lazyIdleFor and is proven against the real
+# module in t/soloist/94_lazy_daemon_soloist.t; the stub here answers per mac (%LAZY). These cells
+# pin what Status.pm and the diagnostic bundle do with it when a Soloist helper is registered too.
+# ============================================================
+{
+    no warnings 'redefine', 'once';
+    require Plugins::SpotOn::Unified::SoloistDaemon;
+    my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
+    $prefs->set(accounts => { fixtureAcct1 => {}, fixtureAcct2 => {} });
+    my ($LZ, $RUN, $LZ2) = ('02:00:00:00:94:11', '02:00:00:00:94:12', '02:00:00:00:94:13');
+    local *Test::FakeStatusClient::name = sub { 'Player-' . substr($_[0]->{mac}, -2) };
+    local @Slim::Player::Client::CLIENTS = map { Test::FakeStatusClient->new($_) } ($LZ, $RUN, $LZ2);
+    local %Plugins::SpotOn::Unified::DaemonManager::LAZY = ($LZ => 1, $LZ2 => 1);
+    local %Plugins::SpotOn::Plugin::ACCT = ($LZ => 'fixtureAcct1', $RUN => 'fixtureAcct2', $LZ2 => 'fixtureAcct1');
+    local %Plugins::SpotOn::Soloist::PAIRED = ($RUN => 1);
+    my $C = 'Plugins::SpotOn::Soloist::Control';
+    local %Plugins::SpotOn::Soloist::Control::CONTROLS = ($RUN => $C->new(mode => 'browse', observed => { paired => 1, wsConnected => 1 }));
+    local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = (
+        Plugins::SpotOn::Unified::SoloistDaemon->new(mac => $RUN, alive => 1, pid => 9412, uptime => 30, connectEnabled => 1, streamPort => 9100, ws => Test::FakeSoloistWS->new(1)),
+    );
+
+    my $daemons = Plugins::SpotOn::Status::_collectDaemons();
+    my @lazy = grep { $_->{lazyIdle} } @$daemons;
+    is_deeply([ sort map { $_->{mac} } @lazy ], [ sort ($LZ, $LZ2) ], '94-02 D-05: one lazyIdle entry per lazy player next to a real Soloist helper entry');
+    my ($run) = grep { $_->{mac} eq $RUN } @$daemons;
+    ok($run && !exists $run->{lazyIdle} && $run->{alive} == 1 && $run->{pid} == 9412, '94-02 D-05: the running Soloist daemon keeps its own entry, unmarked');
+    my $enc = JSON::PP->new->canonical->encode($lazy[0]);
+    ok(!defined $lazy[0]{account} && $enc !~ /fixtureAcct|"short"|"role"/, '94-02 T-94-03: the lazy entry exposes no account id, role or short id in the status JSON');
+
+    # per-account Connect row, Soloist role (authHealthListsPlayers): all-lazy account neutral, running account plain
+    my $conn = sub { return (eval { Plugins::SpotOn::Status::_collectAuthHealth($_[0]) } || {})->{connect} };
+    is_deeply($conn->('fixtureAcct1'), { alive => 0, pid => 0, uptime => 0, lazyIdle => 1 },
+        '94-02 D-04: an account whose only players are lazy-idle (two of them) reads connect.lazyIdle 1, no alarm field');
+    is_deeply([ sort keys %{ $conn->('fixtureAcct2') } ], [ sort qw(alive pid uptime players connectActive) ],
+        '94-02 D-04: an account with a running Soloist daemon keeps the plain keys, no lazyIdle');
+    is($conn->('fixtureAcct2')->{alive}, 1, '94-02 D-04: ... and reads alive 1');
+
+    # the diagnostic bundle: Settings.pm::_collectStatus prints one Daemons: line per entry; run the real loop text
+    open(my $sfh, '<', "$project_dir/Plugins/SpotOn/Settings.pm") or die "Settings.pm: $!";
+    my $setsrc = do { local $/; <$sfh> };
+    close $sfh;
+    my ($loop) = $setsrc =~ /(        for my \$d \(\@\{ \$all->\{daemons\} \|\| \[\] \}\) \{\n.*?\n        \}\n)/s;
+    ok(defined $loop && $loop =~ /lazyIdle=/, '94-02 Advisory 2: the Daemons: loop of _collectStatus carries a lazyIdle= field');
+    my @status;
+    my $all = { daemons => $daemons };
+    eval $loop;    ## no critic -- the real loop text over the real collector output
+    diag("loop eval: $@") if $@;
+    my ($lzLine)  = grep { /\| \Q$LZ\E / } @status;
+    my ($runLine) = grep { /\| \Q$RUN\E / } @status;
+    like($lzLine // '', qr/ alive=0 pid=0 .* lazyIdle=1(?: |\z)/, '94-02 Advisory 2: a lazy player reads lazyIdle=1 (alive=0 pid=0) in the pasted diagnostic, not as a plain dead daemon');
+    like($runLine // '', qr/ alive=1 pid=9412 .* lazyIdle=0(?: |\z)/, '94-02 Advisory 2: a running daemon reads lazyIdle=0');
+    unlike($lzLine // '', qr/fixtureAcct|account=(?!-)/, '94-02 T-94-03: the lazy line carries no account id (account=-)');
 }

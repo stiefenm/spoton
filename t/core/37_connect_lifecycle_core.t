@@ -457,7 +457,20 @@ if ($on_pause_block_03) {
         "84-07: the role call sits AFTER the connectClaimGate block (a Soloist player reaches it without the chain)");
     unlike($op03_code, qr/->request(?:Pause|Resume)\b|_sendControlCommand\(/,
         "84-07: no requestPause/requestResume call and no HTTP send left in _onPause");
-    is(scalar(() = $op03_code =~ /->control\(/g), 1, '84-07: _onPause has exactly one control() call');
+    # Debug session claim-lms-c2-fail (2026-12-01): two role calls now, and only these two. The
+    # tail call pinned above stays the one every player reaches. The second sits INSIDE the
+    # librespot-only chain, in the D-16 branch: an LMS stop of a live session whose song queue
+    # `playlist clear` already emptied pauses the daemon before the claim is released
+    # (behaviour: t/librespot/37, cases L1 and N1-N5). Both go through the role; a third call
+    # or an HTTP send still fails here.
+    my $d16Idx = index($op03_code, "\$be->control('pause', isStop => 1, source => 'lms_stop')");
+    my $relIdx = index($op03_code, 'delete $_claim{ $client->id };');
+    ok($d16Idx >= 0 && $gateIdx >= 0 && $callIdx >= 0 && $gateIdx < $d16Idx && $d16Idx < $callIdx,
+        "claim-lms: the D-16 live-stop forward is a role call inside the connectClaimGate block, in front of the tail call");
+    ok($d16Idx >= 0 && $relIdx >= 0 && $d16Idx < $relIdx,
+        "claim-lms: the D-16 live-stop forward sits in front of the claim release");
+    is(scalar(() = $op03_code =~ /->control\(/g), 2,
+        '84-07 / claim-lms: _onPause has exactly two control() calls (the tail call and the D-16 live-stop forward)');
 }
 
 my ($buffered_vol_block_03) = $connect =~ /(sub _bufferedSetVolume \{.*?\n\})/s;

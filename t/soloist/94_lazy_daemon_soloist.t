@@ -1,0 +1,1337 @@
+#!/usr/bin/perl
+# 94-01 (CONN-01, GH #203): the lazy daemon of a paired, Connect-off Soloist player.
+# The REAL DaemonManager.pm and the REAL Backend::Soloist role run over LMS stubs; only the
+# SoloistDaemon process (new/start/stop), the Soloist binary state and the LMS clients are
+# doubles. The idle grace runs on core time(), so a *CORE::GLOBAL::time override (installed
+# before DaemonManager is compiled, same idiom as t/librespot/80) moves it.
+use strict;
+use warnings;
+no warnings 'once';
+use Test::More;
+use File::Basename qw(dirname);
+use File::Temp qw(tempdir);
+use File::Path qw(make_path);
+use Cwd qw(abs_path);
+
+our $FAKE_NOW;
+BEGIN { *CORE::GLOBAL::time = sub () { defined $main::FAKE_NOW ? $main::FAKE_NOW : CORE::time() }; }
+
+my $test_dir    = dirname(abs_path($0));
+my $project_dir = dirname(dirname($test_dir));   # t/<group>/x.t -> repo root
+die "wrong project root: $project_dir" unless -f "$project_dir/Plugins/SpotOn/Plugin.pm";
+
+my $module = "$project_dir/Plugins/SpotOn/Unified/DaemonManager.pm";
+unless (-f $module) {
+    die "Plugins/SpotOn/Unified/DaemonManager.pm not yet present in this checkout -- wrong project root or broken checkout (84-09: die, never skip)\n";
+}
+
+my $stub_dir = tempdir(CLEANUP => 1);
+
+sub write_stub {
+    my ($dir, $pkg, $code) = @_;
+    my @parts = split /::/, $pkg;
+    my $file  = pop @parts;
+    my $path  = $dir . '/' . join('/', @parts);
+    make_path($path) unless -d $path;
+    open(my $fh, '>', "$path/$file.pm") or die "Cannot write stub $pkg: $!";
+    print $fh $code;
+    close($fh);
+}
+
+write_stub($stub_dir, 'Log::Log4perl::Logger', <<'END');
+package Log::Log4perl::Logger;
+sub new { bless {}, shift }
+sub AUTOLOAD { }
+sub can { 1 }
+1;
+END
+
+write_stub($stub_dir, 'Log::Log4perl', <<'END');
+package Log::Log4perl;
+sub get_logger { return bless {}, 'Log::Log4perl::Logger' }
+sub init { }
+1;
+END
+
+write_stub($stub_dir, 'Slim::Utils::Log', <<'END');
+package Slim::Utils::Log;
+use parent 'Exporter';
+our @EXPORT_OK = qw(logger);
+our (@INFOS, @WARNS);
+sub import {
+    my $class = shift;
+    my $caller = caller;
+    no strict 'refs';
+    *{"${caller}::logger"} = \&logger;
+}
+sub logger { return bless {}, 'Slim::Utils::Log' }
+sub info  { shift; push @INFOS, join('', @_); }
+sub warn  { shift; push @WARNS, join('', @_); }
+sub error { }
+sub debug { }
+sub is_info  { 1 }
+sub is_debug { 0 }
+sub is_warn  { 1 }
+sub AUTOLOAD { }
+sub can { 1 }
+1;
+END
+
+# Prefs: a per-client layer (%CLIENT, mac => { key => value }) over the global %FAKE_VALUES, so a
+# case can switch Connect on or off for ONE player while the global default stays off.
+write_stub($stub_dir, 'Slim::Utils::Prefs', <<'END');
+package Slim::Utils::Prefs;
+our %FAKE_VALUES = ( cachedir => '/tmp/spoton-test-cachedir', backend => 'soloist', enableSpotifyConnect => 0 );
+our %CLIENT;
+sub import {
+    my $class = shift;
+    my $caller = caller;
+    no strict 'refs';
+    *{"${caller}::preferences"} = \&preferences;
+}
+sub preferences { return bless { _id => undef }, 'Slim::Utils::Prefs' }
+sub get {
+    my ($self, $key) = @_;
+    return $FAKE_VALUES{$key} unless defined $self->{_id};
+    my $per = $CLIENT{ $self->{_id} };
+    return $per->{$key} if $per && exists $per->{$key};
+    return $FAKE_VALUES{$key};
+}
+sub set {
+    my ($self, $key, $val) = @_;
+    if (defined $self->{_id}) { $CLIENT{ $self->{_id} }{$key} = $val } else { $FAKE_VALUES{$key} = $val }
+}
+sub client {
+    my ($self, $c) = @_;
+    return bless { _id => (ref $c ? $c->id : $c) }, 'Slim::Utils::Prefs';
+}
+sub setChange { }
+1;
+END
+
+write_stub($stub_dir, 'Slim::Utils::Cache', <<'END');
+package Slim::Utils::Cache;
+my %STORE;
+sub new    { return bless {}, shift }
+sub get    { my ($self, $k) = @_; return $STORE{$k}; }
+sub set    { my ($self, $k, $v, $ttl) = @_; $STORE{$k} = $v; }
+sub remove { my ($self, $k) = @_; delete $STORE{$k}; }
+1;
+END
+
+write_stub($stub_dir, 'Slim::Utils::Strings', <<'END');
+package Slim::Utils::Strings;
+sub import {
+    my $class = shift;
+    my $caller = caller;
+    no strict 'refs';
+    *{"${caller}::cstring"} = sub { '' };
+    *{"${caller}::string"}  = sub { '' };
+}
+1;
+END
+
+# Timers: recording, with a firing helper that fires only the timers of one callback (the
+# stagger and pending-request cases need a single timer type to run, not the whole queue).
+write_stub($stub_dir, 'Slim::Utils::Timers', <<'END');
+package Slim::Utils::Timers;
+our @TIMERS;
+sub killTimers {
+    my ($obj, $cb) = @_;
+    @TIMERS = grep { !($_->[0] eq $obj && $_->[2] == $cb) } @TIMERS;
+}
+sub setTimer { push @TIMERS, [@_]; }
+sub fire_matching {
+    my ($cb) = @_;
+    my @due = grep { $_->[2] == $cb } @TIMERS;
+    my %gone = map { ("$_" => 1) } @due;
+    @TIMERS = grep { !$gone{"$_"} } @TIMERS;
+    for my $t (@due) {
+        my ($obj, undef, $code, @extra) = @$t;
+        $code->($obj, @extra);
+    }
+}
+1;
+END
+
+write_stub($stub_dir, 'Slim::Networking::Select', <<'END');
+package Slim::Networking::Select;
+sub addRead    { }
+sub removeRead { }
+1;
+END
+
+write_stub($stub_dir, 'Slim::Networking::SimpleAsyncHTTP', <<'END');
+package Slim::Networking::SimpleAsyncHTTP;
+sub new { return bless {}, shift }
+sub get { }
+sub post { }
+1;
+END
+
+write_stub($stub_dir, 'JSON::XS::VersionOneAndTwo', <<'END');
+package JSON::XS::VersionOneAndTwo;
+sub import {
+    my $class = shift;
+    my $caller = caller;
+    no strict 'refs';
+    *{"${caller}::to_json"}   = sub { '{}' };
+    *{"${caller}::from_json"} = sub { {} };
+}
+1;
+END
+
+write_stub($stub_dir, 'Slim::Utils::OSDetect', <<'END');
+package Slim::Utils::OSDetect;
+sub details { return { osArch => 'x86_64-linux-gnu-thread-multi' } }
+1;
+END
+
+write_stub($stub_dir, 'Slim::Utils::Accessor', <<'END');
+package Slim::Utils::Accessor;
+use Scalar::Util qw(weaken);
+my %slot;
+sub new { return bless [], shift }
+sub mk_accessor {
+    my ($class, $type, @names) = @_;
+    no strict 'refs';
+    for my $name (@names) {
+        my $n = $slot{$class}{$name};
+        if (!defined $n) {
+            $n = keys %{ $slot{$class} };
+            $slot{$class}{$name} = $n;
+        }
+        *{"${class}::${name}"} = sub {
+            my $self = shift;
+            $self->[$n] = shift if @_;
+            return $self->[$n];
+        };
+    }
+}
+1;
+END
+
+write_stub($stub_dir, 'Plugins::SpotOn::Plugin', <<'END');
+package Plugins::SpotOn::Plugin;
+use constant SPOTON_CACHE_VERSION => 4;
+our $FAKE_BASEDIR = 'test-basedir';
+sub _pluginDataFor { return $FAKE_BASEDIR }
+1;
+END
+
+write_stub($stub_dir, 'Plugins::SpotOn::Unified::Daemon', <<'END');
+package Plugins::SpotOn::Unified::Daemon;
+our $TAIL = '';
+sub new   { my ($class, $mac) = @_; return bless { mac => $mac, alive => 1 }, $class }
+sub backendName { return 'librespot' }
+sub mac   { return $_[0]->{mac} }
+sub alive { my $s = shift; $s->{alive} = shift if @_; return $s->{alive} }
+sub start { $_[0]->{alive} = 1; return 1 }
+sub stop  { $_[0]->{alive} = 0; return 1 }
+sub stderrTail { return $TAIL }
+sub _stoppedDeliberately { my $s = shift; $s->{sd} = shift if @_; return $s->{sd} }
+sub AUTOLOAD { return undef }
+sub DESTROY { }
+1;
+END
+
+write_stub($stub_dir, 'Plugins::SpotOn::API::Credentials', <<'END');
+package Plugins::SpotOn::API::Credentials;
+sub isCredentialError     { return 0 }
+sub needsPlaybackAuth     { return 0 }
+sub markNeedsPlaybackAuth { return 1 }
+sub accountMismatch       { return 0 }
+1;
+END
+
+BEGIN {
+    no warnings 'redefine';
+    *main::TRANSCODING = sub () { 0 };
+    *main::WEBUI       = sub () { 0 };
+    *main::SCANNER     = sub () { 0 };
+    *main::INFOLOG     = sub () { 0 };
+    *main::DEBUGLOG    = sub () { 0 };
+    *main::PERFMON     = sub () { 0 };
+}
+our $FAKE_ISWINDOWS = 0;
+our $FAKE_ISMAC     = 0;
+BEGIN {
+    no warnings 'redefine';
+    *main::ISWINDOWS   = sub () { $main::FAKE_ISWINDOWS };
+    *main::ISMAC       = sub () { $main::FAKE_ISMAC };
+}
+
+unshift @INC, $stub_dir, $project_dir;
+
+require_ok('Plugins::SpotOn::Soloist')
+    or BAIL_OUT("Failed to load the real Plugins::SpotOn::Soloist");
+
+our $FAKE_BINARY = '/fake/cachedir/spoton/soloist/x86_64-linux/soloist';
+our @ROLLBACK_CALLS;
+our @RENEW_CALLS;
+our ($FAKE_HAS_KEY, $FAKE_BIN_PRESENT) = (1, 1);    # WR-04: the Soloist key file / on-disk binary exist
+our %PAIRED;    # mac => 1 | 0 | 'DIE' (the pairing read dies = unknown); absent = paired
+{
+    no warnings 'redefine';
+    *Plugins::SpotOn::Soloist::get    = sub { return $FAKE_BINARY };
+    *Plugins::SpotOn::Soloist::hasKey = sub { return $main::FAKE_HAS_KEY ? 1 : 0 };
+    # 94 review WR-04: the PURE readiness read (no activation) the role's canStartNow uses
+    *Plugins::SpotOn::Soloist::installedBinaryPath = sub { return $main::FAKE_BIN_PRESENT ? $main::FAKE_BINARY : undef };
+    *Plugins::SpotOn::Soloist::rollbackToPrevious = sub { my (%o) = @_; push @ROLLBACK_CALLS, \%o; return (1, '1.3.8.68'); };
+    *Plugins::SpotOn::Soloist::renewBinary        = sub { my (%o) = @_; push @RENEW_CALLS, \%o; return 'started'; };
+    *Plugins::SpotOn::Soloist::isPairedForClient  = sub {
+        my ($mac) = @_;
+        my $v = exists $PAIRED{$mac} ? $PAIRED{$mac} : 1;
+        die "pairing read failed\n" if defined $v && $v eq 'DIE';
+        return $v;
+    };
+}
+
+require_ok('Plugins::SpotOn::Unified::DaemonManager')
+    or BAIL_OUT("Failed to load Plugins::SpotOn::Unified::DaemonManager");
+require_ok('Plugins::SpotOn::Unified::SoloistDaemon')
+    or BAIL_OUT("Failed to load Plugins::SpotOn::Unified::SoloistDaemon");
+require_ok('Plugins::SpotOn::Backend::Soloist')
+    or BAIL_OUT("Failed to load Plugins::SpotOn::Backend::Soloist");
+
+my $DM = 'Plugins::SpotOn::Unified::DaemonManager';
+my $SD = 'Plugins::SpotOn::Unified::SoloistDaemon';
+my $SR = 'Plugins::SpotOn::Backend::Soloist';
+
+# ------------------------------------------------------------
+# Doubles
+# ------------------------------------------------------------
+{
+    package Test::FakeProc;
+    sub new   { my ($c, %a) = @_; return bless { %a }, $c; }
+    sub wait  { return $_[0]->{status}; }
+    sub alive { return $_[0]->{alive} // 0; }
+    sub die   { $_[0]->{alive} = 0; }
+    sub pid   { return 12345; }
+
+    package Test::Song;
+    sub new   { return bless { url => $_[1] }, $_[0]; }
+    sub track { return $_[0]; }
+    sub url   { return $_[0]->{url}; }
+
+    package Slim::Player::Client;
+    our %BY_MAC;
+    sub getClient { return $BY_MAC{ $_[0] // '' }; }
+    sub clients   { return map { $BY_MAC{$_} } sort keys %BY_MAC; }
+
+    package Slim::Player::Sync;
+    sub isSlave { return $_[0]->{slave} ? 1 : 0; }
+    sub slaves  { my ($m) = @_; return grep { $_->{mstr} && $_->{mstr} == $m } values %Slim::Player::Client::BY_MAC; }
+
+    package Test::Client;
+    sub new {
+        my ($c, $id, %a) = @_;
+        my $s = bless { id => $id, stopped => 1, paused => 0, url => undef, synced => 0, slave => 0, mstr => undef, %a }, $c;
+        $Slim::Player::Client::BY_MAC{$id} = $s;
+        return $s;
+    }
+    sub id          { return $_[0]->{id}; }
+    sub name        { return 'Player ' . $_[0]->{id}; }
+    sub model       { return 'squeezebox'; }
+    sub isSynced    { return $_[0]->{synced} ? 1 : 0; }
+    sub master      { return $_[0]->{mstr} || $_[0]; }
+    sub isStopped   { return $_[0]->{stopped} ? 1 : 0; }
+    sub isPaused    { return $_[0]->{paused} ? 1 : 0; }
+    sub isPlaying   { return (!$_[0]->{stopped} && !$_[0]->{paused}) ? 1 : 0; }
+    sub playingSong { return $_[0]->{url} ? Test::Song->new($_[0]->{url}) : undef; }
+    # LMS gapless: streamingSong is the NEXT title already being requested/streamed (songqueue->[0])
+    sub streamingSong { return $_[0]->{surl} ? Test::Song->new($_[0]->{surl}) : undef; }
+    # 94 review WR-02: the power state; default on (existing cells never set it)
+    sub power       { my $s = shift; $s->{power} = shift if @_; return defined $s->{power} ? $s->{power} : 1; }
+    # LMS keeps playingSong after a stop; these three set the state a case needs.
+    sub playBrowse  { my $s = shift; $s->{url} = shift // 'spoton://track:0000000000000000000000'; $s->{stopped} = 0; $s->{paused} = 0; }
+    sub pauseIt     { $_[0]->{stopped} = 0; $_[0]->{paused} = 1; }
+    sub stopIt      { $_[0]->{stopped} = 1; $_[0]->{paused} = 0; }
+}
+
+our $STREAM_ACTIVE = 0;
+our ($NEW_CALLS, @NEW_MACS, @START_CALLS, @STOP_MACS, @DEFER_CALLS) = (0);
+{
+    no warnings 'redefine';
+    *Plugins::SpotOn::Unified::DaemonManager::_isStreamActive = sub { return $STREAM_ACTIVE; };
+    # the Soloist health tick is not under test here; a long fake-clock jump would make it judge the fake daemon unhealthy
+    *Plugins::SpotOn::Unified::DaemonManager::_soloistHealthTick = sub { return 1; };
+
+    *Plugins::SpotOn::Unified::SoloistDaemon::new = sub {
+        my ($class, $id) = @_;
+        $NEW_CALLS++;
+        push @NEW_MACS, $id;
+        my $self = bless [], $class;
+        $self->mac($id);
+        $self->name( Plugins::SpotOn::Unified::DaemonManager->deviceNameForClient( Slim::Player::Client::getClient($id) ) );
+        $self->_proc(Test::FakeProc->new(alive => 1));
+        $self->_startTimes([ time() ]);
+        return $self;
+    };
+    *Plugins::SpotOn::Unified::SoloistDaemon::start = sub {
+        my $self = shift;
+        $self->_proc(Test::FakeProc->new(alive => 1));
+        $self->_startTimes([ time() ]);
+        return 1;
+    };
+    *Plugins::SpotOn::Unified::SoloistDaemon::stop = sub {
+        my $self = shift;
+        $self->_proc->die if $self->_proc && $self->_proc->alive;
+        return 1;
+    };
+    my $origDefer = \&Plugins::SpotOn::Unified::SoloistDaemon::deferTrackRequest;
+    *Plugins::SpotOn::Unified::SoloistDaemon::deferTrackRequest = sub { push @DEFER_CALLS, $_[0]->mac; goto &$origDefer; };
+
+    my $origStart = \&Plugins::SpotOn::Unified::DaemonManager::startHelper;
+    my $origStop  = \&Plugins::SpotOn::Unified::DaemonManager::stopHelper;
+    *Plugins::SpotOn::Unified::DaemonManager::startHelper = sub {
+        my ($class, $id, $opts) = @_;
+        push @START_CALLS, [ (ref $id ? $id->id : $id), { %{ $opts || {} } } ];
+        goto &$origStart;
+    };
+    *Plugins::SpotOn::Unified::DaemonManager::stopHelper = sub {
+        my ($class, $id) = @_;
+        push @STOP_MACS, (ref $id ? $id->id : $id);
+        goto &$origStop;
+    };
+}
+
+# --- helpers ---
+my $ERR = sub { return ('PROBLEM_OPENING', @_) };
+sub clear_world {
+    for my $h ($DM->helperInstances) { $DM->stopHelper($h->mac); }
+    @Slim::Utils::Timers::TIMERS = ();
+    %Slim::Player::Client::BY_MAC = ();
+    %Slim::Utils::Prefs::CLIENT = ();
+    %PAIRED = ();
+    $STREAM_ACTIVE = 0;
+    ($NEW_CALLS, @NEW_MACS, @START_CALLS, @STOP_MACS, @DEFER_CALLS) = (0);
+    @ROLLBACK_CALLS = ();
+    @RENEW_CALLS    = ();
+    $FAKE_NOW = 1_800_000_000;
+}
+sub connect_on  { $Slim::Utils::Prefs::CLIENT{ $_[0] }{enableSpotifyConnect} = 1; }
+sub connect_off { $Slim::Utils::Prefs::CLIENT{ $_[0] }{enableSpotifyConnect} = 0; }
+sub registered  { my ($mac) = @_; return scalar grep { $_->mac eq $mac } $DM->helperInstances; }
+sub helper_of   { my ($mac) = @_; my ($h) = grep { $_->mac eq $mac } $DM->helperInstances; return $h; }
+sub poll_at     { $FAKE_NOW = shift; Plugins::SpotOn::Unified::DaemonManager::_streamAlivePoll(); }
+sub run_polls   { my ($from, $to) = @_; for (my $t = $from; $t <= $to; $t += 5) { poll_at($t); } }
+sub timers_of   { my ($name) = @_; no strict 'refs'; my $cb = \&{"Plugins::SpotOn::Unified::DaemonManager::$name"}; return scalar grep { $_->[2] == $cb } @Slim::Utils::Timers::TIMERS; }
+sub demand_request {
+    my ($mac, %o) = @_;
+    my @errs;
+    $DM->queuePendingTrackRequest($mac, $o{uri} // 'spoton://track:1111111111111111111111', 0,
+        { successCb => sub { }, errorCb => sub { push @errs, [@_] } }, sub { Time::HiRes::time() + 20 });
+    return \@errs;
+}
+my $T0 = 1_800_000_000;
+my $GRACE = 60;
+
+# ============================================================
+# Role seam: the hook the core asks (not a Soloist name in the core)
+# ============================================================
+ok($SR->can('lazyWhenConnectOff'), 'role seam: Backend::Soloist has lazyWhenConnectOff');
+is(eval { $SR->lazyWhenConnectOff }, 1, 'role seam: Backend::Soloist->lazyWhenConnectOff == 1');
+{
+    my $src = do { local $/; open(my $fh, '<', $module) or die; <$fh> };
+    my $n = () = $src =~ /lazyWhenConnectOff/g;
+    cmp_ok($n, '>=', 1, 'role seam: DaemonManager consults lazyWhenConnectOff (the decision follows the hook)');
+    my ($lazyBody) = join "\n", ($src =~ /(sub _lazy\w+ \{.*?\n\})\n/gs);
+    ok(length($lazyBody // ''), 'role seam: the _lazy* subs exist in the core');
+    unlike($lazyBody // '', qr/Backend::Soloist|SoloistDaemon/, 'role seam: no _lazy* sub of the core names a Soloist module');
+}
+{
+    local $@;
+    my $c = eval { $DM->can('LAZY_IDLE_GRACE_S') };
+    ok($c, 'LAZY_IDLE_GRACE_S exists');
+    is(eval { $DM->LAZY_IDLE_GRACE_S }, 60, 'LAZY_IDLE_GRACE_S == 60 (one watchdog pass)');
+}
+
+# ============================================================
+# SC1 (CONN-01): no eager daemon for a paired Connect-off player
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:01';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $r = $DM->startHelper($mac);
+    ok(!$r, 'SC1: startHelper returns nothing for a paired Connect-off idle Soloist player');
+    is($NEW_CALLS, 0, 'SC1: no SoloistDaemon constructed by startHelper');
+    is(registered($mac), 0, 'SC1: nothing registered');
+
+    # initHelpers is the production entry (the 60 s watchdog and every client event)
+    $DM->initHelpers;
+    is($NEW_CALLS, 0, 'SC1: initHelpers starts no daemon for the idle lazy player');
+    is(registered($mac), 0, 'SC1: still nothing registered after initHelpers');
+    Slim::Utils::Timers::killTimers($DM, \&Plugins::SpotOn::Unified::DaemonManager::initHelpers);
+}
+
+# a dead registered helper that the gate refuses is cleaned through stopHelper
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:02';
+    Test::Client->new($mac);
+    connect_on($mac);
+    my $h = $DM->startHelper($mac);
+    ok($h, 'SC1 cleanup setup: the Connect-on player got its daemon');
+    connect_off($mac);
+    $h->_proc->die;
+    @STOP_MACS = ();
+    my $before = $NEW_CALLS;
+    $DM->startHelper($mac);
+    is(registered($mac), 0, 'SC1: the refused dead helper was removed from the registry');
+    is($NEW_CALLS, $before, 'SC1: and no new daemon was built');
+    ok((grep { $_ eq $mac } @STOP_MACS), 'SC1: the cleanup went through stopHelper');
+}
+
+# negatives: Connect-on, unpaired (0), unknown (die) start a daemon
+{
+    clear_world();
+    my $on = 'aa:94:00:00:00:03';
+    Test::Client->new($on);
+    connect_on($on);
+    ok($DM->startHelper($on), 'SC1 negative: Connect-ON player gets a daemon');
+    is($NEW_CALLS, 1, 'SC1 negative: Connect-ON constructed one daemon');
+
+    my $unp = 'aa:94:00:00:00:04';
+    Test::Client->new($unp);
+    connect_off($unp);
+    $PAIRED{$unp} = 0;
+    ok($DM->startHelper($unp), 'SC1 negative: UNPAIRED (pairedForMac 0) Connect-off player gets a daemon');
+
+    my $unk = 'aa:94:00:00:00:05';
+    Test::Client->new($unk);
+    connect_off($unk);
+    $PAIRED{$unk} = 'DIE';
+    ok($DM->startHelper($unk), 'SC1 negative: UNKNOWN pairing (read dies) Connect-off player gets a daemon');
+    is($NEW_CALLS, 3, 'SC1 negative: exactly the three eager players constructed a daemon');
+}
+
+# a busy Connect-off lazy player keeps/gets its daemon (playing, paused)
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:06';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $c->playBrowse;
+    ok($DM->startHelper($mac), 'SC1: a PLAYING paired Connect-off player gets its daemon (busy is not lazy)');
+    $DM->stopHelper($mac);
+    $c->pauseIt;
+    ok($DM->startHelper($mac), 'SC1: a PAUSED Browse title keeps its daemon (resume is instant)');
+}
+
+# ============================================================
+# SC2 (CONN-01): the Browse demand start
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:10';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $errs = demand_request($mac);
+    is($NEW_CALLS, 1, 'SC2: a Browse request for a lazy player constructs exactly one daemon');
+    is(scalar(grep { $_->[0] eq $mac && $_->[1]{demand} } @START_CALLS), 1, 'SC2: exactly one startHelper with { demand => 1 }');
+    is(registered($mac), 1, 'SC2: the daemon is registered');
+    is(scalar(@DEFER_CALLS), 1, 'SC2: the stored request was handed to the daemon exactly once');
+    my $h = helper_of($mac);
+    is($h && $h->_pendingTrackRequest ? $h->_pendingTrackRequest->{uri} : undef, 'spoton://track:1111111111111111111111',
+        'SC2: the daemon carries the stored request');
+    is(timers_of('_pendingTrackRequestTimeout'), 0, 'SC2: the outer pending-request timer was cleared by the hand-off');
+    is(scalar(@$errs), 0, 'SC2: the request was not released with an error');
+
+    # two demand calls in a row: still ONE daemon
+    my $before = $NEW_CALLS;
+    demand_request($mac, uri => 'spoton://track:2222222222222222222222');
+    is($NEW_CALLS, $before, 'SC2: a second demand call constructs no second daemon');
+    is(scalar(grep { $_->[0] eq $mac && $_->[1]{demand} } @START_CALLS), 1, 'SC2: ... and no second demand startHelper');
+}
+
+# non-lazy players are byte-unchanged: the request stays stored, no start
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:11';
+    Test::Client->new($mac);
+    connect_on($mac);
+    demand_request($mac);
+    is($NEW_CALLS, 0, 'SC2: a Connect-ON player is NOT demand-started');
+    is(scalar(@START_CALLS), 0, 'SC2: Connect-ON queuePendingTrackRequest calls no startHelper');
+    is(timers_of('_pendingTrackRequestTimeout'), 1, 'SC2: the request stays stored with its TTL timer (today\'s lifecycle)');
+
+    my $unp = 'aa:94:00:00:00:12';
+    Test::Client->new($unp);
+    connect_off($unp);
+    $PAIRED{$unp} = 0;
+    @START_CALLS = ();
+    demand_request($unp);
+    is($NEW_CALLS, 0, 'SC2: an UNPAIRED Connect-off player is NOT demand-started either');
+}
+
+# ============================================================
+# SC3 (CONN-01): the idle stop in the 5 s poll
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:20';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    ok($DM->startHelper($mac, { demand => 1 }), 'SC3 setup: a demand start gives an idle daemon');
+    @STOP_MACS = ();
+    poll_at($T0);
+    poll_at($T0 + $GRACE - 5);
+    is(registered($mac), 1, 'SC3: idle < grace keeps the daemon');
+    is(scalar(@STOP_MACS), 0, 'SC3: no stopHelper before the grace');
+    poll_at($T0 + $GRACE);
+    is(registered($mac), 0, 'SC3: idle >= grace stops the daemon');
+    is(scalar(grep { $_ eq $mac } @STOP_MACS), 1, 'SC3: exactly one stopHelper for the idle stop');
+    is($DM->crashStateSnapshot($mac), undef, 'SC3: an intentional lazy stop is not a crash (no crash state)');
+    my $nstart = scalar(@START_CALLS);
+    run_polls($T0 + $GRACE + 5, $T0 + $GRACE + 40);
+    is(scalar(@START_CALLS), $nstart, 'SC3: no startHelper follows the lazy stop');
+}
+
+# busy keeps the daemon: playing, paused, pending request; a stale playingSong after a stop is idle
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:21';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+
+    $c->playBrowse;
+    run_polls($T0, $T0 + 3 * $GRACE);
+    is(registered($mac), 1, 'SC3: a PLAYING Browse title keeps the daemon far beyond the grace');
+
+    $c->pauseIt;
+    run_polls($T0 + 3 * $GRACE + 5, $T0 + 6 * $GRACE);
+    is(registered($mac), 1, 'SC3: a PAUSED Browse title keeps the daemon (playing OR paused is busy)');
+
+    # back to idle: the grace restarts from the FIRST idle observation, not from the old stamp
+    $c->stopIt;                      # playingSong stays set (LMS), isStopped is true = idle
+    my $idleAt = $T0 + 6 * $GRACE + 10;
+    poll_at($idleAt);
+    poll_at($idleAt + $GRACE - 5);
+    is(registered($mac), 1, 'SC3: a busy observation reset the stamp: idle < grace after a pause keeps the daemon');
+    poll_at($idleAt + $GRACE);
+    is(registered($mac), 0, 'SC3: stopped with a stale spoton playingSong is idle and stops after the grace');
+}
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:22';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_pendingTrackRequest({ uri => 'spoton://track:x', posMs => 0, opts => {} });
+    run_polls($T0, $T0 + 3 * $GRACE);
+    is(registered($mac), 1, 'SC3: a pending track request on the daemon keeps it (Browse start in flight)');
+    $h->_pendingTrackRequest(undef);
+    poll_at($T0 + 3 * $GRACE + 5);
+    poll_at($T0 + 4 * $GRACE + 5);
+    is(registered($mac), 0, 'SC3: the request resolved: idle, then stopped after the grace');
+}
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:23';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+    $c->playBrowse('file:///music/a.mp3');          # not a Spotify title: the daemon is not needed
+    poll_at($T0);
+    poll_at($T0 + $GRACE);
+    is(registered($mac), 0, 'SC3: a non-spoton title playing does not keep the daemon');
+}
+
+# Connect-ON daemons are never idle-stopped
+{
+    clear_world();
+    my $mac = 'aa:94:00:00:00:24';
+    Test::Client->new($mac);
+    connect_on($mac);
+    $DM->startHelper($mac);
+    run_polls($T0, $T0 + 10 * $GRACE);
+    is(registered($mac), 1, 'SC3 negative: a Connect-ON idle daemon is never stopped by the lazy rule');
+}
+
+# ============================================================
+# Task 2 (hardening)
+# ============================================================
+my $STAGGER = \&Plugins::SpotOn::Unified::DaemonManager::_staggeredStartFor;
+
+# --- per-MAC stagger cancel (prohibition 4) ---
+{
+    clear_world();
+    my @m = map { "aa:94:30:00:00:0$_" } 1 .. 3;
+    for (@m) { Test::Client->new($_); connect_on($_); }
+    $DM->initHelpers;
+    is(registered($m[0]), 1, 'stagger: the first player starts at once');
+    is(registered($m[1]) + registered($m[2]), 0, 'stagger: the others wait for their stagger timer');
+    is(timers_of('_staggeredStartFor'), 2, 'stagger: one per-MAC timer per waiting player');
+
+    $DM->stopHelper($m[1]);
+    is(timers_of('_staggeredStartFor'), 1, 'stagger: stopHelper(B) cancels only B\'s stagger timer');
+    Slim::Utils::Timers::fire_matching($STAGGER);
+    is(registered($m[1]), 0, 'stagger: no start for B at the stagger deadline');
+    is(registered($m[2]), 1, 'stagger: C (not stopped) still starts at its deadline');
+
+    $DM->initHelpers;
+    $DM->initHelpers;
+    is(timers_of('_staggeredStartFor'), 2, 'stagger: a fresh initHelpers cycle clears every old stagger timer (no accumulation)');
+}
+
+# a stagger timer that fires for a player that became lazy is refused by the gate at fire time
+{
+    clear_world();
+    my @m = map { "aa:94:31:00:00:0$_" } 1 .. 2;
+    for (@m) { Test::Client->new($_); connect_off($_); }
+    connect_on($m[0]);                                  # the first starts eagerly, the second is staggered ...
+    connect_on($m[1]);
+    $DM->initHelpers;
+    connect_off($m[1]);                                 # ... and turns lazy before its timer fires
+    Slim::Utils::Timers::fire_matching($STAGGER);
+    is(registered($m[1]), 0, 'stagger: a stale stagger timer is refused by the lazy gate at fire time');
+}
+
+# --- an intentional stop is not a crash; a busy death still is (prohibition 2, BOTH halves) ---
+{
+    clear_world();
+    my $mac = 'aa:94:32:00:00:01';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_proc->die;                                     # dies while IDLE (no request, player stopped)
+    @START_CALLS = ();
+    poll_at($T0);
+    is(registered($mac), 0, 'not a crash (idle half): a dead lazy-IDLE registered helper is dropped');
+    is($DM->crashStateSnapshot($mac), undef, 'not a crash (idle half): no crash count, no crash state');
+    run_polls($T0 + 5, $T0 + 30);
+    is(scalar(@START_CALLS), 0, 'not a crash (idle half): no startHelper follows');
+}
+{
+    clear_world();
+    my $mac = 'aa:94:32:00:00:02';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_pendingTrackRequest({ uri => 'spoton://track:x', posMs => 0, opts => {} });    # BUSY: a request is in flight
+    $h->_proc->die;
+    @START_CALLS = ();
+    poll_at($T0);
+    my $st = $DM->crashStateSnapshot($mac);
+    is($st ? $st->{count} : undef, 1, 'not a crash (busy half): a dead lazy-BUSY helper IS counted (GH #147 backoff)');
+    is(scalar(grep { $_->[1]{crash_restart} } @START_CALLS), 1, 'not a crash (busy half): ... and restarted through the crash path');
+}
+{
+    # D-07: a busy dead helper still reaches the switch_crashes rollback
+    clear_world();
+    my $mac = 'aa:94:32:00:00:03';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $c->playBrowse;                                     # busy: playing a Browse title
+    ok($DM->startHelper($mac), 'D-07 setup: a busy lazy player keeps its daemon');
+    $DM->onSoloistBinaryReplaced({ version => '1.3.8.70' });
+    $STREAM_ACTIVE = 0;
+    $DM->_processPendingSwitches;
+    ok(defined $DM->switchedAtFor($mac), 'D-07 setup: the binary switch was recorded');
+    is(registered($mac), 1, 'Pitfall 4: a busy (playing) lazy daemon is restarted by the binary switch');
+    my $h = helper_of($mac);
+    $h->_proc(Test::FakeProc->new(status => 1 << 8, alive => 0));
+    my $state = $DM->_crashStateFor($mac);
+    %$state = (count => 2, last_crash_at => time() - 10, next_allowed_at => 0, switch_crashes => 2);
+    my @rb;
+    {
+        no warnings 'redefine';
+        my $orig = $SR->can('rollbackBinary');
+        local *Plugins::SpotOn::Backend::Soloist::rollbackBinary = sub { my ($cls, %a) = @_; push @rb, $a{reason}; return (1, 'x'); };
+        poll_at($T0);
+    }
+    is(scalar(@rb), 1, 'not a crash (busy half): the third counted crash within the switch window rolls the binary back (D-07)');
+    is($DM->crashStateSnapshot($mac)->{count}, 3, 'not a crash (busy half): the count went 2 -> 3');
+}
+{
+    # Pitfall 4, the other outcome: an IDLE lazy daemon is left stopped by the binary switch
+    clear_world();
+    my $mac = 'aa:94:32:00:00:04';
+    Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+    $DM->onSoloistBinaryReplaced({ version => '1.3.8.70' });
+    $STREAM_ACTIVE = 0;
+    $DM->_processPendingSwitches;
+    is(registered($mac), 0, 'Pitfall 4: an IDLE lazy daemon is stopped by the binary switch and NOT rebuilt');
+}
+
+# --- exit 10 (expired build) of a demand-started daemon: renew + park, never a crash ---
+{
+    clear_world();
+    my $mac = 'aa:94:32:00:00:05';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_proc(Test::FakeProc->new(status => 10 << 8, alive => 0));
+    poll_at($T0);
+    is(scalar(@RENEW_CALLS), 1, 'exit 10: exactly one renewBinary call for a demand-started daemon');
+    is($RENEW_CALLS[-1]{reason}, 'exit10', 'exit 10: the renewal reason is exit10');
+    is(registered($mac), 0, 'exit 10: parked (stopHelper), not restarted');
+    Slim::Utils::Cache->new('spoton', 4)->remove('spoton_soloist_expired');
+
+    # _applyExitAction('renew') and noteExpiredExit with NOTHING registered are no-ops
+    my $ghost = bless [], $SD;
+    $ghost->mac('aa:94:32:00:00:99');
+    my $ok = eval { is($DM->_applyExitAction($ghost, 'renew'), 1, 'renew with nothing registered: handled, no die'); 1 };
+    ok($ok, 'renew with nothing registered does not die');
+    is(registered('aa:94:32:00:00:99'), 0, 'renew with nothing registered: still nothing registered');
+    is($DM->noteExpiredExit($ghost), 0, 'noteExpiredExit on an unregistered helper returns 0');
+}
+
+# --- no zombie: three start/stop cycles ---
+{
+    clear_world();
+    my $mac = 'aa:94:33:00:00:01';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $t = $T0;
+    for my $i (1 .. 3) {
+        $DM->startHelper($mac, { demand => 1 });
+        is(registered($mac), 1, "no zombie: cycle $i starts a daemon");
+        poll_at($t);
+        poll_at($t + $GRACE);
+        is(registered($mac), 0, "no zombie: cycle $i ends with the idle stop");
+        $t += 4 * $GRACE;
+    }
+    is(scalar($DM->helperInstances), 0, 'no zombie: helperInstances empty after three cycles');
+    is(scalar($DM->helperPids), 0, 'no zombie: helperPids empty after three cycles');
+    poll_at($t);    # the poll re-armed once after the last stop; the empty-registry tick ends it
+    is(timers_of('_staggeredStartFor') + timers_of('_pendingTrackRequestTimeout') + timers_of('_streamAlivePoll'), 0,
+        'no zombie: no stagger, pending-request or poll timer is armed (the poll ends itself on the empty registry)');
+    is($DM->crashStateSnapshot($mac), undef, 'no zombie: no crash state after three intentional stops');
+}
+
+# --- sync groups: the master's pref and busy state decide, a slave never gets a daemon ---
+{
+    clear_world();
+    my $m = Test::Client->new('aa:94:40:00:00:01', synced => 1);
+    my $s = Test::Client->new('aa:94:40:00:00:02', synced => 1, slave => 1, mstr => $m);
+    connect_off($m->id);
+    connect_off($s->id);
+    $DM->initHelpers;
+    is($NEW_CALLS, 0, 'sync group: an idle lazy master and its slave get no daemon');
+
+    $m->playBrowse;
+    $DM->initHelpers;
+    is(registered($m->id), 1, 'sync group: a busy master gets its daemon');
+    is(registered($s->id), 0, 'sync group: the slave never gets a daemon of its own');
+    is(eval { $DM->_lazyBusy($s) }, 1, 'sync group: the slave counts as busy through its master');
+    run_polls($T0, $T0 + 3 * $GRACE);
+    is(registered($m->id), 1, 'sync group: a slave marked busy through its master keeps the master daemon alive');
+    $m->stopIt;
+    poll_at($T0 + 3 * $GRACE + 5);
+    poll_at($T0 + 4 * $GRACE + 5);
+    is(registered($m->id), 0, 'sync group: master idle for the grace: its daemon stops');
+}
+{
+    clear_world();
+    my $m = Test::Client->new('aa:94:41:00:00:01', synced => 1);
+    my $s = Test::Client->new('aa:94:41:00:00:02', synced => 1, slave => 1, mstr => $m);
+    connect_on($m->id);
+    connect_off($s->id);
+    ok(!eval { $DM->_lazyApplies($s) }, 'sync group: master Connect-ON, slave Connect-off: NOT lazy (the master\'s pref decides)');
+    connect_off($m->id);
+    connect_on($s->id);
+    ok(eval { $DM->_lazyApplies($s) }, 'sync group: master Connect-off, slave Connect-on: lazy (the master\'s pref decides)');
+}
+
+# --- second account (90.1 claim): a lazy stop of player A leaves player B's claim of another account intact ---
+{
+    clear_world();
+    my $loaded = eval { require Plugins::SpotOn::Connect; 1 };
+    ok($loaded, 'claim guard: the real Connect.pm loads') or diag($@);
+  SKIP: {
+        skip 'Connect.pm did not load', 4 unless $loaded;
+        my $a  = Test::Client->new('aa:94:50:00:00:01');          # lazy, account X
+        my $b  = Test::Client->new('aa:94:50:00:00:02');          # account Y, holds a Connect claim
+        my $pr = Test::Client->new('aa:94:50:00:00:03');          # probe of account Y without a claim
+        connect_off($a->id);
+        my %key = ($a->id => 'aaaaaaaa', $b->id => 'bbbbbbbb', $pr->id => 'bbbbbbbb');
+        my (@calls);
+        no warnings 'redefine';
+        local *Plugins::SpotOn::Backend::Soloist::state = sub {
+            my ($self) = @_;
+            my $k = $key{ $self->{mac} };
+            return { account => (defined $k ? { key => $k, short => '1234' } : undef) };
+        };
+        local *Plugins::SpotOn::Connect::releaseConnectClaim = sub { push @calls, 'release'; };
+        local *Plugins::SpotOn::Connect::bindConnectClaim    = sub { push @calls, 'bind'; };
+        Plugins::SpotOn::Connect::_claimSet($b, 'start');
+        is_deeply([ Plugins::SpotOn::Connect::_claimGroupPeers($pr) ], [ $b->id ], 'claim guard setup: B holds a claim of account Y');
+
+        $DM->startHelper($a->id, { demand => 1 });
+        poll_at($T0);
+        poll_at($T0 + $GRACE);                                   # the lazy idle stop of A
+        is(registered($a->id), 0, 'claim guard: A was stopped by the lazy rule');
+        is(scalar(@calls), 0, 'claim guard: the lazy stop ran no claim release or bind');
+        is_deeply([ Plugins::SpotOn::Connect::_claimGroupPeers($pr) ], [ $b->id ],
+            'claim guard: B\'s claim (account Y) is intact after the lazy stop of A');
+    }
+}
+
+# --- runtime toggle (D-03): "at once" means the next poll ---
+{
+    clear_world();
+    my $mac = 'aa:94:60:00:00:01';
+    Test::Client->new($mac);
+    connect_on($mac);
+    $DM->startHelper($mac);
+    run_polls($T0, $T0 + 2 * $GRACE);
+    is(registered($mac), 1, 'toggle: a Connect-ON idle daemon keeps running');
+    connect_off($mac);
+    poll_at($T0 + 2 * $GRACE + 5);
+    is(registered($mac), 0, 'toggle: Connect switched off on a long-idle daemon stops it at the NEXT poll');
+}
+{
+    clear_world();
+    my $mac = 'aa:94:60:00:00:02';
+    my $c = Test::Client->new($mac);
+    connect_on($mac);
+    $DM->startHelper($mac);
+    $c->playBrowse;
+    run_polls($T0, $T0 + 2 * $GRACE);
+    connect_off($mac);
+    poll_at($T0 + 2 * $GRACE + 5);
+    is(registered($mac), 1, 'toggle: a busy player keeps its daemon after Connect is switched off');
+    $c->stopIt;
+    my $t = $T0 + 3 * $GRACE;
+    poll_at($t);
+    poll_at($t + $GRACE - 5);
+    is(registered($mac), 1, 'toggle: once idle, the grace starts from the first idle observation');
+    poll_at($t + $GRACE);
+    is(registered($mac), 0, 'toggle: idle for the grace: the daemon stops');
+}
+{
+    clear_world();
+    my $mac = 'aa:94:60:00:00:03';
+    Test::Client->new($mac);
+    connect_off($mac);
+    $DM->initHelpers;
+    is(registered($mac), 0, 'toggle: lazy and idle: no daemon');
+    connect_on($mac);
+    $DM->initHelpers;
+    is(registered($mac), 1, 'toggle: Connect switched on: the next initHelpers starts the daemon eagerly');
+}
+
+# ============================================================
+# 94-02 (D-04/D-05): DaemonManager->lazyIdleFor, the public read the Status page and the settings info
+# use to present a lazy player as idle on purpose. True ONLY for a connected, non-slave, paired,
+# Connect-off, lazy-capable client with no registered helper; a pure read (nothing started, vivified
+# or stopped). The Status-side wiring is in t/soloist/13 and t/core/13 over a stub of this answer.
+# ============================================================
+{
+    package Test::ClientDisc;
+    our @ISA = ('Test::Client');
+    sub connected { return 0; }
+}
+{
+    clear_world();
+    my $mac = 'aa:94:70:00:00:01';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    is($DM->lazyIdleFor($c), 1, 'lazyIdleFor: connected, paired, Connect off, no helper -> 1');
+    is($NEW_CALLS, 0, 'lazyIdleFor: a pure read - no daemon object built');
+    is(scalar(@START_CALLS) + scalar(@STOP_MACS), 0, 'lazyIdleFor: a pure read - nothing started or stopped');
+    is(registered($mac), 0, 'lazyIdleFor: a pure read - no helper registered');
+    is(scalar(@Slim::Utils::Timers::TIMERS), 0, 'lazyIdleFor: a pure read - no timer armed');
+    is($DM->lazyIdleFor(undef), 0, 'lazyIdleFor: no client -> 0');
+    is($DM->lazyIdleFor($mac), 0, 'lazyIdleFor: a bare mac string (not a client object) -> 0');
+}
+{
+    clear_world();
+    my ($on, $unp, $unk) = ('aa:94:70:00:00:02', 'aa:94:70:00:00:03', 'aa:94:70:00:00:04');
+    my @c = map { Test::Client->new($_) } ($on, $unp, $unk);
+    connect_on($on);   connect_off($unp);   connect_off($unk);
+    $PAIRED{$unp} = 0;
+    $PAIRED{$unk} = 'DIE';
+    is($DM->lazyIdleFor($c[0]), 0, 'lazyIdleFor: Connect ON -> 0 (it has or gets its own daemon, never the neutral state)');
+    is($DM->lazyIdleFor($c[1]), 0, 'lazyIdleFor: UNPAIRED (pairedForMac 0) -> 0 (it must stay visible to be paired)');
+    is($DM->lazyIdleFor($c[2]), 0, 'lazyIdleFor: pairing UNKNOWN (undef, the read died) -> 0');
+}
+{
+    clear_world();
+    my ($m, $s, $d) = ('aa:94:70:00:00:05', 'aa:94:70:00:00:06', 'aa:94:70:00:00:07');
+    my $master = Test::Client->new($m, synced => 1);
+    my $slave  = Test::Client->new($s, synced => 1, slave => 1, mstr => $master);
+    my $disc   = Test::ClientDisc->new($d);
+    connect_off($_) for ($m, $s, $d);
+    is($DM->lazyIdleFor($slave), 0, 'lazyIdleFor: a sync SLAVE -> 0 (its daemon runs on the master; the slave never owns one)');
+    is($DM->lazyIdleFor($master), 1, 'lazyIdleFor: the sync MASTER of a paired Connect-off group, no helper -> 1');
+    is($DM->lazyIdleFor($disc), 0, 'lazyIdleFor: a DISCONNECTED client -> 0');
+}
+{
+    clear_world();
+    my $mac = 'aa:94:70:00:00:08';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    is($DM->lazyIdleFor($c), 1, 'lazyIdleFor: idle before the first demand -> 1');
+    ok($DM->startHelper($mac, { demand => 1 }), 'lazyIdleFor: (setup) a demand start gives a daemon');
+    is(registered($mac), 1, 'lazyIdleFor: (setup) the daemon is registered');
+    is($DM->lazyIdleFor($c), 0, 'lazyIdleFor: a REGISTERED helper -> 0 (the daemon runs, the plain entry shows)');
+    poll_at($T0);
+    poll_at($T0 + $GRACE);
+    is(registered($mac), 0, 'lazyIdleFor: (setup) the idle grace stopped it');
+    is($DM->lazyIdleFor($c), 1, 'lazyIdleFor: back to 1 after the lazy stop - the neutral state again');
+}
+
+# ============================================================
+# 94 review fix CR-01: a DEAD helper dropped on an idle lazy player must also retire its Control/WS
+# pair. The harness stubs SoloistDaemon::new/start/stop, so these cells build a REAL
+# Soloist::Control the way _pollWsPort's on_found does and drive the REAL role entry point
+# (Backend::Soloist control('track', source => 'getNextTrack')). Without the retire step
+# Control->for_client keeps answering for a gone process and getNextTrack never reaches the
+# demand start (queuePendingTrackRequest): the request parks in the stale Control until its budget ends.
+# ============================================================
+# (a failed earlier require leaves an undef %INC slot that cannot be assigned: delete it first)
+for my $f (qw(Slim/Player/Client.pm Slim/Player/Sync.pm Slim/Player/Source.pm Slim/Player/Playlist.pm)) {
+    delete $INC{$f};
+    $INC{$f} = 1;
+}
+{
+    no strict 'refs'; no warnings 'redefine';
+    *{"Slim::Player::Source::playmode"} = sub { 'stop' };
+    *{"Slim::Player::Playlist::song"}   = sub { undef };
+    *{"Slim::Player::Playlist::count"}  = sub { 0 };
+    *{"Test::Client::volume"}           = sub { 50 };
+}
+delete $INC{"Plugins/SpotOn/Soloist/Control.pm"};    # an earlier lazy require (Connect.pm cell) failed without the stubs above
+my $CTL_LOADED = eval { no warnings "redefine"; require Plugins::SpotOn::Soloist::Control; 1 };
+ok($CTL_LOADED, 'CR-01 harness: the real Soloist::Control loads') or diag($@);
+my $CTL = 'Plugins::SpotOn::Soloist::Control';
+
+sub build_control_for {
+    my ($mac) = @_;
+    my $h   = helper_of($mac);
+    my $ctl = $CTL->new(mac => $mac, daemon => $h);
+    $h->_control($ctl);
+    return $ctl;
+}
+sub role_get_next_track {
+    my ($mac, $uri) = @_;
+    my (@errs, @oks);
+    my $out = eval {
+        $DM->backendFor($mac)->control('track', source => 'getNextTrack', url => $uri, position_ms => 0,
+            successCb => sub { push @oks, [@_] }, errorCb => sub { push @errs, [@_] });
+    };
+    return ($out // "died: $@", \@oks, \@errs);
+}
+
+SKIP: {
+    skip 'real Control not loadable', 9 unless $CTL_LOADED;
+
+    # (a) the daemon dies while its lazy player is idle: dropped by the poll, Control retired
+    clear_world();
+    my $mac = 'aa:94:90:00:00:01';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    demand_request($mac);
+    my $h = helper_of($mac);
+    $h->_pendingTrackRequest(undef);
+    my $ctl = build_control_for($mac);
+    is($CTL->for_client($mac), $ctl, 'CR-01 setup: the daemon\'s Control is registered');
+    $h->_proc->die;                          # dies on its own while the player is idle
+    poll_at($T0);
+    is(registered($mac), 0, 'CR-01: the dead lazy-idle helper is dropped by the poll');
+    is($CTL->for_client($mac), undef, 'CR-01: ... and its Control is no longer registered (Control->for_client undef)');
+
+    # (b) the next play constructs exactly one daemon through the real role entry
+    ($NEW_CALLS, @START_CALLS) = (0);
+    $c->playBrowse('spoton://track:2222222222222222222222');
+    my ($out, $oks, $errs) = role_get_next_track($mac, 'spoton://track:2222222222222222222222');
+    is($out, 'ok', 'CR-01: getNextTrack after the idle death answers ok');
+    is($NEW_CALLS, 1, 'CR-01: the next play constructs exactly one daemon (the demand start is reached)');
+    is(scalar(grep { $_->[1]{demand} } @START_CALLS), 1, 'CR-01: through exactly one startHelper with { demand => 1 }');
+    is(registered($mac), 1, 'CR-01: the new daemon is registered');
+    is(scalar(@$errs), 0, 'CR-01: the play is not released with an error');
+
+    # (c) the same cleanup through the refusing lazy gate of startHelper (a dead helper of an idle lazy player)
+    clear_world();
+    my $mac2 = 'aa:94:90:00:00:02';
+    Test::Client->new($mac2);
+    connect_off($mac2);
+    demand_request($mac2);
+    my $h2 = helper_of($mac2);
+    $h2->_pendingTrackRequest(undef);
+    build_control_for($mac2);
+    $h2->_proc->die;
+    $DM->startHelper($mac2);                 # the 60 s watchdog: refused at the lazy gate, dead helper cleaned
+    is($CTL->for_client($mac2), undef, 'CR-01: the lazy gate\'s dead-helper cleanup retires the Control too');
+}
+
+# ============================================================
+# 94 review fix WR-01: the busy term reads BOTH songs of the LMS queue. During a gapless change a
+# non-SpotOn title is still the playingSong while the next SpotOn title is already requested/streamed
+# (streamingSong): the daemon must not be stopped under it.
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:91:00:00:01';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+    $c->playBrowse('file:///music/interlude.flac');           # playing a local title (not stopped)
+    $c->{surl} = 'spoton://track:3333333333333333333333';      # ... the next SpotOn title is already streaming
+    is($DM->_lazyBusy($c), 1, 'WR-01: playingSong = file, streamingSong = spoton -> busy');
+    run_polls($T0, $T0 + 3 * $GRACE);
+    is(registered($mac), 1, 'WR-01: the daemon survives far beyond the grace while the next SpotOn title streams');
+
+    $c->{surl} = undef;                                        # the queue holds only the local title now
+    is($DM->_lazyBusy($c), 0, 'WR-01: playingSong = file, no streamingSong -> not busy');
+    my $t = $T0 + 3 * $GRACE + 5;
+    poll_at($t);
+    poll_at($t + $GRACE);
+    is(registered($mac), 0, 'WR-01: with no SpotOn title on the queue the grace stops it');
+
+    $c->{surl} = 'file:///music/other.flac';
+    is($DM->_lazyBusy($c), 0, 'WR-01: playingSong = file, streamingSong = file -> not busy');
+    $c->{surl} = undef;
+    $c->playBrowse;                                            # playingSong = spoton (existing behaviour)
+    is($DM->_lazyBusy($c), 1, 'WR-01: playingSong = spoton -> busy (unchanged)');
+}
+
+# ============================================================
+# 94 review fix WR-02 (product owner: "fix it now"): POWER-OFF = IDLE. LMS pauses (not stops) a player
+# at power-off (powerOnResume default PauseOff-PlayOn), so a powered-off player sits PAUSED on a SpotOn
+# title for as long as it is off. A powered-off player is not busy: the idle stamp runs and the daemon
+# stops after the grace. The next play from the off player is a cold start without a Control.
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:92:00:00:01';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+    $c->playBrowse;
+    run_polls($T0, $T0 + 2 * $GRACE);
+    is(registered($mac), 1, 'WR-02 setup: a playing powered-on player keeps its daemon');
+    $c->pauseIt;
+    run_polls($T0 + 2 * $GRACE + 5, $T0 + 4 * $GRACE);
+    is(registered($mac), 1, 'WR-02: a PAUSED powered-ON player keeps its daemon (resume stays instant, D-01)');
+
+    $c->power(0);                                              # what LMS leaves behind: paused + power off
+    is($DM->_lazyBusy($c), 0, 'WR-02: a powered-off paused SpotOn player is NOT busy');
+    my $t = $T0 + 4 * $GRACE + 5;
+    @STOP_MACS = ();
+    poll_at($t);                                               # the idle stamp runs
+    poll_at($t + $GRACE - 5);
+    is(registered($mac), 1, 'WR-02: powered off < grace: the daemon is still there');
+    poll_at($t + $GRACE);
+    is(registered($mac), 0, 'WR-02: powered off for the grace: the daemon stops');
+    is(scalar(grep { $_ eq $mac } @STOP_MACS), 1, 'WR-02: through exactly one stopHelper');
+    is($DM->crashStateSnapshot($mac), undef, 'WR-02: no crash state - an intentional stop');
+    is($CTL->for_client($mac), undef, 'WR-02: no Control left for the stopped daemon');
+
+    # the next play from the off player (power-on resume) is a cold start without a Control
+    $c->power(1);
+    ($NEW_CALLS, @START_CALLS) = (0);
+    my ($out, $oks, $errs) = role_get_next_track($mac, 'spoton://track:4444444444444444444444');
+    is($out, 'ok', 'WR-02: the play after power-on is accepted by the role');
+    is($NEW_CALLS, 1, 'WR-02: ... and cold-starts exactly one daemon (demand start, no Control needed)');
+    is(registered($mac), 1, 'WR-02: ... which is registered');
+    is(scalar(@$errs), 0, 'WR-02: ... without an error release');
+}
+{
+    package Test::ClientNoPower;
+    our @ISA = ('Test::Client');
+    sub power { die "no power accessor\n"; }
+    sub can { my ($s, $m) = @_; return $m eq 'power' ? undef : $s->SUPER::can($m); }
+}
+{
+    # a powered-off player with a track request in flight is still busy (the request wins)
+    clear_world();
+    my $mac = 'aa:94:92:00:00:02';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $c->power(0);
+    demand_request($mac);
+    is($DM->_lazyBusy($c), 1, 'WR-02: a powered-off player with a stored track request is busy');
+    # an off client without a power accessor keeps the old behaviour (guarded by can)
+    my $np = bless { id => 'aa:94:92:00:00:03', stopped => 0, paused => 1, url => 'spoton://track:1' }, 'Test::ClientNoPower';
+    is($DM->_lazyBusy($np), 1, 'WR-02: a client without a power accessor is judged by the play state only (paused SpotOn = busy)');
+}
+
+# ============================================================
+# 94 review fix WR-03: the idle stamp predates the pairing. An unpaired Connect-off player runs eagerly
+# (it must be visible to be paired), sits idle for hours with an old stamp, and at pairedForMac 0 -> 1
+# it turns lazy. The grace restarts at that edge: the freshly paired player is NOT stopped within 5 s
+# (it would race the quality reconcile and the device the user just selected would vanish). Switching
+# Connect OFF on a long-idle paired player keeps its immediate stop (D-03).
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:93:00:00:01';
+    Test::Client->new($mac);
+    connect_off($mac);
+    $PAIRED{$mac} = 0;
+    ok($DM->startHelper($mac), 'WR-03 setup: an unpaired Connect-off player runs eagerly');
+    run_polls($T0, $T0 + 3600);
+    is(registered($mac), 1, 'WR-03 setup: still running after 1 h idle (unpaired)');
+
+    $PAIRED{$mac} = 1;                                        # the user taps the player in the Spotify app
+    my $t = $T0 + 3605;
+    poll_at($t);
+    is(registered($mac), 1, 'WR-03: the freshly paired player survives the first poll after pairing');
+    poll_at($t + 5);
+    poll_at($t + $GRACE - 5);
+    is(registered($mac), 1, 'WR-03: ... and every poll inside the new grace');
+    poll_at($t + $GRACE);
+    is(registered($mac), 0, 'WR-03: ... and stops only after a full grace from the pairing');
+}
+{
+    # the grace restarts at the pairing edge, not at every poll: a paired player that was already lazy keeps its clock
+    clear_world();
+    my $mac = 'aa:94:93:00:00:02';
+    Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+    poll_at($T0);
+    poll_at($T0 + $GRACE - 5);
+    poll_at($T0 + $GRACE);
+    is(registered($mac), 0, 'WR-03 negative: an already-paired lazy daemon still stops one grace after its first idle poll');
+}
+{
+    # the Connect toggle keeps its immediate stop (no pairing edge involved)
+    clear_world();
+    my $mac = 'aa:94:93:00:00:03';
+    Test::Client->new($mac);
+    connect_on($mac);
+    $DM->startHelper($mac);
+    run_polls($T0, $T0 + 2 * $GRACE);
+    connect_off($mac);
+    poll_at($T0 + 2 * $GRACE + 5);
+    is(registered($mac), 0, 'WR-03 negative: Connect switched off on a long-idle paired daemon still stops at the next poll');
+}
+{
+    # an unknown pairing read (die) is no edge; it must not reset or stop anything
+    clear_world();
+    my $mac = 'aa:94:93:00:00:04';
+    Test::Client->new($mac);
+    connect_off($mac);
+    $PAIRED{$mac} = 0;
+    $DM->startHelper($mac);
+    run_polls($T0, $T0 + 600);
+    $PAIRED{$mac} = 'DIE';
+    run_polls($T0 + 605, $T0 + 700);
+    is(registered($mac), 1, 'WR-03: an unknown pairing (read dies) keeps the eager daemon');
+}
+
+# ============================================================
+# 94 review fix WR-06: a daemon that dies while its lazy player is idle is dropped UNCOUNTED (D-05) but
+# no longer silently: one warn line names the MAC and the exit code, so "the first title after a pause
+# did not start" can be tied to a process death. The counted busy path logs its own crash line.
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:94:00:00:01';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_proc(Test::FakeProc->new(status => 3 << 8, alive => 0));      # exits with code 3 while the player is idle
+    @Slim::Utils::Log::WARNS = ();
+    poll_at($T0);
+    is(registered($mac), 0, 'WR-06 setup: the dead lazy-idle helper is dropped');
+    my @w = grep { /\Q$mac\E/ && /exited while its player was idle/ } @Slim::Utils::Log::WARNS;
+    is(scalar(@w), 1, 'WR-06: exactly one warn line names the MAC and the idle death');
+    like($w[0] // '', qr/exit code 3/, 'WR-06: the warn line carries the exit code');
+    like($w[0] // '', qr/not counted/, 'WR-06: the warn line says the drop is not counted');
+    is($DM->crashStateSnapshot($mac), undef, 'WR-06: the drop stays uncounted (no crash state)');
+}
+{
+    # a busy death keeps the counted path and does NOT log the idle-death line
+    clear_world();
+    my $mac = 'aa:94:94:00:00:02';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_pendingTrackRequest({ uri => 'spoton://track:x', posMs => 0, opts => {} });
+    $h->_proc->die;
+    @Slim::Utils::Log::WARNS = ();
+    poll_at($T0);
+    is(scalar(grep { /exited while its player was idle/ } @Slim::Utils::Log::WARNS), 0, 'WR-06: a BUSY death logs no idle-death line (it is counted)');
+    is($DM->crashStateSnapshot($mac)->{count}, 1, 'WR-06: a BUSY death is still counted');
+}
+
+# ============================================================
+# 94 review fix WR-04: lazyIdleFor answers 1 only while a daemon COULD start on demand. With the build
+# expired, the spak key missing or the binary missing, "no helper" means "cannot start", not "idle on
+# purpose": the neutral "idle, starts on playback" must not hide it. The readiness is read PURELY
+# (the status poll is an informational reader: it must never activate the binary).
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:95:00:00:01';
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    is($DM->lazyIdleFor($c), 1, 'WR-04 setup: a ready build -> 1');
+
+    Slim::Utils::Cache->new('spoton', 4)->set('spoton_soloist_expired', 1);
+    is($DM->backendPrereqState('soloist'), 'soloist_build_expired', 'WR-04 setup: the expiry flag makes the prerequisite state soloist_build_expired');
+    is($DM->lazyIdleFor($c), 0, 'WR-04: build EXPIRED -> 0 (no neutral idle: no daemon can start)');
+    Slim::Utils::Cache->new('spoton', 4)->remove('spoton_soloist_expired');
+    is($DM->lazyIdleFor($c), 1, 'WR-04: expiry flag cleared -> 1 again');
+
+    {
+        local $main::FAKE_HAS_KEY = 0;
+        is($DM->backendPrereqState('soloist'), 'soloist_missing_key', 'WR-04 setup: no key -> soloist_missing_key');
+        is($DM->lazyIdleFor($c), 0, 'WR-04: spak key MISSING -> 0');
+    }
+    {
+        local $main::FAKE_BIN_PRESENT = 0;
+        local *Plugins::SpotOn::Soloist::get = sub { return undef };
+        is($DM->backendPrereqState('soloist'), 'soloist_missing_binary', 'WR-04 setup: no binary -> soloist_missing_binary');
+        is($DM->lazyIdleFor($c), 0, 'WR-04: binary MISSING -> 0');
+    }
+    is($DM->lazyIdleFor($c), 1, 'WR-04: everything restored -> 1');
+
+    # the read is PURE: it never calls the activating Soloist->get
+    my $gets = 0;
+    {
+        no warnings 'redefine';
+        local *Plugins::SpotOn::Soloist::get = sub { $gets++; return $main::FAKE_BINARY };
+        $DM->lazyIdleFor($c) for 1 .. 3;
+    }
+    is($gets, 0, 'WR-04: lazyIdleFor never activates the binary (no Soloist->get call)');
+
+    # the role hook itself
+    ok($SR->can('canStartNow'), 'WR-04: Backend::Soloist has canStartNow');
+    is($SR->canStartNow, 1, 'WR-04: canStartNow -> 1 with binary and key');
+    { local $main::FAKE_HAS_KEY = 0;     is($SR->canStartNow, 0, 'WR-04: canStartNow -> 0 without the key'); }
+    { local $main::FAKE_BIN_PRESENT = 0; is($SR->canStartNow, 0, 'WR-04: canStartNow -> 0 without the binary'); }
+}
+
+# ============================================================
+# 94 review fix IN-01: the lazy poll code decides through the role hook lazyWhenConnectOff, not through a
+# backend-name test, and through the HELPER'S OWN role (a leftover librespot daemon of a backend switch
+# keeps its own lifecycle even while the pref says soloist and the player reads lazy).
+# ============================================================
+{
+    clear_world();
+    my $mac = 'aa:94:96:00:00:01';
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $soloHelper = $DM->startHelper($mac, { demand => 1 });
+    require Plugins::SpotOn::Unified::Daemon;
+    my $libHelper  = Plugins::SpotOn::Unified::Daemon->new($mac);        # the librespot stub: backendName 'librespot'
+    is($libHelper->backendName, 'librespot', 'IN-01 setup: the stub helper is a librespot one');
+    is($DM->_helperLazyCapable($soloHelper), 1, 'IN-01: a Soloist helper is lazy-capable (its role hook answers 1)');
+    is($DM->_helperLazyCapable($libHelper),  0, 'IN-01: a librespot helper is not (its role hook answers 0)');
+    is($DM->_helperLazyCapable(undef),       0, 'IN-01: no helper is not');
+    is($DM->_lazyIdleHelper($soloHelper), 1, 'IN-01: the idle lazy Soloist helper reads lazy-idle');
+    is($DM->_lazyIdleHelper($libHelper),  0,
+        'IN-01: a leftover librespot helper is never lazy-idle, although the pref is soloist and the player reads lazy');
+
+    # the poll code carries no backend-name test: the stamp block and the dead-branch gate use the hook
+    my $src = do { local $/; open(my $fh, '<', $module) or die; <$fh> };
+    my ($stamp) = $src =~ /(94-01 \(CONN-01, D-01\/D-02\): the idle stamp.*?84\.1 plan 03 \(D-04\/D-05\/D-06\))/s;
+    ok(length($stamp // ''), 'IN-01 setup: the idle-stamp block was found in the core');
+    unlike($stamp // '', qr/backendName\s+eq\s+'soloist'/, 'IN-01: the idle-stamp block has no backend-name test');
+    unlike($src, qr/\$isSoloist\s*&&\s*\$class->_lazyIdleHelper/, 'IN-01: the dead-branch drop has no backend-name test');
+}
+
+clear_world();
+done_testing();

@@ -196,6 +196,7 @@ sub alive      { return $_[0]->{alive} // 1; }
 sub name       { return $_[0]->{name}; }
 sub mac        { return $_[0]->{mac}; }
 sub _spawnTime { return $_[0]->{_spawnTime}; }
+sub _staleWsPortSig { return $_[0]->{_staleWsPortSig}; }    # GH #244: identity of a ws.port that survived start()'s unlink
 
 package Test::FakeWsClient;
 sub new   { return bless { writes => [] }, shift; }
@@ -225,6 +226,7 @@ sub new_ws_with_daemon {
         alive      => ($args{alive} // 1),
         mac        => ($args{mac} // 'aa:bb:cc:dd:ee:ff'),
         _spawnTime => $args{_spawnTime},
+        _staleWsPortSig => $args{_staleWsPortSig},
     );
     my $ws = Plugins::SpotOn::Unified::SoloistWS->new(
         daemon => $daemon,
@@ -685,10 +687,34 @@ sub write_port_file {
     is($ws->_readPort, 9999, "_readPort: fresh file with mtime >= spawnTime -> port read");
 }
 
+# GH #244: freshness is an IDENTITY check, not a clock check. A filesystem
+# whose clock lags the LMS host (network/FUSE-backed /config) stamps every
+# fresh ws.port with an mtime before _spawnTime; the old mtime guard refused
+# it forever. The file's mtime must not matter.
 {
     my ($ws, $daemon) = new_ws_with_daemon(mac => 'ff:ff:ff:ff:ff:04', _spawnTime => time());
     write_port_file($daemon->mac, "9999\n", time() - 100);
-    is($ws->_readPort, undef, "_readPort: stale file (utime spawnTime-100) -> undef");
+    is($ws->_readPort, 9999,
+        "#244: _readPort reads a fresh ws.port whose mtime lags the host clock (spawnTime-100)");
+}
+
+# The stale case that remains: a ws.port that already existed when the daemon
+# was spawned and could not be unlinked. start() records its identity on the
+# daemon (_staleWsPortSig); only that exact file is refused.
+{
+    require Plugins::SpotOn::Unified::WsPortFile;
+    my ($ws0, $daemon0) = new_ws_with_daemon(mac => 'ff:ff:ff:ff:ff:07', _spawnTime => time());
+    write_port_file($daemon0->mac, "9999\n");
+    (my $clean = $daemon0->mac) =~ s/://g;
+    my (undef, $staleId) = Plugins::SpotOn::Unified::WsPortFile::readPort("$data_root/$clean/ws.port");
+
+    my ($ws, $daemon) = new_ws_with_daemon(mac => 'ff:ff:ff:ff:ff:07', _spawnTime => time(), _staleWsPortSig => $staleId);
+    is($ws->_readPort, undef,
+        "_readPort: the ws.port that survived start()'s unlink (recorded identity) -> undef");
+
+    write_port_file($daemon->mac, "9998\n");
+    is($ws->_readPort, 9998,
+        "_readPort: once the daemon replaces that file with its own port -> read");
 }
 
 {

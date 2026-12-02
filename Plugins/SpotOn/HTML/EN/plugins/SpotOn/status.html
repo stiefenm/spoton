@@ -94,6 +94,8 @@ header p {
 .dot-dead { color: #e53935; }
 .dot-unknown { color: rgba(224,224,224,0.3); }
 .dot-warn { color: #f5a623; }
+/* 94-02 (D-04): a lazy Connect-off player with no daemon is idle on purpose - neutral, never the red of dot-dead. */
+.dot-idle { color: #7e9bb3; }
 .error-row {
     padding: 4px 0;
     font-size: 13px;
@@ -275,7 +277,12 @@ footer {
             var nameLbl = document.createElement('span');
             nameLbl.className = 'metric-label';
             var dot = document.createElement('span');
-            dot.className = d.alive ? 'dot-alive' : 'dot-dead';
+            // 94-02 (D-04): a lazy-idle entry (Connect off, paired, no daemon yet) is a third, neutral state
+            // ahead of the alive/dead decision; it is never drawn as dead.
+            // 94 review WR-05: the neutral dot is for a lazy player with a CLEAN history only. A recorded health stop
+            // (no_login, ...) or a live crash incident survives the daemon and is drawn as a warning, not as peace.
+            var lazyFault = !!(d.lazyIdle && ((d.health && d.health.last_reason) || (d.lastCrash && d.lastCrash.count)));
+            dot.className = d.lazyIdle ? (lazyFault ? 'dot-warn' : 'dot-idle') : (d.alive ? 'dot-alive' : 'dot-dead');
             dot.textContent = '\u25CF ';
             nameLbl.appendChild(dot);
             var playerName = (d.name && d.name !== d.mac) ? d.name : d.mac;
@@ -291,7 +298,7 @@ footer {
             }
             var statusVal = document.createElement('span');
             statusVal.className = 'metric-value';
-            statusVal.textContent = d.alive ? 'alive' : 'dead';
+            statusVal.textContent = d.lazyIdle ? (lazyFault ? 'idle, last start failed' : 'idle, starts on playback') : (d.alive ? 'alive' : 'dead');
             nameRow.appendChild(nameLbl);
             nameRow.appendChild(statusVal);
             body.appendChild(nameRow);
@@ -307,12 +314,26 @@ footer {
                 body.appendChild(playRow);
             }
 
-            body.appendChild(createMetricRow('PID', d.pid ? String(d.pid) : '-', 'mono'));
-            body.appendChild(createMetricRow('Uptime', formatUptime(d.uptime)));
+            // 94-02 (D-04): the PID, Uptime, Stream Port and Paired/WS rows describe a running daemon; for a lazy-idle
+            // entry they would read as faults ('PID -', 'WS: Down') under the neutral headline, so they are not drawn.
+            // 'Connect: No' stays: it is true and explains why the player is lazy.
+            if (!d.lazyIdle) {
+                body.appendChild(createMetricRow('PID', d.pid ? String(d.pid) : '-', 'mono'));
+                body.appendChild(createMetricRow('Uptime', formatUptime(d.uptime)));
+            }
             body.appendChild(createMetricRow('Connect', d.connectEnabled ? 'Yes' : 'No'));
-            body.appendChild(createMetricRow('Stream Port', d.streamPort != null ? String(d.streamPort) : '-', 'mono'));
+            // 94 review WR-05: why the idle entry is a warning (textContent only, fixed fields)
+            if (lazyFault && d.health && d.health.last_reason) {
+                body.appendChild(createMetricRow('Last stop', String(d.health.last_reason)));
+            }
+            if (lazyFault && d.lastCrash && d.lastCrash.count) {
+                body.appendChild(createMetricRow('Crashes', String(d.lastCrash.count)));
+            }
+            if (!d.lazyIdle) {
+                body.appendChild(createMetricRow('Stream Port', d.streamPort != null ? String(d.streamPort) : '-', 'mono'));
+            }
 
-            if (d.paired !== undefined && d.paired !== null) {
+            if (!d.lazyIdle && d.paired !== undefined && d.paired !== null) {
                 body.appendChild(createMetricRow('Paired', d.paired ? 'Yes' : 'No'));
                 body.appendChild(createMetricRow('WS', d.wsConnected ? 'Connected' : 'Down'));
             }
@@ -509,11 +530,14 @@ footer {
             var connect = h.connect || {};
             // 79-60 (forum #333 B): under Soloist the row reads the account's
             // daemons and names the player of an active Connect session.
+            // 94-02 (D-04): an account whose players are all lazy-idle (Connect off, no daemon yet) is idle on purpose,
+            // neutral and never the red 'Stopped'.
             var connectLabel = connect.alive
                 ? 'Running (PID ' + connect.pid + ', ' + formatUptime(connect.uptime) + ')'
                   + (connect.connectActive ? ', Connect: ' + connect.connectActive : '')
-                : 'Stopped';
-            body.appendChild(createMetricRow('Connect', connectLabel, connect.alive ? 'dot-alive' : 'dot-dead'));
+                : (connect.lazyIdle ? 'Idle (starts on playback)' : 'Stopped');
+            body.appendChild(createMetricRow('Connect', connectLabel,
+                connect.alive ? 'dot-alive' : (connect.lazyIdle ? 'dot-idle' : 'dot-dead')));
 
             // Audio Keys
             var audioKey = h.audioKey || {};

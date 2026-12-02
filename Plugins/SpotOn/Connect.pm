@@ -1746,12 +1746,48 @@ sub _onPause {
             && !$client->pluginData('pendingConnect')
             && Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0) >= CONNECT_START_GRACE)
         {
-            main::INFOLOG && $log->is_info && $log->info(sprintf(
-                "D-16: stale Connect claim on %s - no live connect stream, no pending start, "
-                . "grace expired (%.1fs ago). Releasing claim, NOT forwarding pause to daemon.",
-                $client->id,
-                Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0)
-            ));
+            # Debug session claim-lms-c2-fail (2026-12-01): "no live connect song" is also what
+            # a LIVE session looks like right after an LMS `playlist clear`. LMS stops the
+            # controller (which queues this `playlist stop` notification) and then empties the
+            # song queue, so playingSong() is already undef here. The silent release left the
+            # daemon PLAYING without a claim: it answers the next play tap in the app with
+            # `change` only, which the connect-guard drops, and never with `resume` (the helper
+            # sends that only after a Paused event), so LMS stayed on stop.
+            # The two cases are told apart by the rule _onLmsStop and Control::requestPause
+            # use (WR-08): LMS's playmode when the notification is delivered. `play` means
+            # something else is starting (the Browse `playlist play` this guard was written
+            # for) and the release stays silent. A stop delivered with any other playmode, on
+            # a session that is not known to be paused, is the user stopping a live session:
+            # the daemon is paused first (labelled as a stop, like the tail below does for a
+            # stop on a live connect song), then the claim is released as before. A device
+            # that is no longer active answers 409, which is harmless (GH #159 comment above).
+            my $lmsMode  = Slim::Player::Source::playmode($client) // '';
+            my $liveStop = $isStop
+                && $lmsMode ne 'play'
+                && !($client->pluginData('connectSessionPaused') // 0);
+            if ($liveStop) {
+                main::INFOLOG && $log->is_info && $log->info(sprintf(
+                    "D-16: Connect claim on %s without a connect song after an LMS stop (playmode %s, "
+                    . "session not paused, grace expired %.1fs ago) - a live session was stopped in LMS: "
+                    . "forwarding pause to daemon, then releasing claim.",
+                    $client->id,
+                    ($lmsMode eq '' ? 'none' : $lmsMode),
+                    Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0)
+                ));
+                my $outcome = $be->control('pause', isStop => 1, source => 'lms_stop');
+                main::INFOLOG && $log->is_info && $log->info(
+                    "_onPause: control(pause) -> $outcome for " . ($client->id // '?')
+                    . " (live session stopped in LMS, D-16 release follows)"
+                );
+            }
+            else {
+                main::INFOLOG && $log->is_info && $log->info(sprintf(
+                    "D-16: stale Connect claim on %s - no live connect stream, no pending start, "
+                    . "grace expired (%.1fs ago). Releasing claim, NOT forwarding pause to daemon.",
+                    $client->id,
+                    Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0)
+                ));
+            }
             # 83.1-07 (D-C3 group E): D-D2 visibility for this retained release
             # path too (see the matching log in _onNewSong's D-16 block).
             $log->warn("Connect claim released by _onPause (D-D2)");

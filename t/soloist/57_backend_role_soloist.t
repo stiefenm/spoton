@@ -1166,6 +1166,14 @@ like($control_src, qr/\('spottyconnect', \$cmd/, "events: Control's _emit dispat
     is(eval { $S->authHealthListsPlayers }, 1, 'R1 CR-01: soloist authHealthListsPlayers -> 1');
 }
 
+# 94-01 (CONN-01): the lazy-daemon hook the core asks before it skips an eager start or
+# stops an idle daemon (DaemonManager::_lazyApplies). Soloist answers 1, librespot 0.
+{
+    ok($S->can('lazyWhenConnectOff'), '94-01: soloist lazyWhenConnectOff exists');
+    is(eval { $S->lazyWhenConnectOff }, 1, '94-01: soloist lazyWhenConnectOff -> 1');
+    ok($S->can('pairedForMac'), '94-01: soloist pairedForMac exists (the lazy predicate reads it, == 1 only)');
+}
+
 # 79-68 T3 item-bridge e (D-35a): query('currentItem') -> a copy of Control's observed->{currentItem}; it never asks the
 # helper for a queue (no get_queue); without a Control instance -> undef; the librespot role has no opinion.
 {

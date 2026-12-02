@@ -486,6 +486,10 @@ our %fake_switched_at      = ();
 # keyed by MAC -- $fake_health{$mac} is a plain hashref shaped like the
 # real %soloistHealth record (last_reason, last_at) or absent entirely.
 our %fake_health = ();
+# 94-02 (D-04): the public lazy-idle read DaemonManager->lazyIdleFor($client); a per-mac fixture here, the real
+# predicate is proven against the real module in t/soloist/94_lazy_daemon_soloist.t.
+our %fake_lazy_idle = ();
+sub lazyIdleFor          { my ($class, $c) = @_; return $fake_lazy_idle{ $c->id } ? 1 : 0; }
 sub scheduleInit         { $schedule_init_calls++ }
 sub helperInstances      { return @fake_helpers }
 sub pendingBinarySwitches { return { %fake_pending_switches } }
@@ -525,6 +529,7 @@ sub reset_calls     {
     %fake_pending_switches = ();
     %fake_switched_at      = ();
     %fake_health           = ();
+    %fake_lazy_idle        = ();
 }
 
 package Plugins::SpotOn::Unified::DaemonManager::FakeHelper;
@@ -1835,6 +1840,104 @@ sub tt60_render {
     ok($has->($sol->{strings}, 'PLUGIN_SPOTON_STREAM_FORMAT_MP3_LMS') && $has->($lib->{strings}, 'PLUGIN_SPOTON_STREAM_FORMAT_MP3_LMS'),
         '79-60: the MP3 line (bitrate set in LMS) is shown under both backends');
     like($tpl, qr/'PLUGIN_SPOTON_STREAM_FORMAT_MP3_LMS'\s*\|\s*string\(mp3Limit\)\s*\|\s*html/, '79-60: the MP3 line takes the current limit (mp3Limit) through string() and the html filter');
+}
+
+# ============================================================
+# 94-02 (CONN-01, D-04): the per-player daemon cell of settings/basic.html. A paired Connect-off player has no
+# daemon while idle (lazy start, 94-01): settingsInfo hands the template a lazyIdle flag from
+# DaemonManager->lazyIdleFor and basic.html renders the neutral PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE, never the red
+# PLUGIN_SPOTON_SOLOIST_DAEMON_STOPPED.
+# ============================================================
+SKIP: {
+    skip "Settings.pm/Soloist.pm module required for the lazy-idle settings test", 17
+        unless eval { require Plugins::SpotOn::Settings; require Plugins::SpotOn::Soloist; require Plugins::SpotOn::Soloist::Quality;
+                      require Plugins::SpotOn::Backend::Soloist; 1 };
+    my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
+    my $backendBefore = $prefs->get('backend');
+    $prefs->set('backend', 'soloist');
+
+    {
+        package T09::LazyClient;
+        sub new      { my ($c, $id, %a) = @_; return bless { id => $id, %a }, $c }
+        sub id       { return $_[0]->{id} }
+        sub name     { return 'lazy-' . $_[0]->{id} }
+        sub isSynced { return $_[0]->{master} ? 1 : 0 }
+        sub master   { return $_[0]->{master} || $_[0] }
+    }
+    my ($IDLE, $PLAIN, $MST, $SLV, $SLV2, $RUN) = map { "aa:94:02:00:00:0$_" } (1 .. 6);
+    my $master = T09::LazyClient->new($MST);
+    my @clients = (
+        T09::LazyClient->new($IDLE), T09::LazyClient->new($PLAIN), $master,
+        T09::LazyClient->new($SLV, master => $master),
+        T09::LazyClient->new($SLV2, master => T09::LazyClient->new('aa:94:02:00:00:09')),
+        T09::LazyClient->new($RUN),
+    );
+    Slim::Player::Client::set_mock_clients(@clients);
+
+    no warnings 'redefine', 'once';
+    local *Plugins::SpotOn::Soloist::Quality::refreshEffective = sub { };
+    local *Plugins::SpotOn::Soloist::activeVersion = sub { return '1.3.8.70' };
+    local *Plugins::SpotOn::Soloist::isPairedForClient = sub { return 1 };
+    local *Plugins::SpotOn::Unified::DaemonManager::helperForClient = sub {
+        my ($class, $c) = @_;
+        return $c->id eq $RUN ? Plugins::SpotOn::Unified::DaemonManager::FakeHelper->new(alive => 1, backendName => 'soloist') : undef;
+    };
+    local *Plugins::SpotOn::Unified::DaemonManager::FakeHelper::backendName = sub { return 'soloist' };
+    %Plugins::SpotOn::Unified::DaemonManager::fake_lazy_idle = ($IDLE => 1, $MST => 1, $RUN => 1);
+
+    my $params = {};
+    my $lived = eval { Plugins::SpotOn::Settings->handler(undef, $params, sub { }, undef, undef); 1 };
+    ok($lived, '94-02 settingsInfo: the soloist settings render lives with a lazy-idle player') or diag($@);
+    my %row = map { ($_->{mac} => $_) } @{ $params->{soloistPlayers} || [] };
+    is(scalar(keys %row), 6, '94-02 settingsInfo: six listed players');
+    is($row{$IDLE}{lazyIdle}, 1, '94-02 D-04: a paired Connect-off helper-less player has lazyIdle 1');
+    is($row{$IDLE}{daemonAlive}, 0, '94-02 D-04: ... and daemonAlive stays 0 (unchanged)');
+    is($row{$PLAIN}{lazyIdle}, 0, '94-02 D-04: a player the core does not call lazy has lazyIdle 0');
+    is($row{$SLV}{lazyIdle}, 1, '94-02 D-04: a sync slave of a lazy-idle master reads idle too (its daemon would be the master\'s)');
+    is($row{$SLV2}{lazyIdle}, 0, '94-02 D-04: a sync slave of a master that is not lazy has lazyIdle 0');
+    is($row{$RUN}{daemonAlive}, 1, '94-02 D-04: (setup) a running Soloist daemon reads daemonAlive 1');
+    is($row{$RUN}{lazyIdle}, 0, '94-02 D-04: a running daemon is never lazyIdle, whatever the core answers');
+    {
+        local *Plugins::SpotOn::Unified::DaemonManager::lazyIdleFor = sub { die "boom\n" };
+        my $p2 = {};
+        my $ok2 = eval { Plugins::SpotOn::Settings->handler(undef, $p2, sub { }, undef, undef); 1 };
+        ok($ok2, '94-02: a lazyIdleFor that dies does not take the settings page down') or diag($@);
+        is(join(',', map { $_->{lazyIdle} } @{ $p2->{soloistPlayers} || [] }), '0,0,0,0,0,0', '94-02: ... and every player reads lazyIdle 0 (the plain reading)');
+    }
+
+    # the template cell: evaluate the IF/ELSIF/ELSE chain of the per-player daemon cell over a row
+    my $tpl_file = "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/basic.html";
+    my $tpl = do { open(my $fh, '<', $tpl_file) or die "$tpl_file: $!"; local $/; <$fh> };
+    my ($chain) = $tpl =~ /(\[% IF p\.daemonAlive && p\.loggedIn %\].*?\[% END %\])/s;
+    ok(defined $chain, '94-02 D-04: basic.html carries the per-player daemon cell chain');
+    my $cell = sub {
+        my ($row) = @_;
+        my ($taken, $out) = (0, undef);
+        my $active;
+        for my $part (split /(\[%.*?%\])/s, $chain // '') {
+            if ($part =~ /\A\[%#/) { next }
+            if ($part =~ /\A\[%\s*(IF|ELSIF)\s+(.+?)\s*%\]\z/s) {
+                my ($kw, $cond) = ($1, $2);
+                my $c = 1;
+                for my $v (split /\s*&&\s*/, $cond) { $c &&= ($v =~ /\Ap\.(\w+)\z/ && $row->{$1}) ? 1 : 0 }
+                $active = (!$taken && $c) ? 1 : 0;
+                $taken ||= $c;
+                next;
+            }
+            if ($part =~ /\A\[%\s*ELSE\s*%\]\z/) { $active = $taken ? 0 : 1; $taken = 1; next }
+            if ($part =~ /\A\[%\s*END\s*%\]\z/)  { $active = 0; next }
+            $out .= $part if $active;
+        }
+        return $out // '';
+    };
+    my $idleCell = $cell->($row{$IDLE});
+    like($idleCell, qr/PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE/, '94-02 D-04: a lazy-idle player renders PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE');
+    unlike($idleCell, qr/DAEMON_STOPPED|color:\s*red/, '94-02 D-04: ... never the red PLUGIN_SPOTON_SOLOIST_DAEMON_STOPPED');
+    like($cell->($row{$PLAIN}), qr/DAEMON_STOPPED/, '94-02: a player that is neither running nor lazy-idle still renders the red stopped line');
+    like($cell->($row{$RUN}), qr/DAEMON_RUNNING/, '94-02: a running daemon still renders running');
+
+    Slim::Player::Client::set_mock_clients();
+    $prefs->set('backend', $backendBefore);
 }
 
 done_testing();

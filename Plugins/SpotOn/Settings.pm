@@ -1100,9 +1100,13 @@ sub _collectStatus {
         push @status, '  Daemons:';
         for my $d (@{ $all->{daemons} || [] }) {
             my $health = ref $d->{health} eq 'HASH' ? ($d->{health}{last_reason} // '-') : ($d->{health} // '-');
-            my $line = sprintf('    %s | %s alive=%s pid=%s uptime=%ss connectEnabled=%s streamPort=%s playing=%s paired=%s wsConnected=%s syncGroup=%s controlMode=%s health=%s',
+            # 94-02 (D-04, Advisory 2): lazyIdle=1 marks a lazy player (Connect off, no daemon yet) as idle on purpose in a
+            # pasted diagnostic, not as a dead daemon. A 0|1 flag only, no account id (T-94-03). It sits after playing=
+            # so that account= stays the last field of the line.
+            my $line = sprintf('    %s | %s alive=%s pid=%s uptime=%ss connectEnabled=%s streamPort=%s playing=%s lazyIdle=%s paired=%s wsConnected=%s syncGroup=%s controlMode=%s health=%s',
                 $d->{name} // '?', $d->{mac} // '?', $d->{alive} // '?', $d->{pid} // '?', $d->{uptime} // '?',
                 $d->{connectEnabled} // '?', $d->{streamPort} // '-', $d->{playing} // '?',
+                ($d->{lazyIdle} ? 1 : 0),
                 $d->{paired} // '-', $d->{wsConnected} // '-',
                 (ref $d->{syncGroup} eq 'ARRAY' && @{ $d->{syncGroup} }) ? join(',', @{ $d->{syncGroup} }) : '-',
                 $d->{controlMode} // '-', $health);

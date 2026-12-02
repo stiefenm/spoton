@@ -1067,4 +1067,12 @@ sub slurp { my $f = shift; open(my $fh, '<', $f) or die "$f: $!"; local $/; retu
     is(eval { $L->authHealthListsPlayers }, 0, 'R1 CR-01: librespot authHealthListsPlayers -> 0');
 }
 
+# 94-01 (CONN-01): the lazy-daemon hook. librespot is never lazy, and its pairedForMac stays
+# undef (no pairing concept): the hook short-circuits before that read.
+{
+    ok($L->can('lazyWhenConnectOff'), '94-01: librespot lazyWhenConnectOff exists');
+    is(eval { $L->lazyWhenConnectOff }, 0, '94-01: librespot lazyWhenConnectOff -> 0');
+    is(eval { $L->pairedForMac($MAC) }, undef, '94-01: librespot pairedForMac stays undef (not read by the lazy predicate)');
+}
+
 done_testing();

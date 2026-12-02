@@ -362,6 +362,19 @@ PLUGIN_SPOTON_SOLOIST_DAEMON_STOPPED
 	PL	Demon zatrzymany
 	SV	Daemon stoppad
 
+PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE
+	CS	Nečinný, spustí se při přehrávání
+	DA	Inaktiv, starter ved afspilning
+	DE	Ruhend, startet bei Wiedergabe
+	EN	Idle, starts on playback
+	ES	Inactivo, se inicia al reproducir
+	FR	Inactif, démarre à la lecture
+	IT	Inattivo, si avvia alla riproduzione
+	NL	Inactief, start bij afspelen
+	NO	Inaktiv, starter ved avspilling
+	PL	Bezczynny, uruchamia się przy odtwarzaniu
+	SV	Inaktiv, startar vid uppspelning
+
 PLUGIN_SPOTON_SOLOIST_EXPIRY_DAYS
 	CS	Toto sestavení Soloist vyprší za %s dní
 	DA	Denne Soloist-build udløber om %s dage
@@ -2209,17 +2222,17 @@ PLUGIN_SPOTON_CONNECT_ENABLED_LABEL
 	SV	Aktivera Spotify Connect
 
 PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE
-	CS	S přehráváním Soloist je tento přehrávač v aplikaci Spotify stále uveden, ale SpotOn tam přehrávání odmítne, dokud je Spotify Connect vypnuté.
-	DA	Med Soloist-afspilning vises denne afspiller stadig i Spotify-appen, men SpotOn afviser afspilning dér, så længe Spotify Connect er slået fra.
-	DE	Mit der Soloist-Wiedergabe steht dieser Player weiter in der Spotify-App, SpotOn lehnt die Wiedergabe dort aber ab, solange Spotify Connect aus ist.
-	EN	With the Soloist playback engine this player is still listed in the Spotify app, but SpotOn refuses playback there while Spotify Connect is off.
-	ES	Con la reproducción Soloist este reproductor sigue apareciendo en la app de Spotify, pero SpotOn rechaza la reproducción allí mientras Spotify Connect esté desactivado.
-	FR	Avec la lecture Soloist, ce lecteur reste affiché dans l'application Spotify, mais SpotOn y refuse la lecture tant que Spotify Connect est désactivé.
-	IT	Con la riproduzione Soloist questo player resta visibile nell'app Spotify, ma SpotOn rifiuta la riproduzione lì finché Spotify Connect è disattivato.
-	NL	Met Soloist-weergave blijft deze speler in de Spotify-app staan, maar SpotOn weigert daar het afspelen zolang Spotify Connect uit staat.
-	NO	Med Soloist-avspilling vises denne spilleren fortsatt i Spotify-appen, men SpotOn avviser avspilling der så lenge Spotify Connect er slått av.
-	PL	Przy odtwarzaniu przez Soloist ten odtwarzacz nadal jest widoczny w aplikacji Spotify, ale SpotOn odrzuca tam odtwarzanie, dopóki Spotify Connect jest wyłączone.
-	SV	Med Soloist-uppspelning visas den här spelaren fortfarande i Spotify-appen, men SpotOn avvisar uppspelning där så länge Spotify Connect är avstängt.
+	CS	Při přehrávání Soloist a vypnutém Spotify Connect zařízení Spotify spárovaného přehrávače z aplikace Spotify zmizí, dokud je přehrávač v nečinnosti. SpotOn toto zařízení připojí, když přehráváte z LMS, a krátce po vypnutí přehrávače nebo po krátké nečinnosti ho znovu odpojí; další přehrávání z LMS ho pak připojí znovu, což může chvíli trvat. Dokud je zařízení připojeno, SpotOn odmítne přehrávání zahájené z aplikace Spotify.
+	DA	Med Soloist-afspilning og Spotify Connect slået fra forsvinder Spotify-enheden for en parret afspiller fra Spotify-appen, mens afspilleren er inaktiv. SpotOn forbinder enheden, når du afspiller fra LMS, og afbryder den igen kort efter, at afspilleren er slukket eller har været inaktiv; næste afspilning fra LMS forbinder den så på ny, hvilket kan tage et øjeblik. Mens enheden er forbundet, afviser SpotOn afspilning, der er startet fra Spotify-appen.
+	DE	Mit der Soloist-Wiedergabe und ausgeschaltetem Spotify Connect verschwindet das Spotify-Gerät eines gekoppelten Players aus der Spotify-App, solange der Player ruht. SpotOn verbindet dieses Gerät, sobald in LMS abgespielt wird, und trennt es kurz nach dem Ausschalten des Players oder nach kurzer Ruhezeit wieder; die nächste Wiedergabe in LMS verbindet es dann neu, was einen Moment dauern kann. Solange das Gerät verbunden ist, lehnt SpotOn eine in der Spotify-App gestartete Wiedergabe ab.
+	EN	With the Soloist playback engine and Spotify Connect off, the Spotify device of a paired player disappears from the Spotify app while the player is idle. SpotOn connects that device when you play from LMS and disconnects it again shortly after the player is switched off or left idle; the next play from LMS then connects it afresh, which can take a moment. While the device is connected, SpotOn refuses playback started from the Spotify app.
+	ES	Con la reproducción Soloist y Spotify Connect desactivado, el dispositivo Spotify de un reproductor emparejado desaparece de la app de Spotify mientras el reproductor está inactivo. SpotOn conecta ese dispositivo cuando se reproduce desde LMS y lo desconecta de nuevo poco después de apagar el reproductor o tras un breve tiempo de inactividad; la siguiente reproducción desde LMS lo conecta otra vez, lo que puede tardar un momento. Mientras el dispositivo está conectado, SpotOn rechaza la reproducción iniciada desde la app de Spotify.
+	FR	Avec la lecture Soloist et Spotify Connect désactivé, l'appareil Spotify d'un lecteur associé disparaît de l'application Spotify tant que le lecteur est inactif. SpotOn connecte cet appareil quand la lecture est lancée depuis LMS et le déconnecte de nouveau peu après l'extinction du lecteur ou après une courte période d'inactivité ; la lecture suivante depuis LMS le reconnecte alors, ce qui peut prendre un instant. Tant que l'appareil est connecté, SpotOn refuse la lecture lancée depuis l'application Spotify.
+	IT	Con la riproduzione Soloist e Spotify Connect disattivato, il dispositivo Spotify di un player associato scompare dall'app Spotify finché il player è inattivo. SpotOn collega quel dispositivo quando si riproduce da LMS e lo scollega di nuovo poco dopo lo spegnimento del player o dopo un breve periodo di inattività; la riproduzione successiva da LMS lo ricollega, il che può richiedere un momento. Finché il dispositivo è collegato, SpotOn rifiuta la riproduzione avviata dall'app Spotify.
+	NL	Met Soloist-weergave en Spotify Connect uit verdwijnt het Spotify-apparaat van een gekoppelde speler uit de Spotify-app zolang de speler inactief is. SpotOn verbindt dat apparaat wanneer er vanuit LMS wordt afgespeeld en verbreekt de verbinding kort nadat de speler is uitgeschakeld of na korte inactiviteit weer; het volgende afspelen vanuit LMS verbindt het dan opnieuw, wat even kan duren. Zolang het apparaat verbonden is, weigert SpotOn afspelen dat vanuit de Spotify-app is gestart.
+	NO	Med Soloist-avspilling og Spotify Connect slått av forsvinner Spotify-enheten til en paret spiller fra Spotify-appen mens spilleren er inaktiv. SpotOn kobler til enheten når det spilles fra LMS, og kobler den fra igjen kort tid etter at spilleren er slått av eller har vært inaktiv; neste avspilling fra LMS kobler den til på nytt, noe som kan ta et øyeblikk. Mens enheten er tilkoblet, avviser SpotOn avspilling som er startet fra Spotify-appen.
+	PL	Przy odtwarzaniu przez Soloist i wyłączonym Spotify Connect urządzenie Spotify sparowanego odtwarzacza znika z aplikacji Spotify, gdy odtwarzacz jest bezczynny. SpotOn łączy to urządzenie, gdy odtwarzanie rozpoczyna się z LMS, i rozłącza je ponownie krótko po wyłączeniu odtwarzacza lub po krótkim czasie bezczynności; kolejne odtwarzanie z LMS łączy je od nowa, co może chwilę potrwać. Gdy urządzenie jest połączone, SpotOn odrzuca odtwarzanie rozpoczęte z aplikacji Spotify.
+	SV	Med Soloist-uppspelning och Spotify Connect avstängt försvinner Spotify-enheten för en parkopplad spelare från Spotify-appen medan spelaren är inaktiv. SpotOn ansluter enheten när uppspelning sker från LMS och kopplar från den igen kort efter att spelaren stängts av eller varit inaktiv en kort stund; nästa uppspelning från LMS ansluter den på nytt, vilket kan ta en stund. Medan enheten är ansluten avvisar SpotOn uppspelning som startats från Spotify-appen.
 
 PLUGIN_SPOTON_CONNECT_POWER_OFF
 	CS	Po Connectu vypnout

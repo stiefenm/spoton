@@ -262,24 +262,28 @@ sub _onWsError {
 	$self->_onClosed;
 }
 
-# _readPort($self) -- T-77-04: mtime < spawn = a leftover from a PREVIOUS
-# process, never read as this run's port. `_spawnTime` undef (hand-started
-# daemon, D-09 mechanics) accepts every file -- documented, narrow limit.
+# _readPort($self) -- T-77-04: a leftover from a PREVIOUS process is never read
+# as this run's port. SoloistDaemon::start() unlinks the old port files before
+# the spawn and records the identity of a ws.port that survived the unlink
+# (_staleWsPortSig); only that exact file is refused. GH #244: NOT an
+# `mtime >= _spawnTime` test -- the mtime is the filesystem's clock, which can
+# lag this host's (network/FUSE-backed /config). A daemon without that accessor
+# (hand-started, D-09 mechanics) accepts every well-formed file -- documented,
+# narrow limit.
 sub _readPort {
 	my $self   = shift;
 	my $daemon = $self->daemon or return undef;
 	require Plugins::SpotOn::Soloist;
+	require Plugins::SpotOn::Unified::WsPortFile;
 	require File::Spec;
 
 	my $file = File::Spec->catfile(Plugins::SpotOn::Soloist::dataDirForClient($self->mac), 'ws.port');
-	my @st  = stat($file) or return undef;
-	my $ref = $daemon->can('_spawnTime') ? ($daemon->_spawnTime || 0) : 0;
-	return undef if ($st[9] || 0) < $ref;
+	my ($port, $id) = Plugins::SpotOn::Unified::WsPortFile::readPort($file);
+	return undef unless defined $port;
 
-	open(my $fh, '<', $file) or return undef;
-	my $line = readline($fh);
-	close($fh);
-	return (defined $line && $line =~ /^(\d+)\s*$/) ? $1 + 0 : undef;
+	my $stale = $daemon->can('_staleWsPortSig') ? $daemon->_staleWsPortSig : undef;
+	return undef if defined $stale && $id eq $stale;
+	return $port;
 }
 
 # sendCommand($command, %params) -- returns 0 when not connected. T-22-01/

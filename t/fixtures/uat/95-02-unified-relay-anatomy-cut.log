@@ -1,0 +1,10 @@
+[2026-11-09T09:02:24Z INFO  spoton::unified] [spoton/unified] OGG serial change: 3213425314 -> 3213582527 — continuing rate-limiter timeline
+[2026-11-09T09:03:06Z DEBUG spoton::unified] [spoton/unified] /stream: GET request received
+[2026-11-09T09:03:06Z DEBUG spoton::unified] [spoton/unified] /stream: relay starting, drained 256 stale chunks, kept 0 audio chunks
+[2026-11-09T09:03:06Z DEBUG spoton::unified] [spoton/unified] /stream: replayed 2 OGG header pages
+[2026-11-09T09:03:06Z INFO  spoton::connect] [spoton] /stream relay start — resyncing LMS position to 41.283s (GH #128)
+[2026-11-09T09:03:06Z INFO  spoton::unified] [spoton/unified] Connect sink: channel accepts chunks again after 703 dropped (total 703)
+[2026-11-09T09:04:24Z DEBUG spoton::unified] [spoton/unified] /stream: GET request received
+[2026-11-09T09:04:27Z DEBUG spoton::unified] [spoton/unified] /stream: relay starting, drained 1 stale chunks, kept 1 audio chunks
+[2026-11-09T09:07:59Z DEBUG spoton::unified] [spoton/unified] /stream: GET request received
+[2026-11-09T09:07:59Z DEBUG spoton::unified] [spoton/unified] /stream: relay starting, drained 0 stale chunks, kept 1 audio chunks

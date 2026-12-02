@@ -873,4 +873,22 @@ subtest 'i18n: PLUGIN_SPOTON_STREAMING_MODE* keys have all 11 locales' => sub {
         'PR-4d: a save on this page shows the note at once');
 }
 
+# ============================================================
+# 94-02 (CONN-01, D-04): the Connect-off note next to the Connect switch tells the lazy behaviour. It is still its
+# own paragraph under `IF backend == 'soloist'`, outside every input, and its text no longer says the player is
+# still listed in the Spotify app (an idle lazy player is not).
+# ============================================================
+{
+    my $html = do { open(my $fh, '<', "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/player.html") or die "player.html: $!"; local $/; <$fh> };
+    like($html, qr/\[% IF backend == 'soloist' %\]\s*<p[^>]*>\[% 'PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE' \| string %\]<\/p>\s*\[% END %\]/,
+        "94-02: the Connect-off note stays its own paragraph under IF backend == 'soloist', outside any input");
+    my $connect_at = index($html, 'name="pref_enableSpotifyConnect"');
+    my $note_at    = index($html, "'PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE'");
+    ok($connect_at >= 0 && $note_at > $connect_at, '94-02: the note sits after the Connect switch');
+    unlike($html, qr/is listed in the Spotify app whatever this switch says/, '94-02: the template comment no longer states the retired always-listed behaviour');
+    my $strings = do { open(my $fh, '<:raw', "$project_dir/Plugins/SpotOn/strings.txt") or die "strings.txt: $!"; local $/; <$fh> };
+    my ($en) = $strings =~ /^PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE\n(?:\t[A-Z]{2}\t[^\n]*\n)*?\tEN\t([^\n]*)\n/m;
+    ok(defined $en && $en =~ /disappears from the Spotify app while the player is idle/ && $en !~ /still listed/, '94-02: the EN note says the idle player\'s device disappears from the Spotify app');
+}
+
 done_testing();

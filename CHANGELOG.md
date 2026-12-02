@@ -5,6 +5,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.0-beta.1] - 2026-12-02
+
+**Installing this beta.** This is the first beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it after 4.1.0, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta1 as an update over 4.1.0. Restart LMS after the update.
+
+### Changed
+- **Soloist: Spotify Connect off no longer leaves the player in the Spotify app** - a paired player with Spotify Connect switched off now runs no daemon while it is idle and is not listed in the Spotify app's device list. SpotOn starts the daemon when you play from LMS and stops it again after about a minute of idle time, or when you switch the player off; either way the player leaves the Spotify app's device list, and your next play starts it again. The Status page and SpotOn Settings show such a player as "idle, starts on playback" instead of a stopped daemon, and the note next to the Connect switch describes this. This retires the known issue of 4.1.0 that a Connect-off player stays in the device list while its daemon runs. A player that is not paired yet stays listed so that it can be paired. ([#203](https://github.com/stiefenm/spoton/issues/203))
+
+### Fixed
+- **Soloist: the daemon start no longer times out when the LMS data folder is on NFS or another network or FUSE file system** - the check whether the daemon's port file is fresh no longer compares file times with the server clock, which failed when that file system's clock lagged behind; the reporter confirmed the cause. ([#244](https://github.com/stiefenm/spoton/issues/244))
+- **librespot: Next from LMS or Material no longer plays a short piece of the previous track, and the new track starts sooner** ([#236](https://github.com/stiefenm/spoton/issues/236)). Pausing and then pressing play again can still play a short piece of the old position; this is tracked separately.
+- **librespot: stopping or clearing the LMS playlist during a Spotify Connect session now pauses the session in the Spotify app**, so Play in the app continues it in LMS again (before, LMS stayed stopped).
+
 ## [4.1.0] - 2026-11-27
 
 **SpotOn 4.1 is an update over 4.0.0 for both backends.** SpotOn's librespot helper is built on a current librespot, and accounts that Spotify refuses audio keys for under librespot now get a clear stop instead of a skip through the whole queue. Soloist title changes no longer fall silent after a start, skip or seek, several Spotify accounts can play on one LMS with Soloist, and a playlist started from the Spotify app keeps playing next to plugins like Disable Shuffle. Spotify's own song, artist and playlist radios are new, and the fixes of beta 6 and four more fixes from the last tests are included. The plugin manager offers 4.1.0 as an update over 4.0.0 and over every 4.1 beta. Restart LMS after the update. The sections below summarise what changes when you come from 4.0.0; the 4.1 beta entries further down list every change in detail.

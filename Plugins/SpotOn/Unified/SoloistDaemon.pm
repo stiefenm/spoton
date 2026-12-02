@@ -100,6 +100,7 @@ __PACKAGE__->mk_accessor( rw => qw(
 	_stderrFile
 	_stderrStartOffset
 	_spawnTime
+	_staleWsPortSig
 	_wsPortPollAttempts
 	_httpPortTmpfile
 	_httpPortPollAttempts
@@ -629,6 +630,24 @@ sub exitCode {
 	return $status >> 8;
 }
 
+# _clearStalePortFiles($dataDir) -- GH #244. Unlinks ws.addr, ws.port and
+# soloist.pid, then records the identity of a ws.port that is STILL there (the
+# unlink failed) in _staleWsPortSig; undef when the delete worked, which is the
+# normal case and means every ws.port seen later is the new process's own.
+sub _clearStalePortFiles {
+	my ($self, $dataDir) = @_;
+
+	for my $stale (qw(ws.addr ws.port soloist.pid)) {
+		unlink catfile($dataDir, $stale);
+	}
+
+	require Plugins::SpotOn::Unified::WsPortFile;
+	my (undef, $survivor) = Plugins::SpotOn::Unified::WsPortFile::readPort(catfile($dataDir, 'ws.port'));
+	$self->_staleWsPortSig($survivor);
+
+	return;
+}
+
 sub start {
 	my $self = shift;
 
@@ -699,13 +718,14 @@ sub start {
 	push @{ $self->_startTimes }, time();
 
 	# Pitfall 2 (RESEARCH): stale ws.port/ws.addr/soloist.pid survive a
-	# SIGKILL/crash. Delete them before every spawn and only ever accept a
-	# ws.port whose mtime is >= this spawn's timestamp -- otherwise the WS
-	# client could connect to a dead or unrelated foreign process.
+	# SIGKILL/crash. Delete them before every spawn; a ws.port that survives
+	# the delete is remembered by identity and never accepted (GH #244: not by
+	# comparing its mtime with this clock -- the filesystem's clock may differ)
+	# -- otherwise the WS client could connect to a dead or unrelated foreign
+	# process. _spawnTime stays the run identity (Control) and the reference
+	# of the ws.port state line.
 	$self->_spawnTime(time());
-	for my $stale (qw(ws.addr ws.port soloist.pid)) {
-		unlink catfile($dataDir, $stale);
-	}
+	$self->_clearStalePortFiles($dataDir);
 
 	my $initialVolume = int($client->volume // 40);    # RESEARCH A7: --help default is 40
 	# Hoisted ahead of its former sole use-site below (stderr open-mode) so
@@ -947,25 +967,29 @@ sub _pollWsPort {
 
 	return unless $self->_proc;    # stop() cleared state -- nothing to do
 
+	require Plugins::SpotOn::Unified::WsPortFile;
+
 	my $wsPortFile = catfile($dataDir, 'ws.port');
 
 	$self->_pollPortScaffold(
 		attempts_get => sub { $self->_wsPortPollAttempts },
 		attempts_set => sub { $self->_wsPortPollAttempts($_[0]) },
-		# WS-only: a port file is only trusted if its mtime is at or after
-		# _spawnTime -- a stale file left over from a previous daemon
-		# instance at the same data-dir must never be read as this run's
-		# port (T-77-04).
+		# WS-only: a stale file left over from a previous daemon instance at
+		# the same data-dir must never be read as this run's port (T-77-04).
+		# start() unlinks the old port files before the spawn, so anything found
+		# here is this run's own -- except a ws.port that survived the unlink,
+		# whose identity start() recorded (_staleWsPortSig) and which is refused
+		# until the daemon replaces it. GH #244: NOT an `mtime >= _spawnTime`
+		# test -- the mtime comes from the filesystem's clock, which on a network
+		# or FUSE-backed /config can lag this host's clock and made every fresh
+		# ws.port look stale (all 100 polls failed, healthy daemon stopped,
+		# backoff loop).
 		read_port => sub {
-			return undef unless -f $wsPortFile;
-			my @stat = stat($wsPortFile);
-			my $mtime = $stat[9] || 0;
-			return undef unless $mtime >= ($self->_spawnTime || 0);
-			return undef unless open(my $fh, '<', $wsPortFile);
-			my $line = readline($fh);
-			close($fh);
-			return undef unless defined $line && $line =~ /^(\d+)\s*$/;
-			return $1 + 0;
+			my ($port, $id) = Plugins::SpotOn::Unified::WsPortFile::readPort($wsPortFile);
+			return undef unless defined $port;
+			my $stale = $self->_staleWsPortSig;
+			return undef if defined $stale && $id eq $stale;
+			return $port;
 		},
 		reschedule => sub {
 			Slim::Utils::Timers::setTimer($self, Time::HiRes::time() + PORT_POLL_INTERVAL, \&_pollWsPort, $dataDir);
@@ -1003,8 +1027,15 @@ sub _pollWsPort {
 			# still refuses a stale/unregistered object even if a timer
 			# somehow fires anyway.
 			if ($procAlive) {
+				# GH #244: taken BEFORE stop() -- the daemon removes ws.port on
+				# shutdown. Names what the poll saw (absent / present but refused,
+				# mtime offset to the spawn second, content shape, data-dir entries,
+				# filesystem type) so the next report says why; the line above it
+				# stays exactly as it was.
+				my $portState = Plugins::SpotOn::Unified::WsPortFile::describe($wsPortFile, $self->_spawnTime);
 				$log->warn("SpotOn Soloist daemon did not announce ws.port in time - stopping (mac="
 					. $self->mac . ")");
+				$log->warn("SpotOn Soloist ws.port state at timeout (mac=" . $self->mac . "): $portState");
 				$self->stop();
 				eval {
 					require Plugins::SpotOn::Unified::DaemonManager;

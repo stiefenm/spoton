@@ -22,7 +22,7 @@
 		<input type="hidden" name="has_enableSpotifyConnect" value="1">
 		<label for="pref_enableSpotifyConnect">[% 'PLUGIN_SPOTON_CONNECT_ENABLED_LABEL' | string %]</label>
 	[% END %]
-	[%# 92-07 (GH #203, D-03): a running Soloist daemon is listed in the Spotify app whatever this switch says; say so next to the switch %]
+	[%# 92-07 (GH #203, D-03), reworded 94-02 (D-04): with Connect off a paired Soloist player runs no daemon while idle (lazy start) and is listed in the Spotify app only while its daemon runs; say so next to the switch %]
 	[% IF backend == 'soloist' %]
 	<p style="margin:0 0 10px 0; font-size:0.9em; color:#888">[% 'PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE' | string %]</p>
 	[% END %]

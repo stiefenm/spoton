@@ -32,6 +32,13 @@ use constant DAEMON_WATCHDOG_INTERVAL => 60;
 # Fast poll interval for unified daemons — keeps crash-silence window <=5s
 use constant STREAM_WATCHDOG_INTERVAL => 5;
 
+# 94-01 (CONN-01, D-02): a paired Soloist player with Spotify Connect off runs no
+# daemon while idle. The daemon is stopped when the player has been idle (not
+# playing, not paused, no track request in flight) for this many seconds. One
+# watchdog pass: the 5 s poll that checks it has a resolution of 5 s, and the
+# measured cold start of a daemon is ~1.3 s, so 60 s never races a Browse start.
+use constant LAZY_IDLE_GRACE_S => 60;
+
 # 74b D-16/D-22: staging for the D-05 gate. While 0, Auto behaves exactly as
 # before 74b: on flc players the stream goes through the LMS proxy path and
 # is delivered as PCM through the soc pcm rule. Flipping it to 1 changes
@@ -161,6 +168,22 @@ my $log         = logger('plugin.spoton');
 my $cache = Slim::Utils::Cache->new('spoton', Plugins::SpotOn::Plugin::SPOTON_CACHE_VERSION());
 
 my %helperInstances;
+
+# 94-01 (CONN-01): mac => epoch of the first idle observation of a running Soloist
+# daemon, kept for EVERY alive Soloist helper (not only lazy ones) so that switching
+# Connect off on a long-idle player stops its daemon at the next 5 s poll, not a
+# full grace later. Cleared by every busy observation and by stopHelper.
+my %idleSince;
+
+# 94 review WR-03: mac => the last known pairedForMac answer (1 | 0) seen by the idle-stamp
+# block of _streamAlivePoll. A 0 -> 1 change (an eager unpaired player was just paired) restarts
+# that player's grace: its stamp is as old as its unpaired idle time, and the stop it would
+# trigger races the quality reconcile and removes the device the user just selected.
+my %pairedSeen;
+
+# 94-01 (CONN-01): mac => 1 while a per-MAC staggered-start timer is armed
+# (initHelpers). Lets initHelpers/shutdown kill every one, and stopHelper kill ONE.
+my %staggerPending;
 
 # 89-08 (ACC-02): due time (Time::HiRes epoch, the clock setTimer uses) of the
 # armed _streamAlivePoll tick, undef while none is armed. LMS has no public query
@@ -447,6 +470,151 @@ sub _isConnectEnabled {
     my $client = shift;
     return $prefs->client($client)->get('enableSpotifyConnect')
         // $prefs->get('enableSpotifyConnect');
+}
+
+# ---------------------------------------------------------------------------
+# 94-01 (CONN-01, GH #203): the lazy daemon of a paired Connect-off Soloist player.
+#
+# A daemon is lazy when ALL hold: the backend role says so (lazyWhenConnectOff,
+# Soloist 1 / librespot 0 - the core never names a backend), Connect is off for the
+# daemon-owning player, and the player is known to be paired (pairedForMac exactly 1;
+# 0 = unpaired and undef = unknown stay eager, an unpaired player must be visible in
+# the Spotify app to be paired at all). A lazy player runs no daemon while idle, gets
+# one on a Browse request (queuePendingTrackRequest, { demand => 1 }) and loses it
+# again after LAZY_IDLE_GRACE_S of idle (_streamAlivePoll). All of it reads state; none
+# of it is persisted.
+# ---------------------------------------------------------------------------
+
+# _lazyOwner($class, $client) -> the client that owns the daemon: a sync slave resolves
+# to its master (the same rule as backendFor), so the pref and the busy state read are
+# the master's.
+sub _lazyOwner {
+    my ($class, $client) = @_;
+    return undef unless $client;
+    my $owner = eval { ($client->can('master') && $client->master) || $client };
+    return $owner || $client;
+}
+
+# _lazyApplies($class, $client) -> 1 | 0. The pure lazy-capability predicate: role hook,
+# Connect off, paired == 1. No demand term, no busy term.
+sub _lazyApplies {
+    my ($class, $client) = @_;
+    return 0 unless $client;
+    my $owner = $class->_lazyOwner($client) or return 0;
+    my $role  = eval { $class->backendFor($owner) } or return 0;
+    return 0 unless eval { $role->lazyWhenConnectOff };
+    my $connectOn = eval { _isConnectEnabled($owner) ? 1 : 0 };
+    return 0 unless defined $connectOn && !$connectOn;    # a failed pref read stays eager
+    my $paired = eval { $role->pairedForMac($owner->id) };
+    return (defined $paired && $paired == 1) ? 1 : 0;
+}
+
+# _lazyBusy($class, $client) -> 1 | 0. The daemon is needed right now: a track request
+# is stored for it (package level or on the daemon object), or the player is switched on and
+# not stopped (playing, paused or buffering) on a spoton title (playingSong or streamingSong).
+# "Playing or paused" is !isStopped, so a paused Browse title stays a live session and resume
+# is instant (D-01) - but a switched-OFF player is idle however LMS left it (WR-02).
+# playingSong survives a stop in LMS, so the url is only read when the player is not stopped. Any
+# failure of a client call counts as busy: keeping a daemon is the safe side.
+sub _lazyBusy {
+    my ($class, $client) = @_;
+    my $busy = eval {
+        my $owner = $class->_lazyOwner($client);
+        my $mac   = $owner->id;
+        return 1 if exists $pendingTrackRequests{$mac};
+        my $h = $helperInstances{$mac};
+        return 1 if $h && $h->can('_pendingTrackRequest') && $h->_pendingTrackRequest;
+        # 94 review WR-02 (product owner decision: power-off = idle): LMS does not stop a
+        # player at power-off, it PAUSES it (powerOnResume default PauseOff-PlayOn), so a
+        # powered-off player would sit "paused on a SpotOn title" for as long as it is off
+        # and keep its daemon - and its entry in the Spotify app - forever (the #203
+        # complaint for every user on the LMS default). A powered-off player is idle; the
+        # next play is a cold start through the demand path. A pending request (above)
+        # still wins. A client without a power accessor is judged by its play state.
+        return 0 if $owner->can('power') && !$owner->power;
+        return 0 if $owner->isStopped;
+        # 94 review WR-01: BOTH songs of the LMS queue count. During a gapless change
+        # playingSong (songqueue->[-1]) is still the non-SpotOn title while the next
+        # SpotOn title (streamingSong, songqueue->[0]) is already requested or streaming;
+        # reading only playingSong stopped the daemon under that stream. streamingSong is
+        # read in an eval so a client without it keeps today's playingSong-only answer.
+        for my $song (grep { $_ } $owner->playingSong, eval { $owner->streamingSong }) {
+            return 1 if ($song->track->url // '') =~ /^spoton/;
+        }
+        return 0;
+    };
+    return defined $busy ? $busy : 1;
+}
+
+# _helperLazyCapable($class, $helper) -> 1 | 0. 94 review IN-01: does the HELPER'S OWN role allow a
+# lazy lifecycle (lazyWhenConnectOff)? The decision goes through the role hook, not a backend-name
+# test: a role that answers 1 is lazy-capable whatever it is called, librespot answers 0. It asks
+# the role of the helper object, not the pref'd backendFor: during a backend switch a dying or
+# leftover helper can belong to the other backend and must keep that backend's own lifecycle
+# (counted crash, no idle stop). An unresolvable role (amputated install, a die) is not capable.
+sub _helperLazyCapable {
+    my ($class, $helper) = @_;
+    return 0 unless $helper;
+    return (eval { _roleOf($helper)->lazyWhenConnectOff } ? 1 : 0);
+}
+
+# _lazyIdleHelper($class, $helper) -> 1 | 0. The dead-branch predicate of _streamAlivePoll:
+# the player behind a DEAD registered daemon is lazy AND idle - _lazyApplies and NOT
+# _lazyBusy, the same busy term _lazySkipStart uses. The busy term is what keeps a bad
+# binary from demand-looping uncounted: a daemon that dies while a request is in flight
+# or while it plays or is paused is not idle, so it takes the counted crash path. A client
+# that is gone or dies in the check is not idle either (fail safe: today's counted path).
+sub _lazyIdleHelper {
+    my ($class, $helper) = @_;
+    return 0 unless $helper;
+    return 0 unless $class->_helperLazyCapable($helper);
+    my $client = eval { Slim::Player::Client::getClient($helper->mac) } or return 0;
+    return ($class->_lazyApplies($client) && !$class->_lazyBusy($client)) ? 1 : 0;
+}
+
+# _lazySkipStart($class, $client, $opts) -> 1 | 0. Read inside startHelper: do not start a
+# daemon now. Lazy, not a demand start, not busy, and no alive daemon (an alive one is the
+# poll's to stop, never startHelper's).
+sub _lazySkipStart {
+    my ($class, $client, $opts) = @_;
+    return 0 if $opts && $opts->{demand};
+    return 0 unless $class->_lazyApplies($client);
+    return 0 if $class->_lazyBusy($client);
+    my $owner = $class->_lazyOwner($client) or return 0;
+    my $helper = $helperInstances{ $owner->id };
+    return 0 if $helper && $helper->alive;
+    return 1;
+}
+
+# lazyIdleFor($class, $client) -> 1 | 0 (94-02, D-04/D-05). The PUBLIC read the Status page and the settings
+# info use to present a lazy player: it is idle on purpose, not dead. True only for a connected, non-slave
+# client that is lazy-capable (_lazyApplies: role hook, Connect off, paired == 1) and has NO registered
+# helper. Pure: nothing is vivified, started or stopped, and no demand or busy term (a busy lazy player
+# has, or is about to get, a daemon - that is the poll's business, not a presentation state), and only
+# while a daemon COULD start on demand (WR-04: expiry flag + the role's pure canStartNow; a build that
+# cannot start is a fault, not an idle). A sync slave
+# is excluded (its daemon runs on the master, the slave never owns one). Every client call is wrapped in
+# eval: a failed read answers 0, the plain "no lazy entry" side.
+sub lazyIdleFor {
+    my ($class, $client) = @_;
+    return 0 unless $client && blessed $client;
+    my $ok = eval {
+        return 0 if $client->can('connected') && !$client->connected;
+        return 0 if Slim::Player::Sync::isSlave($client);
+        return 0 if $helperInstances{ $client->id };
+        return 0 unless $class->_lazyApplies($client);
+        # 94 review WR-04: "no helper" is idle on purpose ONLY while a daemon could start on
+        # demand. With the build expired, the key or the binary missing, nothing can start
+        # and the neutral "idle, starts on playback" would hide the real (red) state.
+        # PURE reads only (the status poll never activates the binary, so not
+        # backendPrereqState): the expiry flag here, the rest through the role hook
+        # canStartNow. A role without the hook counts as able to start.
+        return 0 if $cache->get('spoton_soloist_expired');
+        my $role = $class->backendFor($class->_lazyOwner($client)) or return 0;
+        return 0 unless $role->can('canStartNow') ? $role->canStartNow : 1;
+        return 1;
+    };
+    return $ok ? 1 : 0;
 }
 
 # resolvePassthroughForClient($class, $client)
@@ -1464,7 +1632,7 @@ sub initHelpers {
     my @pendingStarts;
 
     # Cancel any pending staggered starts from a previous initHelpers cycle
-    Slim::Utils::Timers::killTimers($class, \&_staggeredStart);
+    $class->_killStaggeredStarts;
 
     for my $client (@clients) {
         next if $handled{$client->id};
@@ -1518,11 +1686,15 @@ sub initHelpers {
         if ($staggerIdx == 0) {
             $class->startHelper($pendingClient);
         } else {
+            # 94-01: one timer per MAC (objRef = the MAC), so stopHelper can cancel the
+            # start of ONE player without touching the others' staggers.
+            my $staggerMac = $pendingClient->id;
+            $staggerPending{$staggerMac} = 1;
             Slim::Utils::Timers::setTimer(
-                $class,
+                $staggerMac,
                 Time::HiRes::time() + ($staggerIdx * $effectiveDelay),
-                \&_staggeredStart,
-                $pendingClient,
+                \&_staggeredStartFor,
+                $class,
             );
         }
         $staggerIdx++;
@@ -1985,6 +2157,26 @@ sub _streamAlivePoll {
                 $class->_handleCredentialCrash($helper);
             } elsif ($class->_applyExitAction($helper, $class->_exitActionFor($helper))) {
                 # parked by the role's action word (no restart series)
+            } elsif ($class->_lazyIdleHelper($helper)) {
+                # 94-01 (CONN-01, D-05): a lazy player that is IDLE needs no daemon. One
+                # that died while registered (a crash during the grace, a health stop) is
+                # dropped here, counted as nothing: startHelper's lazy gate would refuse
+                # the restart, and without this branch the dead object would stay
+                # registered and be counted as a fresh crash on every backed-off poll.
+                # After the park/renew dispatch above (exit 10 keeps its handling) and
+                # before the counted GH #147 backoff below. A helper that dies while BUSY
+                # is NOT caught here: it falls through, is counted, and can still roll a
+                # bad binary back (D-07).
+                # 94 review WR-06: the drop stays uncounted but is no longer silent. Without
+                # a line here a segfault or OOM kill some seconds after a title ended leaves
+                # no trace at any level (stopHelper logs only for an alive helper), and a
+                # report "the first title after a pause did not start" cannot be tied to a
+                # process death. The exit code is best effort (undef when unknown).
+                $log->warn("SpotOn Soloist daemon for " . $helper->mac
+                    . " exited while its player was idle (exit code "
+                    . (eval { $helper->exitCode } // '?')
+                    . ") - not restarted (lazy, starts again on playback), not counted");
+                $class->stopHelper($helper->mac);
             } else {
                 # GH #147 D-05: exponential backoff for non-credential crash
                 # restarts -- a persistently crashing daemon no longer
@@ -2083,6 +2275,53 @@ sub _streamAlivePoll {
         }
         elsif (main::DEBUGLOG && $log->is_debug) {
             $log->debug("SpotOn Unified daemon alive: " . $helper->mac . " pid=" . ($helper->pid || '?'));
+        }
+
+        # 94-01 (CONN-01, D-01/D-02): the idle stamp and the lazy idle stop. For EVERY
+        # alive lazy-capable daemon (the helper's own role hook, 94 review IN-01: no
+        # backend-name test) the first idle observation is stamped and any busy one
+        # clears it (busy = playing, paused or a track request in flight), so a player
+        # that goes lazy later (Connect switched off) is stopped at the next poll when
+        # it has already been idle for the grace. Only a lazy player is stopped, and
+        # only through stopHelper: it deletes the registry entry first, so this poll
+        # never sees the exit as a dead helper and never counts a crash. A missing
+        # client is no reason to stop (initHelpers' inactive-only shutdown owns that).
+        if ($wasAlive && $class->_helperLazyCapable($helper)) {
+            my $lazyMac    = $helper->mac;
+            my $lazyClient = eval { Slim::Player::Client::getClient($lazyMac) };
+            if ($lazyClient) {
+                # 94 review WR-03: a player that turns lazy THROUGH PAIRING (0 -> 1) gets a
+                # fresh grace, not the stamp of its unpaired idle time. The stamp is kept for
+                # every alive daemon on purpose so the Connect toggle stops a long-idle player
+                # at the next poll (D-03); that edge is a different one and keeps its
+                # immediate stop. An unknown read (undef) is no edge and changes nothing.
+                my $pairedNow = eval {
+                    my $o = $class->_lazyOwner($lazyClient);
+                    $class->backendFor($o)->pairedForMac($o->id);
+                };
+                if (defined $pairedNow) {
+                    my $pairedWas = $pairedSeen{$lazyMac};
+                    delete $idleSince{$lazyMac} if $pairedNow == 1 && defined $pairedWas && $pairedWas != 1;
+                    $pairedSeen{$lazyMac} = $pairedNow;
+                }
+                if ($class->_lazyBusy($lazyClient)) {
+                    delete $idleSince{$lazyMac};
+                }
+                else {
+                    $idleSince{$lazyMac} //= time();
+                    if (time() - $idleSince{$lazyMac} >= LAZY_IDLE_GRACE_S
+                        && $class->_lazyApplies($lazyClient))
+                    {
+                        main::INFOLOG && $log->is_info && $log->info(
+                            "SpotOn Soloist daemon for $lazyMac idle for " . LAZY_IDLE_GRACE_S
+                            . "s with Spotify Connect off - stopping it (starts again on playback)"
+                        );
+                        delete $idleSince{$lazyMac};
+                        $class->stopHelper($lazyMac);
+                        next;    # no health tick on a helper that was just removed
+                    }
+                }
+            }
         }
 
         # 84.1 plan 03 (D-04/D-05/D-06): Soloist-only -- process liveness
@@ -2630,9 +2869,24 @@ sub _cleanupStaleHttpPortFiles {
     }
 }
 
-sub _staggeredStart {
-    my ($class, $client) = @_;
+# _staggeredStartFor($mac, $class) -- 94-01: the per-MAC stagger callback (LMS invokes
+# $subptr->($objRef, @args), so the MAC comes first). Replaces the shared
+# _staggeredStart timer key: with one key a single player's pending start could not be
+# cancelled. The client is looked up at fire time; a player that went away is skipped,
+# and a player that turned lazy meanwhile is refused by startHelper's lazy gate.
+sub _staggeredStartFor {
+    my ($mac, $class) = @_;
+    delete $staggerPending{$mac};
+    my $client = Slim::Player::Client::getClient($mac) or return;
     $class->startHelper($client);
+}
+
+# _killStaggeredStarts($class) -- cancel every pending per-MAC staggered start
+# (initHelpers' fresh cycle and the full shutdown).
+sub _killStaggeredStarts {
+    my ($class) = @_;
+    Slim::Utils::Timers::killTimers($_, \&_staggeredStartFor) for keys %staggerPending;
+    %staggerPending = ();
 }
 
 # _backendPrereqState($backend)
@@ -3391,6 +3645,20 @@ sub queuePendingTrackRequest {
     $pendingTrackRequests{$clientId} = { uri => $uri, posMs => $posMs, opts => $opts };
     my $deadline = $deadlineFor->($opts);
     Slim::Utils::Timers::setTimer($clientId, $deadline, \&_pendingTrackRequestTimeout);
+
+    # 94-01 (CONN-01, D-03): the demand start. A lazy player (paired, Connect off) has
+    # no daemon while idle; this stored request is the reason to build one. startHelper
+    # constructs it and hands the request off once (_handOffPendingTrackRequest). A
+    # second request finds the registered daemon and starts nothing (Case 1 of
+    # getNextTrack then defers on the daemon itself). A player that is not lazy keeps
+    # today's lifecycle byte for byte: the request just waits for the eager daemon.
+    if (!$helperInstances{$clientId}) {
+        my $c = Slim::Player::Client::getClient($clientId);
+        if ($c && $class->_lazyApplies($c)) {
+            delete $idleSince{$clientId};    # Pitfall 2: a stamp from before must not age through the start
+            $class->startHelper($clientId, { demand => 1 });
+        }
+    }
 }
 
 # _releasePendingTrackRequest($clientId, $reason)
@@ -3531,6 +3799,22 @@ sub startHelper {
                     $helper = undef;
                 }
             }
+        }
+
+        # 94-01 (CONN-01, D-03): a paired Connect-off Soloist player needs no daemon while
+        # idle. Placed after the name-change block above (which may have stopped an idle
+        # lazy daemon and set $helper = undef: it must NOT be rebuilt) and before any
+        # construction or restart below, so a stale staggered-start timer, the 60 s
+        # watchdog, a binary switch or a crash restart of an idle player all end here. A
+        # dead daemon object that is still registered is cleaned through stopHelper so it
+        # is not counted as a crash. A busy player (playing, paused, a request in flight)
+        # and a demand start (queuePendingTrackRequest) pass through unchanged.
+        if ($class->_lazySkipStart($client, $opts)) {
+            main::DEBUGLOG && $log->is_debug && $log->debug(
+                "Soloist daemon for $clientId not started - lazy (Connect off, paired, idle)"
+            );
+            $class->stopHelper($clientId) if $helperInstances{$clientId};
+            return;
         }
 
         if (!$helper) {
@@ -4048,6 +4332,17 @@ sub stopHelper {
 
     _clearAudioKeyMarks($clientId);   # 89-02: the marks belong to this process
 
+    # 94-01 (CONN-01): every stop path clears the idle stamp, so the next daemon of this
+    # player starts its grace from its own first idle observation.
+    if (defined $clientId) {
+        delete $idleSince{$clientId};
+        delete $pairedSeen{$clientId};    # 94 review WR-03: the next daemon re-learns the pairing edge
+        # a pending per-MAC staggered start of THIS player (initHelpers) must not start
+        # the daemon that was just stopped on purpose; the other players' are untouched
+        Slim::Utils::Timers::killTimers($clientId, \&_staggeredStartFor);
+        delete $staggerPending{$clientId};
+    }
+
     my $helper = delete $helperInstances{$clientId};
 
     if ($helper) {
@@ -4067,6 +4362,17 @@ sub stopHelper {
                 sprintf("Shutting down Unified daemon for $clientId (pid: %s)", $helper->pid)
             );
             $helper->stop;
+        }
+        elsif ($helper->can('_shutdownExistingControl')) {
+            # 94 review CR-01: a DEAD Soloist helper still owns a registered Control/WS
+            # pair (stop() never ran for it). Without this, Control->for_client keeps
+            # answering for a process that is gone, so getNextTrack never reaches the
+            # demand start (queuePendingTrackRequest) and the request parks in the stale
+            # Control until its budget ends. The eager lifecycle hid this: a dead helper
+            # stayed registered and the crash restart's start() retired the pair; the lazy
+            # drop throws the helper away. The registry entry is already deleted above, so
+            # a reentrant getNextTrack from an errorCb lands in Case 2 and demand-starts.
+            $helper->_shutdownExistingControl;
         }
     }
 
@@ -4144,7 +4450,9 @@ sub shutdown {
 
         Slim::Utils::Timers::killTimers($class, \&initHelpers);
         _killStreamAlivePoll();
-        Slim::Utils::Timers::killTimers($class, \&_staggeredStart);
+        $class->_killStaggeredStarts;
+        %idleSince = ();   # 94-01: a full shutdown leaves no idle stamp behind
+        %pairedSeen = ();
 
         # M10: unregister the event subscriptions added in init() — otherwise
         # they accumulate across plugin shutdown/re-init cycles.

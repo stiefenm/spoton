@@ -6,6 +6,7 @@ Plugins/SpotOn/Soloist.pm
 Plugins/SpotOn/Soloist/
 Plugins/SpotOn/Unified/SoloistDaemon.pm
 Plugins/SpotOn/Unified/SoloistWS.pm
+Plugins/SpotOn/Unified/WsPortFile.pm
 Plugins/SpotOn/Unified/DeferBudget.pm
 Plugins/SpotOn/Vendor/
 Plugins/SpotOn/Bin/fake-libpulse/

@@ -279,6 +279,24 @@ sub _libraryMetaRow {
 # Data collectors
 # ============================================================
 
+# _lazyIdleClients() -> the connected clients that are lazy-idle right now (94-02, D-04/D-05): a paired,
+# Connect-off, non-slave player whose Soloist daemon is intentionally not running. One client per mac (LMS may
+# hand out several objects for one mac). DaemonManager->lazyIdleFor is the single decision; a DaemonManager
+# without it, or a client list that cannot be read, answers an empty list (no lazy entry, never a crash).
+sub _lazyIdleClients {
+    require Plugins::SpotOn::Unified::DaemonManager;
+    require Slim::Player::Client;
+    my (@idle, %seen);
+    for my $client (eval { Slim::Player::Client::clients() }) {
+        next unless $client;
+        my $mac = eval { $client->id };
+        next unless defined $mac && length $mac && !$seen{$mac}++;
+        next unless eval { Plugins::SpotOn::Unified::DaemonManager->lazyIdleFor($client) };
+        push @idle, $client;
+    }
+    return @idle;
+}
+
 sub _collectDaemons {
     my @daemons;
 
@@ -412,6 +430,44 @@ sub _collectDaemons {
         };
     }
 
+    # 94-02 (D-04/D-05): a paired Connect-off player with no daemon is idle on purpose (lazy start), so it gets a
+    # synthetic entry the page shows as the neutral "idle, starts on playback" - without it an all-lazy install
+    # would read "No players configured". Fixed fields only: alive/pid 0, paired 1, and NO account key or short
+    # id (T-94-03, there is no daemon to be signed in as). The rig scripts that filter on .alive == 1 or .pid
+    # keep working: both stay 0.
+    for my $client (_lazyIdleClients()) {
+        my $mac  = eval { $client->id };
+        my $name = eval { $client->can('name') ? $client->name : undef };
+        push @daemons, {
+            mac            => $mac,
+            name           => (defined $name && length $name) ? $name : $mac,
+            alive          => 0,
+            pid            => 0,
+            uptime         => 0,
+            connectEnabled => 0,
+            streamPort     => undef,
+            playing        => 0,
+            currentTrack   => undef,
+            syncGroup      => undef,
+            sessionHealth  => undef,
+            paired         => 1,
+            wsConnected    => undef,
+            account        => undef,
+            controlMode    => undef,
+            # 94 review WR-05: the failure history of this player survives its daemon (both
+            # reads are MAC-keyed, read-only and outlive stopHelper). A health stop such as
+            # no_login or a counted crash must not read like a player that never had a
+            # problem: the page keeps the neutral dot only while both are clean. No account
+            # data in either (T-94-03 untouched); a crash is reduced to count and time.
+            health         => scalar(eval { Plugins::SpotOn::Unified::DaemonManager->soloistHealthFor($mac) }),
+            lastCrash      => scalar(eval {
+                my $cs = Plugins::SpotOn::Unified::DaemonManager->crashStateSnapshot($mac);
+                ($cs && $cs->{count}) ? { count => $cs->{count}, at => $cs->{last_crash_at} } : undef;
+            }),
+            lazyIdle       => 1,
+        };
+    }
+
     return \@daemons;
 }
 
@@ -498,6 +554,20 @@ sub _collectAuthHealth {
         }
         $connect{players}       = scalar(@aliveListed);
         $connect{connectActive} = $active;
+    }
+    # 94-02 (D-04): an account whose players are all lazy-idle has no alive helper on purpose; the row reads
+    # neutral ("Idle (starts on playback)"), never the red "Stopped". Set only when the account has NO helper
+    # at all (an alive one is the plain reading; a dead one is a crashed daemon of a Connect-on player and must
+    # stay red) and at least one connected lazy-idle player belongs to it. A boolean, no account id.
+    if (!@matching) {
+        for my $client (_lazyIdleClients()) {
+            my $owner = defined &Plugins::SpotOn::Plugin::_getAccountId
+                ? (eval { Plugins::SpotOn::Plugin::_getAccountId($client) } // '')
+                : '';
+            next unless $owner eq $accountId;
+            $connect{lazyIdle} = 1;
+            last;
+        }
     }
     $health{connect} = \%connect;
 

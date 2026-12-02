@@ -91,6 +91,9 @@
 							<span style="color: green">&#9679; [% 'PLUGIN_SPOTON_SOLOIST_DAEMON_RUNNING' | string %]</span>
 							[% ELSIF p.daemonAlive %]
 							<span style="color: orange">&#9679; [% 'PLUGIN_SPOTON_SOLOIST_DAEMON_RUNNING' | string %]</span>
+							[%# 94-02 (D-04): a paired Connect-off player with no daemon is idle on purpose (lazy start), neutral and never the red stopped line %]
+							[% ELSIF p.lazyIdle %]
+							<span style="color: #7e9bb3">&#9679; [% 'PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE' | string %]</span>
 							[% ELSE %]
 							<span style="color: red">&#9679; [% 'PLUGIN_SPOTON_SOLOIST_DAEMON_STOPPED' | string %]</span>
 							[% END %]

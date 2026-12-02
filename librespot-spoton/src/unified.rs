@@ -285,6 +285,9 @@ fn play_after_takeover(armed_at: Option<Instant>, now: Instant) -> bool {
 struct TransferState {
     last_dispatch: std::sync::Mutex<Option<Instant>>,
     play_armed: std::sync::Mutex<Option<Instant>>,
+    /// Phase 95 D-95-03 (CONN-03, GH #236): the time-limited mark a dispatched
+    /// `/control/next` / `/control/prev` leaves for the `/stream` relay (never consumed).
+    skip_mark: Arc<SkipMark>,
 }
 
 impl TransferState {
@@ -1026,6 +1029,18 @@ fn passthrough_mixer(config: MixerConfig) -> Result<Arc<dyn Mixer>, librespot_co
 // in the middle of a track never leaves a pending arm that a later pause/resume could
 // pick up. start() and stop() reset the credit. Never on pause/resume (no relay start
 // there), never repeated within a start().
+//
+// Phase 95-10 (CONN-03, lever L5): a passthrough relay start INSIDE the skip mark arms with
+// the mark's generation and pre-skip serial (`relay_start_arm`). The sink then
+//   (d) leaves that arm pending across audio of the pre-skip serial (the in-flight page), and
+//       drops it when such audio is still written later than SKIP_ARM_TTL after the arm (the
+//       skip changed nothing; review WR-01),
+//   (e) consumes it at the first audio write of another serial and grants a credit re-based
+//       to that write (`grant_skip_credit`): rules (b) and (c) do not apply, because the lead
+//       the sink built before left with the old connection that LMS dropped at the skip,
+//   (f) grants it once per mark generation (a reconnect inside the same mark gets nothing).
+// A gapless serial change without a mark, a pause/resume and a mid-track reconnect still
+// arm plainly or not at all and get no credit. PCM starts always arm plainly.
 
 /// LMS's OGG output threshold (20 tenths of a second at 44.1 kHz) ...
 const BURST_THRESHOLD_FRAMES: u64 = 20 * 4410;
@@ -1045,11 +1060,18 @@ const BURST_ARM_MAX_AGE: Duration = Duration::from_secs(10);
 struct BurstArm {
     armed: AtomicBool,
     at: std::sync::Mutex<Option<Instant>>,
+    // 95-10 (L5): (mark generation, pre-skip serial) of a relay start inside the skip mark;
+    // None for a plain arm.
+    skip: std::sync::Mutex<Option<(u64, u32)>>,
 }
 
 impl BurstArm {
     fn new() -> Self {
-        Self { armed: AtomicBool::new(false), at: std::sync::Mutex::new(None) }
+        Self {
+            armed: AtomicBool::new(false),
+            at: std::sync::Mutex::new(None),
+            skip: std::sync::Mutex::new(None),
+        }
     }
 
     /// Relay side: a relay start was just served.
@@ -1058,19 +1080,81 @@ impl BurstArm {
     }
 
     fn arm_at(&self, when: Instant) {
+        *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some(when);
         self.armed.store(true, Ordering::Release);
     }
 
-    /// Sink side: consume the arm; true iff there was one and it is no older than `max_age`.
-    /// A stale arm is consumed (dropped) too.
-    fn take(&self, max_age: Duration) -> bool {
-        if !self.armed.swap(false, Ordering::AcqRel) {
+    /// Relay side, 95-10 (L5): a relay start inside the skip mark `gen` whose pre-skip serial
+    /// is `s0`. Replaces any pending arm.
+    fn arm_skip(&self, gen: u64, s0: u32) {
+        self.arm_skip_at(gen, s0, Instant::now());
+    }
+
+    fn arm_skip_at(&self, gen: u64, s0: u32, when: Instant) {
+        *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, s0));
+        *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some(when);
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Sink side, 95-10 (L5) rule (d): true while a skip arm is pending and `audio_serial` is
+    /// its pre-skip serial; such audio never consumes the arm into a credit. Review WR-01: audio
+    /// of the pre-skip serial written later than `hold_max` (the mark's TTL) after the arm
+    /// proves the skip changed nothing, so the arm is dropped there, never granted. A slow load
+    /// is not affected: no audio of the pre-skip serial is written while the player loads.
+    fn held_for(&self, audio_serial: Option<u32>, hold_max: Duration) -> bool {
+        if !self.armed.load(Ordering::Acquire) {
             return false;
         }
-        let at = self.at.lock().unwrap_or_else(|e| e.into_inner()).take();
-        at.is_some_and(|t| t.elapsed() <= max_age)
+        let tag = *self.skip.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!((tag, audio_serial), (Some((_, s0)), Some(s)) if s == s0) {
+            return false;
+        }
+        let young = self
+            .at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() <= hold_max);
+        if !young {
+            let _ = self.take(Duration::ZERO);
+        }
+        true
     }
+
+    /// Sink side: consume the arm. None when there was none or it is older than `max_age` (a
+    /// stale arm is consumed, i.e. dropped, too); otherwise Some(the skip tag), None inside
+    /// for a plain arm.
+    fn take(&self, max_age: Duration) -> Option<Option<(u64, u32)>> {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let at = self.at.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let tag = self.skip.lock().unwrap_or_else(|e| e.into_inner()).take();
+        at.filter(|t| t.elapsed() <= max_age).map(|_| tag)
+    }
+}
+
+/// Relay side of the burst arm at a `/stream` relay start. `mark` is the skip mark the
+/// start read (`SkipMark::active`, the same read as `relay_start_skip`). 95-10 (L5): a
+/// passthrough start inside a mark with a known pre-skip serial arms with the mark (rules d
+/// to f above); every other start, PCM included, arms plainly as before.
+fn relay_start_arm(burst: &BurstArm, mark: Option<(u64, u32)>, passthrough: bool) {
+    match mark {
+        Some((gen, s0)) if passthrough && s0 != 0 => burst.arm_skip(gen, s0),
+        _ => burst.arm(),
+    }
+}
+
+/// The INFO line of a granted skip-driven credit (95-10, L5). Diagnostic only, pinned by
+/// `skip95_onset_l5_credit_line_is_pinned`; no acceptance reads it.
+fn skip_credit_line(gen: u64, serial: u32) -> String {
+    format!(
+        "[spoton/unified] skip-driven relay start: burst credit {} frames ({}ms) for the new serial {} gen={}",
+        BURST_CREDIT_FRAMES,
+        BURST_CREDIT_FRAMES * 1000 / u64::from(SAMPLE_RATE),
+        serial,
+        gen
+    )
 }
 
 // -------------------------------------------------------------------------
@@ -1186,6 +1270,9 @@ struct UnifiedHttpStreamSink {
     credit_frames: u64,
     // Rule (b) bound; a field only so tests can shrink it (production: BURST_FRESH_WINDOW).
     burst_fresh_window: Duration,
+    // 95-10 (L5) rule (f): the last mark generation that bought a skip credit (0 = none).
+    // Mark generations only grow, so start()/stop() keep it.
+    skip_credit_gen: u64,
     // D-10: reload timing line state (see ReloadTiming).
     reload_timing: ReloadTiming,
 }
@@ -1238,6 +1325,7 @@ impl UnifiedHttpStreamSink {
             burst,
             credit_frames: 0,
             burst_fresh_window: BURST_FRESH_WINDOW,
+            skip_credit_gen: 0,
             reload_timing: ReloadTiming::new(Instant::now()),
         }
     }
@@ -1245,11 +1333,25 @@ impl UnifiedHttpStreamSink {
     /// Quick 261109-f4r (C): called right before the 1x pacing of an AUDIO write (an OGG chunk
     /// holding an audio page, or a PCM packet). Consumes the relay's arm (see the rules above
     /// `BURST_THRESHOLD_FRAMES`) at the first audio write after it, and grants the one-off lead
-    /// iff the sink has none yet and its timeline is still fresh.
-    fn maybe_grant_credit(&mut self) {
+    /// iff the sink has none yet and its timeline is still fresh. `audio_serial` is the serial
+    /// of the last audio page of an OGG write (None for PCM), `timeline_frames` the timeline
+    /// the write is paced on; both serve the skip arm of 95-10 (L5) only.
+    fn maybe_grant_credit(&mut self, audio_serial: Option<u32>, timeline_frames: u128) {
+        // 95-10 (L5) rule (d): audio of the pre-skip serial leaves a skip arm pending.
+        if self.burst.held_for(audio_serial, SKIP_ARM_TTL) {
+            return;
+        }
         // Consumed whatever the verdict, so a mid-track arm cannot linger for a later restart.
-        let armed = self.burst.take(BURST_ARM_MAX_AGE);
-        if !armed || self.credit_frames != 0 {
+        let Some(skip) = self.burst.take(BURST_ARM_MAX_AGE) else {
+            return;
+        };
+        if let Some((gen, _s0)) = skip {
+            if let Some(serial) = audio_serial {
+                self.grant_skip_credit(gen, serial, timeline_frames);
+            }
+            return;
+        }
+        if self.credit_frames != 0 {
             return;
         }
         let age = self.began_at.elapsed();
@@ -1267,6 +1369,32 @@ impl UnifiedHttpStreamSink {
             BURST_CREDIT_FRAMES,
             BURST_CREDIT_FRAMES * 1000 / u64::from(SAMPLE_RATE)
         );
+    }
+
+    /// 95-10 (L5) rules (e) and (f): the credit of a skip-driven relay start, at the first audio
+    /// write of a serial other than the pre-skip one. After a skip LMS drops the old `/stream`
+    /// and the player's buffer with it, so the lead the sink built before (start credit, pacing
+    /// ahead of wall time) is gone and the new serial alone must fill the LMS start gate. The
+    /// credit is therefore re-based to THIS write: from here the sink may run exactly
+    /// BURST_CREDIT_FRAMES ahead of wall time, the lead of a session start, never more (slack
+    /// from a slow load, the sink behind wall time, counts against it). 1x holds after it.
+    fn grant_skip_credit(&mut self, gen: u64, serial: u32, timeline_frames: u128) {
+        if gen <= self.skip_credit_gen {
+            log::debug!(
+                "[spoton/unified] skip-driven relay start: no burst credit, mark generation {} already used",
+                gen
+            );
+            return;
+        }
+        self.skip_credit_gen = gen;
+        let elapsed_frames =
+            self.began_at.elapsed().as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000u128;
+        // expected(this write) = timeline - credit = elapsed - BURST_CREDIT_FRAMES.
+        let credit = timeline_frames
+            .saturating_add(u128::from(BURST_CREDIT_FRAMES))
+            .saturating_sub(elapsed_frames);
+        self.credit_frames = u64::try_from(credit).unwrap_or(u64::MAX);
+        log::info!("{}", skip_credit_line(gen, serial));
     }
 
     /// Non-blocking hand-over of one chunk to the /stream relay (GH #202).
@@ -1382,6 +1510,8 @@ struct OggPageInfo {
     range: std::ops::Range<usize>,
     granule: i64,
     serial: u32,
+    /// Header type bit 0x02: the first page of a logical stream.
+    bos: bool,
 }
 
 /// Walks the complete OGG pages of a chunk; stops at the first malformed or
@@ -1393,6 +1523,7 @@ fn ogg_pages(chunk: &[u8]) -> Vec<OggPageInfo> {
         if &chunk[pos..pos + 4] != b"OggS" {
             break;
         }
+        let bos = chunk[pos + 5] & 0x02 != 0;
         let granule = i64::from_le_bytes(chunk[pos + 6..pos + 14].try_into().expect("8 bytes"));
         let serial = u32::from_le_bytes(chunk[pos + 14..pos + 18].try_into().expect("4 bytes"));
         let n_segments = chunk[pos + 26] as usize;
@@ -1407,7 +1538,7 @@ fn ogg_pages(chunk: &[u8]) -> Vec<OggPageInfo> {
         if end > chunk.len() {
             break;
         }
-        pages.push(OggPageInfo { range: pos..end, granule, serial });
+        pages.push(OggPageInfo { range: pos..end, granule, serial, bos });
         pos = end;
     }
     pages
@@ -1416,6 +1547,202 @@ fn ogg_pages(chunk: &[u8]) -> Vec<OggPageInfo> {
 /// Serial of the LAST complete OGG page in `chunk` (None for PCM / garbage).
 fn last_ogg_serial(chunk: &[u8]) -> Option<u32> {
     ogg_pages(chunk).last().map(|p| p.serial)
+}
+
+// -------------------------------------------------------------------------
+// Phase 95 D-04 (GH #236): serial evidence of the /stream relay opening
+// -------------------------------------------------------------------------
+
+/// Origin of the process-wide monotonic clock; set once at the start of `unified_http_server`.
+static DIAG_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Process-wide monotonic millisecond clock shared by the three D-04 log lines. The unified
+/// log stamps whole seconds only (FTC-10), so the order of a `/stream` GET and a `/control`
+/// POST inside one second is read from this clock.
+fn diag_mono_ms() -> u64 {
+    DIAG_ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Where the observed chunk came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagSource {
+    /// Audio kept from the relay-start backlog.
+    Kept,
+    /// Audio read live from the Connect channel.
+    Live,
+}
+
+impl DiagSource {
+    fn label(self) -> &'static str {
+        match self {
+            DiagSource::Kept => "kept",
+            DiagSource::Live => "live",
+        }
+    }
+}
+
+/// One D-04 observation of the relay. The line texts carry serials, granules, counters and
+/// clocks only (no account, device or session ids).
+#[derive(Debug, PartialEq, Eq)]
+enum RelayDiagEvent {
+    /// The first audio page (granule != 0) the relay serves after its start.
+    FirstAudio {
+        relay_gen: u64,
+        serial: u32,
+        granule: i64,
+        source: DiagSource,
+        s0: u32,
+        get_mono_ms: u64,
+        start_mono_ms: u64,
+        mono_ms: u64,
+    },
+    /// The served stream left the serial it started on (the old-track window ends here).
+    LeftStartSerial {
+        relay_gen: u64,
+        from: u32,
+        to: u32,
+        s0_audio_pages: u64,
+        s0_granule_span: i64,
+        mono_ms: u64,
+    },
+}
+
+impl RelayDiagEvent {
+    fn line(&self) -> String {
+        match self {
+            RelayDiagEvent::FirstAudio {
+                relay_gen,
+                serial,
+                granule,
+                source,
+                s0,
+                get_mono_ms,
+                start_mono_ms,
+                mono_ms,
+            } => format!(
+                "[spoton/unified] /stream: first audio page after relay start relay_gen={} serial={} granule={} source={} s0={} get_mono_ms={} start_mono_ms={} mono_ms={}",
+                relay_gen, serial, granule, source.label(), s0, get_mono_ms, start_mono_ms, mono_ms
+            ),
+            RelayDiagEvent::LeftStartSerial {
+                relay_gen,
+                from,
+                to,
+                s0_audio_pages,
+                s0_granule_span,
+                mono_ms,
+            } => format!(
+                "[spoton/unified] /stream: relay left start serial relay_gen={} from={} to={} s0_audio_pages={} s0_granule_span={} mono_ms={}",
+                relay_gen, from, to, s0_audio_pages, s0_granule_span, mono_ms
+            ),
+        }
+    }
+}
+
+/// The unified-log line for a received `/control/next` or `/control/prev` (None for every
+/// other command). `mono_ms` is the receipt time on the `diag_mono_ms` clock, `sink_serial`
+/// the sink's OGG serial read BEFORE the dispatch.
+fn skip_received_line(
+    cmd: &str,
+    mono_ms: u64,
+    sink_serial: u32,
+    dispatched: bool,
+    status: u16,
+) -> Option<String> {
+    match cmd {
+        "next" | "prev" => Some(format!(
+            "[spoton/unified] /control/{}: skip received mono_ms={} sink_serial={} dispatched={} status={}",
+            cmd, mono_ms, sink_serial, u8::from(dispatched), status
+        )),
+        _ => None,
+    }
+}
+
+/// Per-relay D-04 observer. Armed only for an OGG relay that started with a header
+/// snapshot (`s0 != 0`); PCM and header-less relays never log. It watches and changes
+/// nothing: no page is held, dropped or reordered.
+struct RelayDiag {
+    relay_gen: u64,
+    s0: u32,
+    get_mono_ms: u64,
+    start_mono_ms: u64,
+    first_done: bool,
+    left_done: bool,
+    s0_audio_pages: u64,
+    s0_first_granule: Option<i64>,
+    s0_last_granule: Option<i64>,
+}
+
+impl RelayDiag {
+    fn new(relay_gen: u64, s0: u32, get_mono_ms: u64, start_mono_ms: u64) -> Self {
+        RelayDiag {
+            relay_gen,
+            s0,
+            get_mono_ms,
+            start_mono_ms,
+            first_done: false,
+            left_done: false,
+            s0_audio_pages: 0,
+            s0_first_granule: None,
+            s0_last_granule: None,
+        }
+    }
+
+    fn armed(&self) -> bool {
+        self.s0 != 0 && !(self.first_done && self.left_done)
+    }
+
+    /// Walks the complete pages of one forwarded chunk (the bounds-checked `ogg_pages`) and
+    /// returns the events it triggers. Cheap once disarmed: one comparison, no allocation.
+    fn observe(&mut self, chunk: &[u8], src: DiagSource, now_mono_ms: u64) -> Vec<RelayDiagEvent> {
+        let mut events = Vec::new();
+        if !self.armed() {
+            return events;
+        }
+        for pg in ogg_pages(chunk) {
+            if !self.first_done && pg.granule != 0 {
+                self.first_done = true;
+                events.push(RelayDiagEvent::FirstAudio {
+                    relay_gen: self.relay_gen,
+                    serial: pg.serial,
+                    granule: pg.granule,
+                    source: src,
+                    s0: self.s0,
+                    get_mono_ms: self.get_mono_ms,
+                    start_mono_ms: self.start_mono_ms,
+                    mono_ms: now_mono_ms,
+                });
+            }
+            if !self.left_done {
+                if pg.serial == self.s0 {
+                    if pg.granule != 0 {
+                        self.s0_audio_pages += 1;
+                        if pg.granule > 0 {
+                            self.s0_first_granule.get_or_insert(pg.granule);
+                            self.s0_last_granule = Some(pg.granule);
+                        }
+                    }
+                } else {
+                    self.left_done = true;
+                    let span = match (self.s0_first_granule, self.s0_last_granule) {
+                        (Some(first), Some(last)) => last.saturating_sub(first),
+                        _ => 0,
+                    };
+                    events.push(RelayDiagEvent::LeftStartSerial {
+                        relay_gen: self.relay_gen,
+                        from: self.s0,
+                        to: pg.serial,
+                        s0_audio_pages: self.s0_audio_pages,
+                        s0_granule_span: span,
+                        mono_ms: now_mono_ms,
+                    });
+                }
+            }
+            if !self.armed() {
+                break;
+            }
+        }
+        events
+    }
 }
 
 /// What a NEW `/stream` connection takes over from the backlog the Connect channel
@@ -1452,6 +1779,7 @@ fn relay_start_backlog(
     overflow: &AtomicBool,
     passthrough: bool,
     header_snapshot: &[Bytes],
+    drop_serial: Option<u32>,
 ) -> (Vec<Bytes>, u64) {
     // Clear the flag first: the drain below handles an earlier overflow, and a
     // `Full` during/after it just costs one extra relay pass (review I-1).
@@ -1464,6 +1792,48 @@ fn relay_start_backlog(
         .iter()
         .find_map(|p| ogg_pages(p).first().map(|pg| pg.serial));
     let serial = match (was_overflow, passthrough, snapshot_serial) {
+        // Phase 95 D-95-03: a skip-driven start whose snapshot serial is the pre-skip serial
+        // serves none of its queued pages; the snapshot is not replayed either (handler).
+        // The pages of every other serial (the new track's header pair and the audio behind it
+        // that the sink already queued) are kept in queue order, with no frame cap: the cap
+        // below measures the old serial, which is gone.
+        (false, true, Some(serial)) if drop_serial == Some(serial) => {
+            // WR-01: what an armed start serves is what follows the LAST queued page of the
+            // dropped serial. A page of any other serial BEFORE it is older than the dropped
+            // serial (a tail no relay drained) and would reach the player without its BOS.
+            // With no page of the dropped serial queued, serve from the first BOS page on.
+            let pages: Vec<Vec<OggPageInfo>> = pending.iter().map(|c| ogg_pages(c)).collect();
+            let last_drop = pages
+                .iter()
+                .enumerate()
+                .flat_map(|(ci, ps)| {
+                    ps.iter().enumerate().filter(|(_, p)| p.serial == serial).map(move |(pi, _)| (ci, pi))
+                })
+                .last();
+            let first_keep = match last_drop {
+                Some((ci, pi)) => Some((ci, pi + 1)),
+                None => pages.iter().enumerate().find_map(|(ci, ps)| {
+                    ps.iter().position(|p| p.bos).map(|pi| (ci, pi))
+                }),
+            };
+            let mut kept: Vec<Bytes> = Vec::new();
+            let mut discarded = 0u64;
+            for (ci, chunk) in pending.iter().enumerate() {
+                let ps = &pages[ci];
+                let from = match first_keep {
+                    Some((kc, _)) if ci > kc => Some(0),
+                    Some((kc, kp)) if ci == kc => Some(kp),
+                    _ => None,
+                };
+                match (from, ps.last()) {
+                    (Some(f), Some(last)) if f < ps.len() => {
+                        kept.push(chunk.slice(ps[f].range.start..last.range.end));
+                    }
+                    _ => discarded += 1,
+                }
+            }
+            return (kept, discarded);
+        }
         (false, true, Some(serial)) => serial,
         // Quick 261109-f4r (D), premise reworded in quick 261110-r38: OGG without a header
         // snapshot and without an overflow. Reached at a header-wait timeout with fewer than
@@ -1606,6 +1976,225 @@ async fn wait_for_ogg_headers(
     header_snapshot
 }
 
+// -------------------------------------------------------------------------
+// Phase 95 D-95-03 (CONN-03, GH #236): drop the pre-skip serial after a skip
+// -------------------------------------------------------------------------
+
+/// How long a skip mark stays active after a dispatched next/prev. A skip that changes
+/// nothing eats at most this much good audio; the old serial then flows again.
+const SKIP_ARM_TTL: Duration = Duration::from_millis(3000);
+
+#[derive(Default)]
+struct SkipMarkState {
+    gen: u64,
+    at: Option<Instant>,
+    s0: u32,
+}
+
+/// The skip mark: (generation, instant, serial before the skip). Armed by the `/control`
+/// handler, read (never consumed) by every relay start and relay loop.
+#[derive(Default)]
+struct SkipMark {
+    state: std::sync::Mutex<SkipMarkState>,
+}
+
+impl SkipMark {
+    /// Arms the mark (generation + 1, `now`, the serial before the skip) and returns the new
+    /// generation. A second arm inside the TTL replaces the first and raises the generation.
+    fn arm(&self, serial_before: u32, now: Instant) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.gen += 1;
+        st.at = Some(now);
+        st.s0 = serial_before;
+        st.gen
+    }
+
+    /// (generation, serial before the skip) while the mark is younger than `SKIP_ARM_TTL`.
+    /// Never clears anything: a reader (an M15 takeover relay included) does not consume it.
+    fn active(&self, now: Instant) -> Option<(u64, u32)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.at {
+            Some(at) if now.saturating_duration_since(at) < SKIP_ARM_TTL => Some((st.gen, st.s0)),
+            _ => None,
+        }
+    }
+}
+
+/// True when a `/control` outcome must arm the skip mark: next or prev dispatched to a live
+/// Spirc (204). Never seek, play, pause, volume, a 409 or a 503 (Pitfall 4, T-95-13).
+fn skip_arm_due(cmd: &str, status: u16) -> bool {
+    matches!(cmd, "next" | "prev") && status == StatusCode::NO_CONTENT.as_u16()
+}
+
+/// What a new `/stream` relay start does about the skip mark.
+#[derive(Debug, PartialEq, Eq)]
+struct RelayStartSkip {
+    /// Serial whose pages the relay must not serve (None = no filter).
+    drop_serial: Option<u32>,
+    /// Generation of the mark that was read (0 = none).
+    gen: u64,
+    /// Whether the GH #128 position resync is spawned for this start.
+    resync: bool,
+}
+
+/// The relay-start decision (D-95-03). A mark that is active at the start suppresses the
+/// GH #128 resync (its position is the old track's, a skip changes the track); the drop
+/// is armed only when the mark's serial is the snapshot's (the sink was still on the old
+/// serial, so the header snapshot, the backlog and the live channel all carry it).
+fn relay_start_skip(mark: Option<(u64, u32)>, snapshot_serial: u32) -> RelayStartSkip {
+    match mark {
+        None => RelayStartSkip { drop_serial: None, gen: 0, resync: true },
+        Some((gen, s0)) => RelayStartSkip {
+            drop_serial: (s0 != 0 && s0 == snapshot_serial).then_some(s0),
+            gen,
+            resync: false,
+        },
+    }
+}
+
+/// The `/control` line for an armed skip mark.
+fn skip_mark_armed_line(cmd: &str, gen: u64, s0: u32) -> String {
+    format!(
+        "[spoton/unified] /control/{}: skip mark armed gen={} s0={} ttl_ms={}",
+        cmd, gen, s0, SKIP_ARM_TTL.as_millis()
+    )
+}
+
+/// The `/stream` line for an armed filter (`at` = "start" or "loop").
+fn skip_filter_armed_line(relay_gen: u64, gen: u64, s0: u32, at: &str) -> String {
+    format!(
+        "[spoton/unified] /stream: skip filter armed relay_gen={} gen={} s0={} at={}",
+        relay_gen, gen, s0, at
+    )
+}
+
+/// The `/stream` line for a disarmed filter (`reason` = "new_serial" or "expired").
+fn skip_filter_disarmed_line(relay_gen: u64, gen: u64, reason: &str, dropped_pages: u64, after_ms: u128) -> String {
+    format!(
+        "[spoton/unified] /stream: skip filter disarmed relay_gen={} gen={} reason={} dropped_pages={} after_ms={}",
+        relay_gen, gen, reason, dropped_pages, after_ms
+    )
+}
+
+/// The `/stream` line for a relay start that spawns no GH #128 resync.
+fn relay_start_no_resync_line(relay_gen: u64, gen: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: relay start without position resync relay_gen={} reason=skip gen={}",
+        relay_gen, gen
+    )
+}
+
+/// Per-relay state of the old-serial filter.
+#[derive(Default)]
+struct SkipFilter {
+    mark: Option<Arc<SkipMark>>,
+    drop_serial: Option<u32>,
+    seen_gen: u64,
+    dropped: u64,
+    armed_at: Option<Instant>,
+    gen: u64,
+    relay_gen: u64,
+}
+
+impl SkipFilter {
+    /// The filter of a new relay, from the relay-start decision.
+    fn at_start(mark: Arc<SkipMark>, start: &RelayStartSkip, relay_gen: u64, now: Instant) -> SkipFilter {
+        SkipFilter {
+            mark: Some(mark),
+            drop_serial: start.drop_serial,
+            // IN-05: only a start that armed has handled the generation; a start without a
+            // snapshot (nothing to decide) leaves the loop arm open for it.
+            seen_gen: if start.drop_serial.is_some() { start.gen } else { 0 },
+            dropped: 0,
+            armed_at: start.drop_serial.map(|_| now),
+            gen: start.gen,
+            relay_gen,
+        }
+    }
+
+    /// Polls the shared mark before a relay pass. Not armed: a mark generation newer than
+    /// `seen_gen` whose serial is the one this relay last served arms the drop (the GET came
+    /// before the POST). Armed: a mark that is no longer active (TTL passed) disarms it, so a
+    /// skip that changed nothing stops eating audio. A mark of another serial only updates
+    /// `seen_gen`.
+    ///
+    /// Returns the serial that was being dropped when the TTL disarmed the filter (WR-02: the
+    /// relay then repairs a connection that never served that serial's headers).
+    fn poll(&mut self, now: Instant, last_serial: u32) -> Option<u32> {
+        let active = match self.mark.as_ref() {
+            Some(m) => m.active(now),
+            None => return None,
+        };
+        match (self.drop_serial, active) {
+            (Some(expired), None) => {
+                self.drop_serial = None;
+                log::info!(
+                    "{}",
+                    skip_filter_disarmed_line(
+                        self.relay_gen,
+                        self.gen,
+                        "expired",
+                        self.dropped,
+                        self.armed_at
+                            .map(|t| now.saturating_duration_since(t).as_millis())
+                            .unwrap_or(0),
+                    )
+                );
+                return Some(expired);
+            }
+            (None, Some((gen, s0))) if gen > self.seen_gen => {
+                self.seen_gen = gen;
+                if s0 != 0 && s0 == last_serial {
+                    self.drop_serial = Some(s0);
+                    self.gen = gen;
+                    self.dropped = 0;
+                    self.armed_at = Some(now);
+                    log::info!("{}", skip_filter_armed_line(self.relay_gen, gen, s0, "loop"));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Applies the filter to one live chunk of an OGG relay. Returns None when the whole chunk
+    /// was dropped, else the bytes to forward. While armed, every complete page of the armed
+    /// serial is dropped; the filter disarms at the first page of another serial and forwards
+    /// the chunk from that page on. Only the bounds-checked `ogg_pages` ranges are used to
+    /// cut, and bytes that belong to no complete page are never forwarded while armed
+    /// (T-95-14). A filter that is not armed returns the chunk byte-identical.
+    fn filter_chunk(&mut self, chunk: Bytes, now: Instant) -> Option<Bytes> {
+        let s0 = match self.drop_serial {
+            Some(s0) => s0,
+            None => return Some(chunk),
+        };
+        let pages = ogg_pages(&chunk);
+        match pages.iter().position(|p| p.serial != s0) {
+            None => {
+                self.dropped += pages.len() as u64;
+                None
+            }
+            Some(idx) => {
+                self.dropped += idx as u64;
+                self.drop_serial = None;
+                log::info!(
+                    "{}",
+                    skip_filter_disarmed_line(
+                        self.relay_gen,
+                        self.gen,
+                        "new_serial",
+                        self.dropped,
+                        self.armed_at
+                            .map(|t| now.saturating_duration_since(t).as_millis())
+                            .unwrap_or(0),
+                    )
+                );
+                Some(chunk.slice(pages[idx].range.start..))
+            }
+        }
+    }
+}
+
 /// Shared header state the relay needs to repair a stream after an overflow.
 #[derive(Clone)]
 struct RelayHeaders {
@@ -1620,6 +2209,8 @@ struct RelayCursor {
     /// Serial of the last OGG page forwarded to this client (0 = none yet / PCM).
     last_serial: u32,
     headers: Option<RelayHeaders>,
+    /// Phase 95 D-95-03: the old-serial filter after a skip.
+    skip: SkipFilter,
 }
 
 /// Outcome of one relay pass over the Connect channel.
@@ -1646,15 +2237,55 @@ fn relay_step(
     overflow: &AtomicBool,
     cursor: &mut RelayCursor,
 ) -> RelayStep {
+    relay_step_at(rx, overflow, cursor, Instant::now())
+}
+
+/// `relay_step` with an injected clock (the skip mark's TTL is read against `now`).
+fn relay_step_at(
+    rx: &mut mpsc::Receiver<Bytes>,
+    overflow: &AtomicBool,
+    cursor: &mut RelayCursor,
+    now: Instant,
+) -> RelayStep {
+    if cursor.passthrough {
+        // WR-02: a filter armed at the start that ran out of its TTL while the sink is still
+        // on the dropped serial leaves a connection that never got that serial's headers.
+        // Give it the header snapshot before any audio page of that serial.
+        if let Some(expired) = cursor.skip.poll(now, cursor.last_serial) {
+            if cursor.last_serial != expired {
+                let snapshot = cursor.headers.as_ref().and_then(|h| {
+                    if !h.complete.load(Ordering::Acquire) || h.serial.load(Ordering::Acquire) != expired {
+                        return None;
+                    }
+                    let snapshot = h.buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let matches = snapshot
+                        .first()
+                        .and_then(|p| ogg_pages(p).first().map(|pg| pg.serial))
+                        == Some(expired);
+                    if matches { Some(snapshot) } else { None }
+                });
+                if let Some(snapshot) = snapshot {
+                    cursor.last_serial = expired;
+                    return RelayStep::Replay(snapshot);
+                }
+            }
+        }
+    }
     if overflow.swap(false, Ordering::AcqRel) {
         let n = drain_all(rx);
         // W-2: if the stream moved to a new logical stream (serial) while this
         // connection was not reading, its header pages were dropped or drained with
         // the backlog. Replay them before any live page of that serial; never when
         // the serial is unchanged (a second BOS of the same serial re-opens the link).
+        let armed_drop = cursor.skip.drop_serial;
         let replay = cursor.headers.as_ref().filter(|_| cursor.passthrough).and_then(|h| {
             let current = h.serial.load(Ordering::Acquire);
             if !h.complete.load(Ordering::Acquire) || current == 0 || current == cursor.last_serial {
+                return None;
+            }
+            // D-95-03, Pitfall 5: never replay the headers of the serial the filter is
+            // dropping; the player must not see a pre-skip BOS.
+            if armed_drop == Some(current) {
                 return None;
             }
             let snapshot = h.buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1678,9 +2309,14 @@ fn relay_step(
     match rx.try_recv() {
         Ok(chunk) => {
             if cursor.passthrough {
+                let chunk = match cursor.skip.filter_chunk(chunk, now) {
+                    Some(c) => c,
+                    None => return RelayStep::Idle,
+                };
                 if let Some(serial) = last_ogg_serial(&chunk) {
                     cursor.last_serial = serial;
                 }
+                return RelayStep::Chunk(chunk);
             }
             RelayStep::Chunk(chunk)
         }
@@ -1762,7 +2398,7 @@ impl Sink for UnifiedHttpStreamSink {
                 // squeezelite after every pause/resume (quick 261109-ath).
                 let frames_in_packet = (samples.len() / NUM_CHANNELS as usize) as u64;
                 self.frames_consumed = self.frames_consumed.saturating_add(frames_in_packet);
-                self.maybe_grant_credit();
+                self.maybe_grant_credit(None, u128::from(self.frames_consumed));
                 let expected_ns: u128 = u128::from(self.frames_consumed.saturating_sub(self.credit_frames))
                     * 1_000_000_000u128
                     / u128::from(SAMPLE_RATE);
@@ -1788,6 +2424,8 @@ impl Sink for UnifiedHttpStreamSink {
                 // Replaces three separate passes (header check on whole chunk,
                 // serial check on first page only, granule scan on all pages).
                 let mut last_timeline_frames: Option<u128> = None;
+                // 95-10 (L5): serial of the page that set last_timeline_frames.
+                let mut last_audio_serial: Option<u32> = None;
                 let mut pos = 0usize;
                 while pos + 27 <= chunk.len() {
                     if &chunk[pos..pos + 4] != b"OggS" {
@@ -1887,6 +2525,7 @@ impl Sink for UnifiedHttpStreamSink {
                         last_timeline_frames = Some(
                             self.ogg_track_base_frames.saturating_add(relative_granule)
                         );
+                        last_audio_serial = Some(serial);
                     }
 
                     pos += page_size;
@@ -1898,7 +2537,7 @@ impl Sink for UnifiedHttpStreamSink {
                 // pure delay on the first page after every start().
                 if let Some(timeline_frames) = last_timeline_frames {
                     self.ogg_timeline_frames = timeline_frames;
-                    self.maybe_grant_credit();
+                    self.maybe_grant_credit(last_audio_serial, timeline_frames);
                     let expected_ns: u128 = timeline_frames
                         .saturating_sub(u128::from(self.credit_frames))
                         * 1_000_000_000u128
@@ -1995,6 +2634,8 @@ async fn unified_http_server(
     // GH #207: AP-drop recovery state (/control answers 503, /health reports it).
     recovery_shared: Arc<RecoveryShared>,
 ) {
+    // Phase 95 D-04: fix the origin of the diagnostic clock before the first request.
+    let _ = diag_mono_ms();
     let graceful = GracefulShutdown::new();
     let mut shutdown_rx = std::pin::pin!(shutdown_rx);
 
@@ -2172,6 +2813,8 @@ async fn unified_http_server(
                             // observes the mismatch and exits within one loop iteration;
                             // its RelayGuard then leaves relay_active alone.
                             let my_relay_gen = relay_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                            // Phase 95 D-04 (GH #236): when this GET claimed the relay.
+                            let diag_get_mono_ms = diag_mono_ms();
 
                             // Reset browse_preempting flag for this new relay session.
                             browse_preempting.store(false, Ordering::Release);
@@ -2198,12 +2841,33 @@ async fn unified_http_server(
                                 }
                             }
 
+                            // Phase 95 D-95-03 (CONN-03): s0 is the serial of the header snapshot
+                            // (0 for PCM or without a snapshot). Read the skip mark ONCE, here, after
+                            // the header wait: an active mark whose serial is s0 arms the old-serial
+                            // drop and suppresses the GH #128 resync below.
+                            let diag_s0 = if passthrough {
+                                header_snapshot
+                                    .iter()
+                                    .find_map(|p| ogg_pages(p).first().map(|pg| pg.serial))
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let skip_mark_now = transfer_state.skip_mark.active(Instant::now());
+                            let skip_start = relay_start_skip(skip_mark_now, diag_s0);
+
                             // Relay-start backlog: discard what is stale, keep the
                             // audio of the current stream that was pushed while the
                             // GET was on its way (see relay_start_backlog).
                             let (kept_audio, drained) = {
                                 let mut rx = pcm_rx.lock().unwrap_or_else(|e| e.into_inner());
-                                relay_start_backlog(&mut rx, &overflow, passthrough, &header_snapshot)
+                                relay_start_backlog(
+                                    &mut rx,
+                                    &overflow,
+                                    passthrough,
+                                    &header_snapshot,
+                                    skip_start.drop_serial,
+                                )
                             };
                             log::debug!(
                                 "[spoton/unified] /stream: relay starting, drained {} stale chunks, kept {} audio chunks",
@@ -2213,9 +2877,11 @@ async fn unified_http_server(
                             // Quick 261109-f4r (C): tell the sink a fresh relay just started; it
                             // grants the one-off burst credit iff its own timeline is fresh too
                             // (rules at BURST_THRESHOLD_FRAMES). Armed after the backlog drain so
-                            // the pages kept above stay at their original pace.
+                            // the pages kept above stay at their original pace. 95-10 (L5): a start
+                            // inside the skip mark arms with the mark, so the new serial gets the
+                            // credit (rules d to f there).
                             if let Some(ref burst) = burst {
-                                burst.arm();
+                                relay_start_arm(burst, skip_mark_now, passthrough);
                             }
 
                             // GH #128: the relay is now actually about to serve audio.
@@ -2224,12 +2890,21 @@ async fn unified_http_server(
                             // event is stale by the whole buffer-fill gap on a mid-song
                             // handoff. Spawned so a slow/unreachable LMS (notify has a
                             // 5s timeout) can never delay the relay itself.
-                            if let Some(ref lms) = lms_notify {
+                            // D-95-03: not for a start inside a skip mark (the position LMS
+                            // would get is the old track's); every other start keeps it.
+                            if !skip_start.resync {
+                                log::info!("{}", relay_start_no_resync_line(my_relay_gen, skip_start.gen));
+                            } else if let Some(ref lms) = lms_notify {
                                 let lms = lms.clone();
                                 tokio::spawn(async move {
                                     lms.resync_position_at_relay_start().await;
                                 });
                             }
+
+                            // Phase 95 D-04 (GH #236): serial evidence, diagnostic only (s0 as
+                            // computed above, 0 = disarmed).
+                            let mut relay_diag =
+                                RelayDiag::new(my_relay_gen, diag_s0, diag_get_mono_ms, diag_mono_ms());
 
                             // Per-connection relay channel: 64 live frames plus room for
                             // the header replay and the kept backlog, which are queued
@@ -2241,7 +2916,8 @@ async fn unified_http_server(
                             // Replay snapshotted OGG headers (BOS + Vorbis setup)
                             // before the relay begins. The drain above removed them
                             // from the main channel; the decoder needs them.
-                            if passthrough && !header_snapshot.is_empty() {
+                            // D-95-03: not when the snapshot is the pre-skip serial's.
+                            if passthrough && !header_snapshot.is_empty() && skip_start.drop_serial.is_none() {
                                 let mut replayed = 0u64;
                                 'replay: for header_chunk in &header_snapshot {
                                     loop {
@@ -2266,15 +2942,32 @@ async fn unified_http_server(
                                 if conn_tx.try_send(chunk.clone()).is_err() {
                                     break;
                                 }
+                                for ev in relay_diag.observe(chunk, DiagSource::Kept, diag_mono_ms()) {
+                                    log::info!("{}", ev.line());
+                                }
                             }
 
+                            if let Some(s0) = skip_start.drop_serial {
+                                log::info!(
+                                    "{}",
+                                    skip_filter_armed_line(my_relay_gen, skip_start.gen, s0, "start")
+                                );
+                            }
                             let mut relay_cursor = RelayCursor {
                                 passthrough,
+                                // Only pages actually replayed or kept count (D-95-03: the
+                                // pre-skip snapshot is replayed by no one, so it never counts).
                                 last_serial: kept_audio
                                     .iter()
                                     .rev()
                                     .find_map(|c| last_ogg_serial(c))
-                                    .or_else(|| header_snapshot.iter().rev().find_map(|c| last_ogg_serial(c)))
+                                    .or_else(|| {
+                                        if skip_start.drop_serial.is_some() {
+                                            None
+                                        } else {
+                                            header_snapshot.iter().rev().find_map(|c| last_ogg_serial(c))
+                                        }
+                                    })
                                     .unwrap_or(0),
                                 headers: match (&ogg_header_buf, &ogg_header_serial, &ogg_headers_complete) {
                                     (Some(b), Some(s), Some(c)) if passthrough => Some(RelayHeaders {
@@ -2284,6 +2977,12 @@ async fn unified_http_server(
                                     }),
                                     _ => None,
                                 },
+                                skip: SkipFilter::at_start(
+                                    Arc::clone(&transfer_state.skip_mark),
+                                    &skip_start,
+                                    my_relay_gen,
+                                    Instant::now(),
+                                ),
                             };
 
                             let pcm_rx_clone = Arc::clone(&pcm_rx);
@@ -2369,6 +3068,9 @@ async fn unified_http_server(
                                     };
                                     match step {
                                         RelayStep::Chunk(bytes) => {
+                                            for ev in relay_diag.observe(&bytes, DiagSource::Live, diag_mono_ms()) {
+                                                log::info!("{}", ev.line());
+                                            }
                                             if conn_tx.send(bytes).await.is_err() {
                                                 log::debug!("[spoton/unified] /stream: relay client disconnected");
                                                 break;
@@ -2379,6 +3081,9 @@ async fn unified_http_server(
                                         RelayStep::Replay(pages) => {
                                             let mut gone = false;
                                             for page in pages {
+                                                for ev in relay_diag.observe(&page, DiagSource::Live, diag_mono_ms()) {
+                                                    log::info!("{}", ev.line());
+                                                }
                                                 if conn_tx.send(page).await.is_err() {
                                                     gone = true;
                                                     break;
@@ -2824,6 +3529,14 @@ async fn unified_http_server(
                                     .expect("transfer response builder"));
                             }
 
+                            // Phase 95 D-04 (GH #236): receipt time and the sink's OGG serial,
+                            // both taken BEFORE the dispatch (diagnostic only).
+                            let diag_skip_mono_ms = diag_mono_ms();
+                            let diag_sink_serial = ogg_header_serial
+                                .as_ref()
+                                .map(|s| s.load(Ordering::Acquire))
+                                .unwrap_or(0);
+
                             let spirc_guard = match spirc_handle.lock() {
                                 Ok(g) => g,
                                 Err(_) => return Ok(Response::builder()
@@ -2896,6 +3609,22 @@ async fn unified_http_server(
                             // to before.
                             let active = spirc_active.load(Ordering::Acquire);
                             let status = control_status(recovering, active, result.is_some(), cmd);
+                            if let Some(line) = skip_received_line(
+                                cmd,
+                                diag_skip_mono_ms,
+                                diag_sink_serial,
+                                result.is_some(),
+                                status.as_u16(),
+                            ) {
+                                log::info!("{}", line);
+                            }
+                            // Phase 95 D-95-03 (CONN-03): a next/prev that reached a live Spirc
+                            // (204) leaves the time-limited skip mark for the /stream relay. The
+                            // serial is the one read BEFORE the dispatch, i.e. the pre-skip one.
+                            if skip_arm_due(cmd, status.as_u16()) {
+                                let gen = transfer_state.skip_mark.arm(diag_sink_serial, Instant::now());
+                                log::info!("{}", skip_mark_armed_line(cmd, gen, diag_sink_serial));
+                            }
                             if status == StatusCode::CONFLICT {
                                 log::warn!(
                                     "[spoton/unified] /control/{cmd}: 409 — device is not \
@@ -5109,6 +5838,246 @@ mod sink_burst_credit_tests {
         let took = t.elapsed();
         assert!(took >= Duration::from_millis(450), "PCM, no arm: 10 packets (500 ms) took only {took:?}");
     }
+
+    // ---- Phase 95-10, lever L5: the burst credit of a skip-driven relay start ----
+    //
+    // A skip-driven start (a relay that starts inside the skip mark) meets a mid-track sink:
+    // its start credit is long used, its timeline older than the fresh window, so the new
+    // serial filled the LMS start gate at 1x (95-09: LEVER95 id=L5). The fresh window is
+    // shrunk to 100 ms here so 250 ms of timeline stand for "mid-track" (production: 5 s).
+
+    const S1: u32 = 0x5556;
+    const S2: u32 = 0x5557;
+    const S3: u32 = 0x5558;
+
+    fn drive_serial(r: &mut Rig, serial: u32, ks: std::ops::RangeInclusive<i64>) {
+        for k in ks {
+            write_raw(&mut r.sink, ogg_page(STEP * k, serial, 30));
+        }
+    }
+
+    /// A passthrough sink mid-track on SERIAL: start credit granted and used up (pages 1..=12),
+    /// then 150 ms of wall time so the timeline is older than the (shrunk) fresh window.
+    fn mid_track_rig() -> Rig {
+        let mut r = rig(256, 0, true);
+        r.sink.burst_fresh_window = Duration::from_millis(100);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        drive(&mut r, 1..=12);
+        std::thread::sleep(Duration::from_millis(150));
+        r
+    }
+
+    fn count_serial(rx: &mut mpsc::Receiver<Bytes>, serial: u32) -> usize {
+        let mut n = 0;
+        while let Ok(b) = rx.try_recv() {
+            n += ogg_pages(&b).iter().filter(|p| p.serial == serial).count();
+        }
+        n
+    }
+
+    /// RED before the fix: after a dispatched skip the relay starts inside the mark; the
+    /// in-flight page of the pre-skip serial is still written, then the new serial. Its first
+    /// BURST_CREDIT_FRAMES (pages 1..=12, 97020 frames past page 1) must pass unpaced, like a
+    /// session start. Today they take ~2.4 s at 1x.
+    #[test]
+    fn skip95_onset_l5_skip_start_releases_the_new_serial_unpaced() {
+        let mut r = mid_track_rig();
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        drive(&mut r, 13..=13); // in-flight page of the pre-skip serial
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30)); // new serial headers
+        drive_serial(&mut r, S1, 1..=12);
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(300),
+            "skip-driven start: the first 2.2 s of the new serial took {took:?} (no credit, bound 300 ms)"
+        );
+        assert_eq!(count_serial(&mut r.rx, S1), 13, "S1 header + 12 audio pages all delivered");
+    }
+
+    /// RED before the fix: the skip arm is not consumed by audio of the pre-skip serial (the
+    /// in-flight page and any page before the new serial arrives); the first audio of the new
+    /// serial consumes it.
+    #[test]
+    fn skip95_onset_l5_old_serial_page_does_not_consume_the_arm() {
+        let mut r = mid_track_rig();
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        drive(&mut r, 13..=14); // two pages of the pre-skip serial
+        assert!(
+            r.burst.armed.load(Ordering::Acquire),
+            "a page of the pre-skip serial consumed the skip arm"
+        );
+        write_raw(&mut r.sink, ogg_page(0, S1, 30)); // headers only: no audio, arm stays
+        assert!(r.burst.armed.load(Ordering::Acquire), "a header page consumed the skip arm");
+        let t = Instant::now();
+        drive_serial(&mut r, S1, 1..=6);
+        let took = t.elapsed();
+        assert!(!r.burst.armed.load(Ordering::Acquire), "the first new-serial audio consumes the arm");
+        assert!(took < Duration::from_millis(300), "new serial after the held arm took {took:?}");
+    }
+
+    /// Guard (green before and after): a gapless serial change without a mark, after a
+    /// mid-track relay reconnect (a relay start outside any mark), stays at 1x.
+    #[test]
+    fn skip95_onset_l5_gapless_serial_change_stays_one_x() {
+        let mut r = mid_track_rig();
+        relay_start_arm(&r.burst, None, true); // mid-track reconnect, no mark
+        drive(&mut r, 13..=13);
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        // S1 page 3: timeline 105840 + 26460 - credit 98440 = 33860 frames = 768 ms since start
+        drive_serial(&mut r, S1, 1..=3);
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(450),
+            "gapless serial change without a mark took {took:?}, expected ~600 ms (credit leaked)"
+        );
+    }
+
+    /// RED before the fix: one credit per mark generation. A second relay start inside the
+    /// SAME generation (a reconnect inside the TTL) gets no second credit; the next skip (a new
+    /// generation) gets its own.
+    #[test]
+    fn skip95_onset_l5_one_credit_per_mark_generation() {
+        let mut r = mid_track_rig();
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen1 = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        drive(&mut r, 13..=13);
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        drive_serial(&mut r, S1, 1..=12);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(300), "generation 1: new serial took {took:?}");
+
+        // Same generation again (mark still active, s0 still SERIAL): no second credit.
+        relay_start_arm(&r.burst, mark.active(Instant::now()), true);
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S2, 30));
+        // S2 page 3 lies 8820 * 14 frames past S1 page 1, 568 ms beyond the credit
+        drive_serial(&mut r, S2, 1..=3);
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(400),
+            "same mark generation: S2 took {took:?}, a second credit leaked"
+        );
+
+        // Next skip: a new generation earns its own credit.
+        let now = Instant::now();
+        let _gen2 = mark.arm(S2, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S3, 30));
+        drive_serial(&mut r, S3, 1..=12);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(300), "generation 2: new serial took {took:?}");
+    }
+
+    /// The INFO line of a granted skip credit is pinned (diagnostic, read by no acceptance).
+    #[test]
+    fn skip95_onset_l5_credit_line_is_pinned() {
+        assert_eq!(
+            skip_credit_line(2, 1234),
+            "[spoton/unified] skip-driven relay start: burst credit 98440 frames (2232ms) for the new serial 1234 gen=2"
+        );
+    }
+
+    /// 95-10 review WR-01, RED before the fix: a skip that changed nothing (the pre-skip serial
+    /// keeps flowing past the mark's TTL) must not leave its arm to pay the next serial change.
+    /// The pre-skip serial plays on at 1x for ~3.4 s after the arm, then a gapless change to S1
+    /// follows inside BURST_ARM_MAX_AGE: S1 stays at 1x.
+    #[test]
+    fn skip95_onset_l5_noop_skip_then_serial_change_stays_one_x() {
+        let mut r = mid_track_rig();
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        // pre-skip serial at 1x: page 30 is due 157340 frames = 3.57 s after start, the arm was
+        // made ~0.17 s after start, so the last pages come later than SKIP_ARM_TTL after it
+        drive(&mut r, 13..=30);
+        assert!(now.elapsed() > SKIP_ARM_TTL, "the old serial did not outlast the TTL: {:?}", now.elapsed());
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        // S1 page 3: 255780 + 26460 - 98440 = 183800 frames = 4.17 s after start, ~0.6 s from here
+        drive_serial(&mut r, S1, 1..=3);
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(450),
+            "a no-op skip's arm paid the next serial change: S1 took {took:?}, expected ~600 ms at 1x"
+        );
+    }
+
+    /// Guard (green before and after): a skip arm older than BURST_ARM_MAX_AGE buys nothing.
+    #[test]
+    fn skip95_onset_l5_stale_skip_arm_gives_no_credit() {
+        let mut r = mid_track_rig();
+        let old = Instant::now().checked_sub(Duration::from_secs(20)).expect("clock");
+        r.burst.arm_skip_at(1, SERIAL, old);
+        drive(&mut r, 13..=13);
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        drive_serial(&mut r, S1, 1..=3);
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(450), "a stale skip arm bought a credit: S1 took {took:?}");
+    }
+
+    /// Guard (green before and after): stop()/start() on the pre-skip serial (a pause/resume
+    /// while the skip arm is held) gets no credit; the resumed serial stays at 1x.
+    #[test]
+    fn skip95_onset_l5_resume_while_held_stays_one_x() {
+        let mut r = mid_track_rig();
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        drive(&mut r, 13..=13);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(STEP * 20, SERIAL, 30)); // resume page, offset capture
+        write_raw(&mut r.sink, ogg_page(STEP * 22, SERIAL, 30)); // 400 ms later
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(380), "resume while the skip arm is held took {took:?}");
+        assert!(r.burst.armed.load(Ordering::Acquire), "audio of the pre-skip serial consumed the arm");
+    }
+
+    /// Guard (green before and after): PCM relays are untouched by L5. A relay start inside a
+    /// mark on a mid-track PCM sink arms plainly and gets no credit.
+    #[test]
+    fn skip95_onset_l5_pcm_skip_start_stays_one_x() {
+        let mut r = rig(256, 0, false);
+        r.sink.burst_fresh_window = Duration::from_millis(100);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        let mut conv = Converter::new(None);
+        for _ in 0..44 {
+            let samples = vec![0.0f64; 2205 * NUM_CHANNELS as usize];
+            r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), false);
+        let t = Instant::now();
+        // 64 packets = 141120 frames - credit 98440 = 42680 frames = 968 ms since start
+        for _ in 0..20 {
+            let samples = vec![0.0f64; 2205 * NUM_CHANNELS as usize];
+            r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+        }
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(700), "PCM skip start took {took:?}, a credit leaked");
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -5129,7 +6098,7 @@ mod sink_backpressure_tests {
 
     /// A PCM-style cursor (no header state): the plain GH #202 relay step.
     fn pcm_cursor() -> RelayCursor {
-        RelayCursor { passthrough: false, last_serial: 0, headers: None }
+        RelayCursor { passthrough: false, last_serial: 0, headers: None, skip: SkipFilter::default() }
     }
 
     /// The Chunk of one relay pass, None for Idle (Replay is not expected here).
@@ -5355,7 +6324,7 @@ mod relay_recovery_tests {
         write_raw(&mut r.sink, ogg_page(0, S, 30)); // chunk 1: headers
         write_raw(&mut r.sink, ogg_page(4410, S, 30)); // chunk 2: first audio page
         let snapshot: Vec<Bytes> = r.header_buf.lock().unwrap().clone();
-        let (kept, discarded) = relay_start_backlog(&mut r.rx, &r.overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut r.rx, &r.overflow, true, &snapshot, None);
         assert_eq!(kept.len(), 1, "the first audio page must be kept (discarded {discarded})");
         assert_eq!(granule_of(&kept[0]), 4410);
         assert_eq!(serial_of(&kept[0]), S);
@@ -5371,7 +6340,7 @@ mod relay_recovery_tests {
         queue(&tx, vec![ogg_page(9000, S - 1, 30), ogg_page(0, S, 30), ogg_page(4410, S, 30)]);
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(false);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         assert_eq!(kept.len(), 1);
         assert_eq!(serial_of(&kept[0]), S);
         assert_eq!(granule_of(&kept[0]), 4410);
@@ -5390,7 +6359,7 @@ mod relay_recovery_tests {
         queue(&tx, vec![chunk]);
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(false);
-        let (kept, _) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, _) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         let all: Vec<u8> = kept.iter().flat_map(|b| b.to_vec()).collect();
         let pages = ogg_pages(&all);
         assert_eq!(pages.len(), 1, "exactly one page kept");
@@ -5405,7 +6374,7 @@ mod relay_recovery_tests {
         queue(&tx, vec![ogg_page(4410, S, 30), ogg_page(8820, S, 30)]);
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(true);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         assert!(kept.is_empty());
         assert_eq!(discarded, 2);
         assert!(!overflow.load(Ordering::Acquire), "flag cleared by the relay start");
@@ -5420,7 +6389,7 @@ mod relay_recovery_tests {
         let (tx, mut rx) = mpsc::channel::<Bytes>(16);
         let overflow = AtomicBool::new(false);
         queue(&tx, vec![vec![1, 2, 3], vec![4, 5, 6]]);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, false, &[]);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, false, &[], None);
         assert!(kept.is_empty());
         assert_eq!(discarded, 2, "PCM: total drain");
     }
@@ -5441,7 +6410,7 @@ mod relay_recovery_tests {
         let (tx, mut rx) = mpsc::channel::<Bytes>(16);
         let overflow = AtomicBool::new(false);
         queue(&tx, vec![ogg_page(0, S, 30), ogg_page(4410, S, 30)]);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &[]);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &[], None);
         assert_eq!(kept.len(), 2, "both queued chunks are kept (discarded {discarded})");
         assert_eq!(granule_of(&kept[0]), 0, "header chunk first, in queue order");
         assert_eq!(granule_of(&kept[1]), 4410);
@@ -5456,7 +6425,7 @@ mod relay_recovery_tests {
         let (tx, mut rx) = mpsc::channel::<Bytes>(16);
         let overflow = AtomicBool::new(true);
         queue(&tx, vec![ogg_page(0, S, 30), ogg_page(4410, S, 30)]);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &[]);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &[], None);
         assert!(kept.is_empty());
         assert_eq!(discarded, 2);
     }
@@ -5469,11 +6438,11 @@ mod relay_recovery_tests {
         let (tx, mut rx) = mpsc::channel::<Bytes>(16);
         let overflow = AtomicBool::new(true);
         queue(&tx, vec![ogg_page(4410, S, 30)]);
-        let _ = relay_start_backlog(&mut rx, &overflow, true, &[]);
+        let _ = relay_start_backlog(&mut rx, &overflow, true, &[], None);
         assert!(!overflow.load(Ordering::Acquire));
         overflow.store(true, Ordering::Release); // Full right after the drain
         queue(&tx, vec![ogg_page(8820, S, 30)]);
-        let mut cur = RelayCursor { passthrough: true, last_serial: S, headers: None };
+        let mut cur = RelayCursor { passthrough: true, last_serial: S, headers: None, skip: SkipFilter::default() };
         assert!(matches!(relay_step(&mut rx, &overflow, &mut cur), RelayStep::Idle), "one extra drain pass");
         queue(&tx, vec![ogg_page(13230, S, 30)]);
         assert!(matches!(relay_step(&mut rx, &overflow, &mut cur), RelayStep::Chunk(_)), "then live");
@@ -5500,7 +6469,7 @@ mod relay_recovery_tests {
         write_raw(&mut r.sink, ogg_page(4410, S + 1, 30)); // dropped
         assert!(r.overflow.load(Ordering::Acquire));
         // the connection had forwarded serial S before the reader stalled
-        let mut cur = RelayCursor { passthrough: true, last_serial: S, headers: Some(headers_of(&r)) };
+        let mut cur = RelayCursor { passthrough: true, last_serial: S, headers: Some(headers_of(&r)), skip: SkipFilter::default() };
         let mut delivered: Vec<Vec<u8>> = Vec::new();
         let mut collect = |step: RelayStep| match step {
             RelayStep::Chunk(b) => delivered.push(b.to_vec()),
@@ -5526,7 +6495,7 @@ mod relay_recovery_tests {
         write_raw(&mut r.sink, ogg_page(4410, S, 30));
         write_raw(&mut r.sink, ogg_page(8820, S, 30)); // dropped
         assert!(r.overflow.load(Ordering::Acquire));
-        let mut cur = RelayCursor { passthrough: true, last_serial: S, headers: Some(headers_of(&r)) };
+        let mut cur = RelayCursor { passthrough: true, last_serial: S, headers: Some(headers_of(&r)), skip: SkipFilter::default() };
         assert!(matches!(relay_step(&mut r.rx, &r.overflow, &mut cur), RelayStep::Idle));
         assert!(matches!(relay_step(&mut r.rx, &r.overflow, &mut cur), RelayStep::Idle));
     }
@@ -5601,7 +6570,7 @@ mod relay_recovery_tests {
         let (got, took) = wait_headers(&r, 2).await;
         assert!(took < Duration::from_millis(500), "header wait took {took:?}");
         assert!(got.is_empty());
-        let (kept, discarded) = relay_start_backlog(&mut r.rx, &r.overflow, true, &got);
+        let (kept, discarded) = relay_start_backlog(&mut r.rx, &r.overflow, true, &got, None);
         assert_eq!(kept.len(), 1, "the queued audio page is kept (discarded {discarded})");
         assert_eq!(granule_of(&kept[0]), 4410);
     }
@@ -5702,7 +6671,7 @@ mod relay_recovery_tests {
         queue(&tx, audio_chunks(S, 1..=30, 4));
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(false);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         let pages = kept_pages(&kept);
         let granules: Vec<i64> = pages.iter().map(|p| p.1).collect();
         let want: Vec<i64> = (19..=30).map(|k| 8820 * k).collect();
@@ -5729,7 +6698,7 @@ mod relay_recovery_tests {
         queue(&tx, pages);
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(false);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         let got = kept_pages(&kept);
         assert_eq!(got.len(), 13, "k = 9..15, the second -1 page, k = 16..20");
         assert_eq!(got[0].1, 79_380, "first kept granule (k = 9)");
@@ -5747,7 +6716,7 @@ mod relay_recovery_tests {
         queue(&tx, audio_chunks(S, 1..=10, 1));
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(false);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         assert_eq!(kept_pages(&kept).len(), 10, "span 79380 < cap, nothing dropped");
         assert_eq!(discarded, 0);
     }
@@ -5761,11 +6730,239 @@ mod relay_recovery_tests {
         queue(&tx, audio_chunks(S, 1..=10, 1));
         let snapshot = vec![Bytes::from(ogg_page(0, S, 30))];
         let overflow = AtomicBool::new(false);
-        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot);
+        let (kept, discarded) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, None);
         let got = kept_pages(&kept);
         assert_eq!(got.len(), 10, "all audio of the new serial survives");
         assert!(got.iter().all(|p| p.0 == S));
         assert_eq!(discarded, 2, "the two foreign-serial chunks");
+    }
+
+    // ---- Phase 95 D-04 (GH #236): serial evidence of the relay opening ----
+
+    fn cat(pages: Vec<Vec<u8>>) -> Vec<u8> {
+        pages.into_iter().flatten().collect()
+    }
+
+    fn left_events(evs: &[RelayDiagEvent]) -> Vec<&RelayDiagEvent> {
+        evs.iter()
+            .filter(|e| matches!(e, RelayDiagEvent::LeftStartSerial { .. }))
+            .collect()
+    }
+
+    fn first_events(evs: &[RelayDiagEvent]) -> Vec<&RelayDiagEvent> {
+        evs.iter()
+            .filter(|e| matches!(e, RelayDiagEvent::FirstAudio { .. }))
+            .collect()
+    }
+
+    /// The first page of `chunk` that carries audio (granule != 0): (serial, granule).
+    /// IN-01: test-only; the production path walks the pages in `RelayDiag::observe`.
+    fn first_audio_page_in(chunk: &[u8]) -> Option<(u32, i64)> {
+        ogg_pages(chunk)
+            .into_iter()
+            .find(|p| p.granule != 0)
+            .map(|p| (p.serial, p.granule))
+    }
+
+    #[test]
+    fn relay_diag_first_audio_page_in_skips_headers() {
+        let c = cat(vec![ogg_page(0, S, 30), ogg_page(4410, S, 30)]);
+        assert_eq!(first_audio_page_in(&c), Some((S, 4410)));
+        let headers_only = cat(vec![ogg_page(0, S, 30), ogg_page(0, S, 12)]);
+        assert_eq!(first_audio_page_in(&headers_only), None);
+    }
+
+    #[test]
+    fn relay_diag_first_audio_logged_once() {
+        let mut d = RelayDiag::new(7, S, 100, 120);
+        let evs = d.observe(&ogg_page(4410, S, 30), DiagSource::Kept, 130);
+        assert_eq!(
+            evs,
+            vec![RelayDiagEvent::FirstAudio {
+                relay_gen: 7,
+                serial: S,
+                granule: 4410,
+                source: DiagSource::Kept,
+                s0: S,
+                get_mono_ms: 100,
+                start_mono_ms: 120,
+                mono_ms: 130,
+            }]
+        );
+        let again = d.observe(&ogg_page(8820, S, 30), DiagSource::Live, 140);
+        assert!(first_events(&again).is_empty(), "second audio page logs nothing new: {again:?}");
+    }
+
+    /// The #236 window: how many pages of the start serial the client was served before
+    /// the stream moved on.
+    #[test]
+    fn relay_diag_counts_old_serial_pages_until_change() {
+        let mut d = RelayDiag::new(1, S, 0, 0);
+        let mut all = Vec::new();
+        all.extend(d.observe(&ogg_page(4410, S, 30), DiagSource::Live, 10));
+        all.extend(d.observe(&ogg_page(8820, S, 30), DiagSource::Live, 20));
+        all.extend(d.observe(&cat(vec![ogg_page(0, S + 1, 30), ogg_page(4410, S + 1, 30)]), DiagSource::Live, 30));
+        let left = left_events(&all);
+        assert_eq!(left.len(), 1, "exactly one change event: {all:?}");
+        assert_eq!(
+            *left[0],
+            RelayDiagEvent::LeftStartSerial {
+                relay_gen: 1,
+                from: S,
+                to: S + 1,
+                s0_audio_pages: 2,
+                s0_granule_span: 4410,
+                mono_ms: 30,
+            }
+        );
+    }
+
+    #[test]
+    fn relay_diag_mixed_chunk_old_tail_and_new_bos() {
+        let mut d = RelayDiag::new(1, S, 0, 0);
+        let evs = d.observe(&cat(vec![ogg_page(4410, S, 30), ogg_page(0, S + 1, 30)]), DiagSource::Live, 5);
+        let left = left_events(&evs);
+        assert_eq!(left.len(), 1, "{evs:?}");
+        assert!(matches!(
+            left[0],
+            RelayDiagEvent::LeftStartSerial { from, to, s0_audio_pages: 1, .. } if *from == S && *to == S + 1
+        ), "{evs:?}");
+        assert_eq!(first_events(&evs).len(), 1, "the old audio page is the first one served: {evs:?}");
+    }
+
+    #[test]
+    fn relay_diag_same_serial_only_no_change_event() {
+        let mut d = RelayDiag::new(1, S, 0, 0);
+        let mut all = Vec::new();
+        all.extend(d.observe(&ogg_page(4410, S, 30), DiagSource::Kept, 1));
+        all.extend(d.observe(&ogg_page(8820, S, 30), DiagSource::Live, 2));
+        all.extend(d.observe(&ogg_page(13230, S, 30), DiagSource::Live, 3));
+        assert_eq!(first_events(&all).len(), 1, "{all:?}");
+        assert!(left_events(&all).is_empty(), "{all:?}");
+    }
+
+    #[test]
+    fn relay_diag_clean_skip_zero_old_pages() {
+        let mut d = RelayDiag::new(1, S, 0, 0);
+        let mut all = Vec::new();
+        all.extend(d.observe(&cat(vec![ogg_page(0, S + 1, 30), ogg_page(4410, S + 1, 30)]), DiagSource::Live, 9));
+        let first = first_events(&all);
+        assert_eq!(first.len(), 1, "{all:?}");
+        assert!(matches!(
+            first[0],
+            RelayDiagEvent::FirstAudio { serial, granule: 4410, source: DiagSource::Live, s0, .. } if *serial == S + 1 && *s0 == S
+        ), "{all:?}");
+        let left = left_events(&all);
+        assert_eq!(left.len(), 1, "{all:?}");
+        assert!(matches!(
+            left[0],
+            RelayDiagEvent::LeftStartSerial { from, to, s0_audio_pages: 0, s0_granule_span: 0, .. } if *from == S && *to == S + 1
+        ), "{all:?}");
+    }
+
+    #[test]
+    fn relay_diag_disarms_after_change() {
+        let mut d = RelayDiag::new(1, S, 0, 0);
+        let mut all = Vec::new();
+        all.extend(d.observe(&ogg_page(4410, S, 30), DiagSource::Live, 1));
+        all.extend(d.observe(&cat(vec![ogg_page(0, S + 1, 30), ogg_page(4410, S + 1, 30)]), DiagSource::Live, 2));
+        assert_eq!(all.len(), 2, "first audio + change: {all:?}");
+        let later = d.observe(&cat(vec![ogg_page(8820, S + 1, 30), ogg_page(0, S + 2, 30), ogg_page(100, S, 30)]), DiagSource::Live, 3);
+        assert!(later.is_empty(), "no further events: {later:?}");
+    }
+
+    /// s0 == 0 (PCM, or OGG without a header snapshot): disarmed from the start.
+    #[test]
+    fn relay_diag_s0_zero_never_logs() {
+        let mut d = RelayDiag::new(1, 0, 0, 0);
+        let evs = d.observe(&cat(vec![ogg_page(4410, S, 30), ogg_page(0, S + 1, 30)]), DiagSource::Live, 1);
+        assert!(evs.is_empty(), "{evs:?}");
+    }
+
+    #[test]
+    fn relay_diag_truncated_page_no_panic() {
+        let mut d = RelayDiag::new(1, S, 0, 0);
+        let mut c = cat(vec![ogg_page(4410, S, 30), ogg_page(8820, S, 30)]);
+        c.truncate(c.len() - 7); // the trailing page is cut in its body
+        let evs = d.observe(&c, DiagSource::Live, 1);
+        assert_eq!(first_events(&evs).len(), 1, "{evs:?}");
+        // only the complete page counted: a later change reports one old page
+        let evs2 = d.observe(&ogg_page(0, S + 1, 30), DiagSource::Live, 2);
+        assert!(matches!(
+            left_events(&evs2)[0],
+            RelayDiagEvent::LeftStartSerial { s0_audio_pages: 1, .. }
+        ), "{evs2:?}");
+        // header-length garbage never panics either
+        let mut d2 = RelayDiag::new(1, S, 0, 0);
+        assert!(d2.observe(&[b'O', b'g', b'g', b'S', 0, 0], DiagSource::Live, 1).is_empty());
+        assert_eq!(first_audio_page_in(&[b'O', b'g', b'g', b'S']), None);
+    }
+
+    #[test]
+    fn relay_diag_line_format_is_pinned() {
+        let first = RelayDiagEvent::FirstAudio {
+            relay_gen: 3,
+            serial: 1234,
+            granule: 4410,
+            source: DiagSource::Kept,
+            s0: 1233,
+            get_mono_ms: 100,
+            start_mono_ms: 112,
+            mono_ms: 115,
+        };
+        assert_eq!(
+            first.line(),
+            "[spoton/unified] /stream: first audio page after relay start relay_gen=3 serial=1234 granule=4410 source=kept s0=1233 get_mono_ms=100 start_mono_ms=112 mono_ms=115"
+        );
+        let live = RelayDiagEvent::FirstAudio {
+            relay_gen: 4,
+            serial: 9,
+            granule: 88200,
+            source: DiagSource::Live,
+            s0: 9,
+            get_mono_ms: 1,
+            start_mono_ms: 2,
+            mono_ms: 3,
+        };
+        assert!(live.line().contains(" source=live "), "{}", live.line());
+        let left = RelayDiagEvent::LeftStartSerial {
+            relay_gen: 3,
+            from: 1233,
+            to: 1234,
+            s0_audio_pages: 5,
+            s0_granule_span: 17640,
+            mono_ms: 240,
+        };
+        assert_eq!(
+            left.line(),
+            "[spoton/unified] /stream: relay left start serial relay_gen=3 from=1233 to=1234 s0_audio_pages=5 s0_granule_span=17640 mono_ms=240"
+        );
+        assert_eq!(
+            skip_received_line("next", 98, 1233, true, 204).as_deref(),
+            Some("[spoton/unified] /control/next: skip received mono_ms=98 sink_serial=1233 dispatched=1 status=204")
+        );
+        assert_eq!(
+            skip_received_line("prev", 99, 0, false, 409).as_deref(),
+            Some("[spoton/unified] /control/prev: skip received mono_ms=99 sink_serial=0 dispatched=0 status=409")
+        );
+    }
+
+    #[test]
+    fn relay_diag_skip_line_only_for_next_and_prev() {
+        assert!(skip_received_line("next", 1, 2, true, 204).is_some());
+        assert!(skip_received_line("prev", 1, 2, true, 204).is_some());
+        for cmd in ["seek", "play", "pause", "volume", "transfer", ""] {
+            assert!(skip_received_line(cmd, 1, 2, true, 204).is_none(), "cmd {cmd}");
+        }
+    }
+
+    #[test]
+    fn relay_diag_mono_ms_non_decreasing() {
+        let a = diag_mono_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = diag_mono_ms();
+        assert!(b >= a, "{b} < {a}");
+        assert!(b > a, "the clock must advance over a 5 ms sleep ({a} -> {b})");
     }
 }
 
@@ -6963,5 +8160,626 @@ mod browse_first_signal_tests {
         let body = browse_audio_body(Some(first), pcm_rx);
         let all = BodyExt::collect(body).await.expect("body").to_bytes();
         assert_eq!(&all[..], b"one,two,three");
+    }
+}
+
+// -------------------------------------------------------------------------
+// Phase 95 D-95-03 (CONN-03): old-serial drop after a skip-driven relay start
+// -------------------------------------------------------------------------
+
+#[cfg(test)]
+mod skip95_tests {
+    use super::sink_test_support::*;
+    use super::*;
+
+    const S0: u32 = 0x5050;
+    const S1: u32 = 0x5051;
+
+    fn serial_of(b: &[u8]) -> u32 {
+        u32::from_le_bytes(b[14..18].try_into().unwrap())
+    }
+
+    fn granule_of(b: &[u8]) -> i64 {
+        i64::from_le_bytes(b[6..14].try_into().unwrap())
+    }
+
+    /// The decoder's real header shape: ONE chunk holding the BOS and the setup page.
+    fn header_chunk(serial: u32) -> Vec<u8> {
+        let mut c = ogg_page(0, serial, 30);
+        c.extend(ogg_page(0, serial, 31));
+        c
+    }
+
+    /// Every chunk the relay forwards over a fixed number of passes, concatenated. A chunk
+    /// that was dropped whole reports Idle like an empty channel, so the loop does not stop
+    /// at the first Idle (the production loop sleeps 1 ms and polls again).
+    fn drain(
+        rx: &mut mpsc::Receiver<Bytes>,
+        overflow: &AtomicBool,
+        cur: &mut RelayCursor,
+        now: Instant,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..32 {
+            match relay_step_at(rx, overflow, cur, now) {
+                RelayStep::Chunk(b) => out.extend_from_slice(&b),
+                RelayStep::Replay(pages) => {
+                    for p in pages {
+                        out.extend_from_slice(&p);
+                    }
+                }
+                RelayStep::Idle => {}
+            }
+        }
+        out
+    }
+
+    /// A passthrough cursor with the filter armed on `drop` by mark generation `gen`.
+    fn armed_cursor(mark: &Arc<SkipMark>, drop: u32, gen: u64, armed_at: Instant) -> RelayCursor {
+        RelayCursor {
+            passthrough: true,
+            last_serial: 0,
+            headers: None,
+            skip: SkipFilter {
+                mark: Some(Arc::clone(mark)),
+                drop_serial: Some(drop),
+                seen_gen: gen,
+                dropped: 0,
+                armed_at: Some(armed_at),
+                gen,
+                relay_gen: 1,
+            },
+        }
+    }
+
+    /// Tracer, RED before the fix: LMS Next with the POST ahead of the GET. The relay
+    /// start reads the mark, keeps and replays nothing of S0, and the live S0 page that
+    /// is still in the channel never reaches the player: its first page is the S1 BOS.
+    #[test]
+    fn skip95_tracer_post_first_window_dropped() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, header_chunk(S0));
+        write_raw(&mut r.sink, ogg_page(4410, S0, 30));
+        let snapshot: Vec<Bytes> = r.header_buf.lock().unwrap().clone();
+
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let decision = relay_start_skip(mark.active(t0 + Duration::from_millis(10)), S0);
+        assert_eq!(decision.drop_serial, Some(S0), "an active mark for the snapshot serial arms the drop");
+        assert!(!decision.resync, "a skip-driven start spawns no GH #128 resync");
+
+        let (kept, _) = relay_start_backlog(&mut r.rx, &r.overflow, true, &snapshot, decision.drop_serial);
+        assert!(kept.is_empty(), "nothing of S0 survives the armed start, kept {}", kept.len());
+
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        write_raw(&mut r.sink, ogg_page(8820, S0, 30)); // live page of the old serial
+        write_raw(&mut r.sink, header_chunk(S1));
+        write_raw(&mut r.sink, ogg_page(4410, S1, 30));
+
+        let out = drain(&mut r.rx, &r.overflow, &mut cur, t0 + Duration::from_millis(20));
+        let pages = ogg_pages(&out);
+        assert!(!pages.is_empty(), "the S1 pages must reach the reader");
+        assert!(pages.iter().all(|p| p.serial != S0), "no S0 page may be forwarded");
+        assert_eq!(pages[0].serial, S1);
+        assert_eq!(pages[0].granule, 0, "the first served page is the S1 BOS");
+        assert_eq!(cur.last_serial, S1);
+        assert_eq!(serial_of(&out), S1);
+        assert_eq!(granule_of(&out), 0);
+    }
+
+    /// Tracer, RED before the fix: the resync is suppressed for skip starts only.
+    #[test]
+    fn skip95_tracer_decision_suppresses_resync_only_for_skip_starts() {
+        let none = relay_start_skip(None, S0);
+        assert_eq!(none.drop_serial, None);
+        assert!(none.resync, "no mark: the GH #128 resync stays");
+        let some = relay_start_skip(Some((1, S0)), S0);
+        assert_eq!(some.drop_serial, Some(S0));
+        assert!(!some.resync);
+        assert_eq!(some.gen, 1);
+    }
+
+    /// Tracer, RED before the fix: only next/prev dispatched (204) arm the mark.
+    #[test]
+    fn skip95_tracer_arm_due_for_dispatched_next() {
+        assert!(skip_arm_due("next", 204));
+        assert!(skip_arm_due("prev", 204));
+        assert!(!skip_arm_due("seek", 204));
+    }
+
+    // ---- Task 2: edges of direction B ----
+
+    fn queue(tx: &mpsc::Sender<Bytes>, pages: Vec<Vec<u8>>) {
+        for p in pages {
+            tx.try_send(Bytes::from(p)).unwrap();
+        }
+    }
+
+    fn headers_of(r: &Rig) -> RelayHeaders {
+        RelayHeaders {
+            buf: Arc::clone(&r.header_buf),
+            serial: Arc::clone(&r.header_serial),
+            complete: Arc::clone(&r.headers_complete),
+        }
+    }
+
+    /// A cursor that serves `last_serial` with the mark handle but no armed drop (a relay that
+    /// started without a mark, e.g. the GET came first).
+    fn serving_cursor(mark: &Arc<SkipMark>, last_serial: u32) -> RelayCursor {
+        RelayCursor {
+            passthrough: true,
+            last_serial,
+            headers: None,
+            skip: SkipFilter { mark: Some(Arc::clone(mark)), relay_gen: 1, ..SkipFilter::default() },
+        }
+    }
+
+    /// RED before the fix: GET before POST. The relay already serves S0 when the mark appears;
+    /// its loop arms the same filter and the next S0 page never reaches the reader.
+    #[test]
+    fn skip95_get_first_arms_from_the_loop() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mark = Arc::new(SkipMark::default());
+        let mut cur = serving_cursor(&mark, S0);
+        let t0 = Instant::now();
+        let _ = mark.arm(S0, t0);
+        queue(&tx, vec![ogg_page(8820, S0, 30), header_chunk(S1), ogg_page(4410, S1, 30)]);
+        let out = drain(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(10));
+        let pages = ogg_pages(&out);
+        assert!(pages.iter().all(|p| p.serial != S0), "no S0 page after the loop arm");
+        assert_eq!(pages[0].serial, S1);
+        assert_eq!(pages[0].granule, 0, "the S1 BOS is the first page after the dropped S0 page");
+        assert_eq!(cur.skip.drop_serial, None, "disarmed at the new serial");
+        assert_eq!(cur.last_serial, S1);
+    }
+
+    /// RED before the fix: a skip that changes nothing eats at most SKIP_ARM_TTL of audio.
+    #[test]
+    fn skip95_ttl_disarms_in_the_loop() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mark = Arc::new(SkipMark::default());
+        let t0 = Instant::now();
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        queue(&tx, vec![ogg_page(4410, S0, 30), ogg_page(8820, S0, 30)]);
+        let early = drain(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(100));
+        // drain polled 32 passes: both pages were seen inside the TTL and dropped
+        assert!(early.is_empty(), "inside the TTL the old serial is dropped");
+        assert_eq!(cur.skip.drop_serial, Some(S0));
+        queue(&tx, vec![ogg_page(13230, S0, 30)]);
+        let late = drain(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(3001));
+        let pages = ogg_pages(&late);
+        assert_eq!(pages.len(), 1, "after the TTL the old serial flows again");
+        assert_eq!(pages[0].serial, S0);
+        assert_eq!(cur.skip.drop_serial, None, "disarmed with reason expired");
+    }
+
+    /// RED before the fix (Pitfall 5): an overflow while armed, with the sink header serial
+    /// still S0, must not replay the S0 headers.
+    #[test]
+    fn skip95_overflow_while_armed_never_replays_s0_headers() {
+        let mut r = rig(2, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, header_chunk(S0)); // slot 1
+        write_raw(&mut r.sink, ogg_page(4410, S0, 30)); // slot 2
+        write_raw(&mut r.sink, ogg_page(8820, S0, 30)); // dropped
+        assert!(r.overflow.load(Ordering::Acquire));
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        cur.headers = Some(headers_of(&r));
+        let step = relay_step_at(&mut r.rx, &r.overflow, &mut cur, t0 + Duration::from_millis(5));
+        assert!(matches!(step, RelayStep::Idle), "no Replay of S0 pages while the S0 filter is armed");
+        assert_eq!(cur.last_serial, 0, "last_serial untouched");
+    }
+
+    /// RED before the fix: at an armed start, S1 pages that are already queued are kept, in
+    /// order with their header chunk first; nothing of S0 is.
+    #[test]
+    fn skip95_armed_start_keeps_queued_s1_pages() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        queue(&tx, vec![ogg_page(4410, S0, 30), header_chunk(S1), ogg_page(4410, S1, 30)]);
+        let snapshot = vec![Bytes::from(header_chunk(S0))];
+        let (kept, _) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, Some(S0));
+        let all: Vec<u8> = kept.iter().flat_map(|b| b.to_vec()).collect();
+        let pages = ogg_pages(&all);
+        assert_eq!(pages.len(), 3, "the S1 header pair and the S1 audio page");
+        assert!(pages.iter().all(|p| p.serial == S1));
+        assert_eq!((pages[0].granule, pages[1].granule, pages[2].granule), (0, 0, 4410));
+    }
+
+    const S_OLD: u32 = 0x5049;
+
+    /// The decoder's header shape with the real BOS flag (header type bit 0x02 on the first page).
+    fn bos_header_chunk(serial: u32) -> Vec<u8> {
+        let mut c = header_chunk(serial);
+        c[5] |= 0x02;
+        c
+    }
+
+    /// Serials and granules of the pages in `kept`, in order.
+    fn kept_pages(kept: &[Bytes]) -> Vec<(u32, i64)> {
+        let all: Vec<u8> = kept.iter().flat_map(|b| b.to_vec()).collect();
+        ogg_pages(&all).iter().map(|p| (p.serial, p.granule)).collect()
+    }
+
+    /// WR-01, RED before the fix: [older tail][S0 pages][S1 pages]. The queue holds a page of a
+    /// serial OLDER than the dropped S0 (no relay drained it). An armed start keeps only what
+    /// follows the last S0 page; the older page would reach the player without a BOS.
+    #[test]
+    fn skip95_wr01_armed_start_drops_older_serial_before_s0() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        queue(
+            &tx,
+            vec![
+                ogg_page(2000, S_OLD, 30),
+                header_chunk(S0),
+                ogg_page(4410, S0, 30),
+                bos_header_chunk(S1),
+                ogg_page(4410, S1, 30),
+            ],
+        );
+        let snapshot = vec![Bytes::from(header_chunk(S0))];
+        let (kept, _) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, Some(S0));
+        assert_eq!(
+            kept_pages(&kept),
+            vec![(S1, 0), (S1, 0), (S1, 4410)],
+            "only the pages behind the last S0 page survive: no older-serial page, no S0 page"
+        );
+    }
+
+    /// WR-01, RED before the fix: the same queue packed into ONE chunk (the cut is per page).
+    #[test]
+    fn skip95_wr01_armed_start_cuts_inside_one_chunk() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mut one = ogg_page(2000, S_OLD, 30);
+        one.extend(ogg_page(4410, S0, 30));
+        one.extend(bos_header_chunk(S1));
+        one.extend(ogg_page(4410, S1, 30));
+        queue(&tx, vec![one]);
+        let snapshot = vec![Bytes::from(header_chunk(S0))];
+        let (kept, _) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, Some(S0));
+        assert_eq!(kept_pages(&kept), vec![(S1, 0), (S1, 0), (S1, 4410)]);
+    }
+
+    /// WR-01, RED before the fix: no S0 page is queued, so an older tail is all that precedes
+    /// the new title. Keep from the first BOS page on, nothing before it.
+    #[test]
+    fn skip95_wr01_without_s0_in_queue_keeps_from_first_bos() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        queue(
+            &tx,
+            vec![ogg_page(2000, S_OLD, 30), bos_header_chunk(S1), ogg_page(4410, S1, 30)],
+        );
+        let snapshot = vec![Bytes::from(header_chunk(S0))];
+        let (kept, _) = relay_start_backlog(&mut rx, &overflow, true, &snapshot, Some(S0));
+        assert_eq!(kept_pages(&kept), vec![(S1, 0), (S1, 0), (S1, 4410)]);
+
+        // and an older tail alone serves nothing
+        let (tx2, mut rx2) = mpsc::channel::<Bytes>(16);
+        queue(&tx2, vec![ogg_page(2000, S_OLD, 30), ogg_page(3000, S_OLD, 30)]);
+        let (kept2, discarded2) = relay_start_backlog(&mut rx2, &overflow, true, &snapshot, Some(S0));
+        assert!(kept2.is_empty(), "an older tail alone is dropped, kept {:?}", kept_pages(&kept2));
+        assert_eq!(discarded2, 2);
+    }
+
+    /// WR-02, RED before the fix: a filter armed at the start never served S0 headers. When its
+    /// TTL runs out and the sink is still on S0 (the skip changed nothing), the connection
+    /// gets the S0 header snapshot before any S0 audio page.
+    #[test]
+    fn skip95_wr02_expired_start_filter_replays_s0_headers_first() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, header_chunk(S0));
+        while r.rx.try_recv().is_ok() {}
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        cur.headers = Some(headers_of(&r));
+        write_raw(&mut r.sink, ogg_page(13230, S0, 30));
+        let out = drain(&mut r.rx, &r.overflow, &mut cur, t0 + Duration::from_millis(3001));
+        let pages = ogg_pages(&out);
+        assert_eq!(pages.len(), 3, "two header pages, then the one audio page");
+        assert_eq!((pages[0].serial, pages[0].granule), (S0, 0), "S0 BOS first");
+        assert_eq!((pages[1].serial, pages[1].granule), (S0, 0), "S0 setup page second");
+        assert_eq!((pages[2].serial, pages[2].granule), (S0, 13230));
+        assert_eq!(cur.last_serial, S0);
+        assert_eq!(cur.skip.drop_serial, None);
+    }
+
+    /// WR-02 guard: a filter armed at the loop (this connection already served S0, so it has
+    /// the headers) replays nothing at expiry.
+    #[test]
+    fn skip95_wr02_expired_loop_filter_replays_nothing() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, header_chunk(S0));
+        while r.rx.try_recv().is_ok() {}
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        cur.last_serial = S0; // served S0 before the mark: armed at=loop
+        cur.headers = Some(headers_of(&r));
+        write_raw(&mut r.sink, ogg_page(13230, S0, 30));
+        let out = drain(&mut r.rx, &r.overflow, &mut cur, t0 + Duration::from_millis(3001));
+        let pages = ogg_pages(&out);
+        assert_eq!(pages.len(), 1, "no header replay for a connection that served S0");
+        assert_eq!(pages[0].granule, 13230);
+    }
+
+    /// IN-05, RED before the fix: a start that read an active mark but could not arm (no header
+    /// snapshot, serial 0) must not mark the generation as handled: the loop arms as soon as
+    /// the relay serves the mark's serial, and the next S0 page is dropped.
+    #[test]
+    fn skip95_in05_start_without_snapshot_leaves_the_loop_arm_open() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let start = relay_start_skip(mark.active(t0), 0);
+        assert_eq!((start.drop_serial, start.gen), (None, gen));
+        let mut cur = serving_cursor(&mark, S0);
+        cur.skip = SkipFilter::at_start(Arc::clone(&mark), &start, 1, t0);
+        queue(&tx, vec![ogg_page(8820, S0, 30), bos_header_chunk(S1)]);
+        let out = drain(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(10));
+        let pages = ogg_pages(&out);
+        assert!(pages.iter().all(|p| p.serial != S0), "the S0 page is dropped by the loop arm");
+        assert_eq!(pages[0].serial, S1);
+    }
+
+    /// Guard: a start that DID arm keeps its generation as handled (no second arm line from the loop).
+    #[test]
+    fn skip95_in05_armed_start_marks_the_generation_handled() {
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let start = relay_start_skip(mark.active(t0), S0);
+        let f = SkipFilter::at_start(Arc::clone(&mark), &start, 1, t0);
+        assert_eq!((f.drop_serial, f.seen_gen, f.gen), (Some(S0), gen, gen));
+    }
+
+    /// Guard: [S0 audio][S1 BOS][S1 audio] in one chunk forwards the two S1 pages only.
+    #[test]
+    fn skip95_mixed_chunk_forwards_only_new_serial_pages() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        let mut chunk = ogg_page(9000, S0, 30);
+        chunk.extend(ogg_page(0, S1, 30));
+        chunk.extend(ogg_page(4410, S1, 31));
+        queue(&tx, vec![chunk]);
+        match relay_step_at(&mut rx, &overflow, &mut cur, t0) {
+            RelayStep::Chunk(b) => {
+                let pages = ogg_pages(&b);
+                assert_eq!(pages.len(), 2);
+                assert_eq!((pages[0].serial, pages[0].granule), (S1, 0));
+                assert_eq!((pages[1].serial, pages[1].granule), (S1, 4410));
+                assert_eq!(pages[1].range.end, b.len(), "no byte past the last page");
+            }
+            _ => panic!("one forwarded chunk expected"),
+        }
+        assert_eq!(cur.last_serial, S1);
+        assert_eq!(cur.skip.dropped, 1);
+    }
+
+    /// Guard: a resume (no mark) forwards the chunk byte-identical.
+    #[test]
+    fn skip95_no_mark_same_serial_untouched() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mut cur = RelayCursor {
+            passthrough: true,
+            last_serial: S0,
+            headers: None,
+            skip: SkipFilter::default(),
+        };
+        let mut chunk = ogg_page(4410, S0, 30);
+        chunk.extend(ogg_page(8820, S0, 30));
+        chunk.extend_from_slice(&[1, 2, 3]); // malformed tail passes through as today
+        queue(&tx, vec![chunk.clone()]);
+        match relay_step(&mut rx, &overflow, &mut cur) {
+            RelayStep::Chunk(b) => assert_eq!(b.to_vec(), chunk),
+            _ => panic!("chunk expected"),
+        }
+        assert_eq!(cur.last_serial, S0);
+    }
+
+    /// Guard: a mark whose serial is not the one served drops nothing, neither at the start
+    /// nor in the loop.
+    #[test]
+    fn skip95_mark_for_other_serial_drops_nothing() {
+        let other = 0x9999u32;
+        let decision = relay_start_skip(Some((3, other)), S0);
+        assert_eq!(decision.drop_serial, None);
+        assert!(!decision.resync, "an active mark still suppresses the resync");
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let _ = mark.arm(other, t0);
+        let mut cur = serving_cursor(&mark, S1);
+        queue(&tx, vec![ogg_page(4410, S1, 30)]);
+        let out = drain(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(5));
+        assert_eq!(ogg_pages(&out).len(), 1, "the S1 page is forwarded");
+        assert_eq!(cur.skip.drop_serial, None);
+    }
+
+    /// Guard: an expired mark at the start keeps the resync and drops nothing.
+    #[test]
+    fn skip95_expired_mark_at_start_keeps_resync() {
+        let mark = SkipMark::default();
+        let t0 = Instant::now();
+        let _ = mark.arm(S0, t0);
+        assert!(mark.active(t0 + Duration::from_millis(2999)).is_some());
+        assert!(mark.active(t0 + SKIP_ARM_TTL).is_none(), "exactly the TTL is expired");
+        let decision = relay_start_skip(mark.active(t0 + Duration::from_millis(3001)), S0);
+        assert_eq!(decision.drop_serial, None);
+        assert!(decision.resync);
+    }
+
+    /// Guard (Pitfall 4, T-95-13): only a 204 next/prev arms.
+    #[test]
+    fn skip95_arm_due_matrix() {
+        for cmd in ["next", "prev"] {
+            assert!(skip_arm_due(cmd, 204));
+            assert!(!skip_arm_due(cmd, 409), "{cmd} 409");
+            assert!(!skip_arm_due(cmd, 503), "{cmd} 503");
+        }
+        for cmd in ["seek", "play", "pause", "volume"] {
+            assert!(!skip_arm_due(cmd, 204), "{cmd} 204");
+        }
+        // tied to the real status mapping
+        let ok = control_status(false, true, true, "next").as_u16();
+        let recovering = control_status(true, true, true, "next").as_u16();
+        let inactive = control_status(false, false, true, "prev").as_u16();
+        assert!(skip_arm_due("next", ok));
+        assert!(!skip_arm_due("next", recovering));
+        assert!(!skip_arm_due("prev", inactive));
+    }
+
+    /// Guard: the mark is never consumed; an M15 takeover relay sees it as well; a second arm
+    /// raises the generation.
+    #[test]
+    fn skip95_mark_is_never_consumed() {
+        let mark = Arc::new(SkipMark::default());
+        let t0 = Instant::now();
+        let g1 = mark.arm(S0, t0);
+        let a = serving_cursor(&mark, S0);
+        let b = serving_cursor(&mark, S0);
+        let now = t0 + Duration::from_millis(50);
+        assert_eq!(a.skip.mark.as_ref().unwrap().active(now), Some((g1, S0)));
+        assert_eq!(b.skip.mark.as_ref().unwrap().active(now), Some((g1, S0)));
+        assert_eq!(mark.active(now), Some((g1, S0)), "still there after both reads");
+        let g2 = mark.arm(S1, now);
+        assert!(g2 > g1);
+        assert_eq!(mark.active(now), Some((g2, S1)));
+    }
+
+    /// Guard (Pitfall 5): dropped pages never move last_serial.
+    #[test]
+    fn skip95_dropped_pages_never_move_last_serial() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        cur.last_serial = 7;
+        queue(&tx, vec![ogg_page(4410, S0, 30), ogg_page(8820, S0, 30)]);
+        let out = drain(&mut rx, &overflow, &mut cur, t0);
+        assert!(out.is_empty());
+        assert_eq!(cur.last_serial, 7);
+        assert_eq!(cur.skip.dropped, 2);
+    }
+
+    /// Guard (T-95-14): a chunk whose page walk stops early never panics and never forwards
+    /// a byte that belongs to no complete page while armed.
+    #[test]
+    fn skip95_truncated_page_while_armed_no_panic() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        let mut chunk = ogg_page(4410, S0, 30);
+        chunk.extend_from_slice(&ogg_page(0, S1, 30)[..40]); // half an S1 page
+        let mut garbage = vec![0u8; 10];
+        garbage[0] = b'O';
+        queue(&tx, vec![chunk, garbage, vec![]]);
+        let out = drain(&mut rx, &overflow, &mut cur, t0);
+        assert!(out.is_empty(), "no partial page and no garbage while armed, got {} bytes", out.len());
+        assert_eq!(cur.skip.drop_serial, Some(S0));
+    }
+
+    /// Guard: PCM has no serial; an armed mark never touches a PCM relay.
+    #[test]
+    fn skip95_pcm_cursor_untouched() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        cur.passthrough = false;
+        let chunk = ogg_page(4410, S0, 30); // looks like an S0 page, is just PCM bytes here
+        queue(&tx, vec![chunk.clone()]);
+        match relay_step_at(&mut rx, &overflow, &mut cur, t0) {
+            RelayStep::Chunk(b) => assert_eq!(b.to_vec(), chunk),
+            _ => panic!("PCM chunk forwarded as is"),
+        }
+    }
+
+    /// Guard (D-04 kept): the diagnostic observes the served stream, so after an armed
+    /// start the first audio page it reports is the new serial.
+    #[test]
+    fn skip95_d04_reports_the_served_serial() {
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen, t0);
+        queue(&tx, vec![ogg_page(4410, S0, 30), header_chunk(S1), ogg_page(4410, S1, 30)]);
+        let served = drain(&mut rx, &overflow, &mut cur, t0);
+        let mut diag = RelayDiag::new(1, S0, 0, 0);
+        let events = diag.observe(&served, DiagSource::Live, 5);
+        let first = events
+            .iter()
+            .find_map(|e| match e {
+                RelayDiagEvent::FirstAudio { serial, s0, .. } => Some((*serial, *s0)),
+                _ => None,
+            })
+            .expect("a first-audio event");
+        assert_eq!(first, (S1, S0), "first served audio page is the new serial, window=no");
+    }
+
+    /// The four helper lines are the contract of the extract-run category
+    /// `phase-95 CONN-03 old-serial drop` (tools/uat/extract-run.pl): their texts are pinned.
+    #[test]
+    fn skip95_log_lines_are_pinned() {
+        assert_eq!(
+            skip_mark_armed_line("next", 2, 1234),
+            "[spoton/unified] /control/next: skip mark armed gen=2 s0=1234 ttl_ms=3000"
+        );
+        assert_eq!(
+            skip_mark_armed_line("prev", 2, 1234),
+            "[spoton/unified] /control/prev: skip mark armed gen=2 s0=1234 ttl_ms=3000"
+        );
+        assert_eq!(
+            skip_filter_armed_line(3, 2, 1234, "start"),
+            "[spoton/unified] /stream: skip filter armed relay_gen=3 gen=2 s0=1234 at=start"
+        );
+        assert_eq!(
+            skip_filter_armed_line(3, 2, 1234, "loop"),
+            "[spoton/unified] /stream: skip filter armed relay_gen=3 gen=2 s0=1234 at=loop"
+        );
+        assert_eq!(
+            skip_filter_disarmed_line(3, 2, "new_serial", 1, 15),
+            "[spoton/unified] /stream: skip filter disarmed relay_gen=3 gen=2 reason=new_serial dropped_pages=1 after_ms=15"
+        );
+        assert_eq!(
+            skip_filter_disarmed_line(3, 2, "expired", 1, 15),
+            "[spoton/unified] /stream: skip filter disarmed relay_gen=3 gen=2 reason=expired dropped_pages=1 after_ms=15"
+        );
+        assert_eq!(
+            relay_start_no_resync_line(3, 2),
+            "[spoton/unified] /stream: relay start without position resync relay_gen=3 reason=skip gen=2"
+        );
     }
 }

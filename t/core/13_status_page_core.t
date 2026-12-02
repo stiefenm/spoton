@@ -231,6 +231,10 @@ sub getClient {
     my ($mac) = @_;
     return Test::FakeStatusClient->new($mac);
 }
+# 94-02: Status.pm enumerates the connected clients for the lazy-idle entries (one per mac); @CLIENTS is
+# controllable per test and empty by default, so every older cell sees no lazy player.
+our @CLIENTS;
+sub clients { return @CLIENTS }
 sub AUTOLOAD { }
 sub can { 1 }
 1;
@@ -238,6 +242,7 @@ sub can { 1 }
 package Test::FakeStatusClient;
 sub new { my ($class, $mac) = @_; return bless { mac => $mac }, $class; }
 sub name      { return $_[0]->{mac} }
+sub id        { return $_[0]->{mac} }
 sub can       { my ($self, $method) = @_; return $method eq 'name' ? 1 : 0; }
 sub isPlaying { return 1; }
 sub isSynced  { return 0; }
@@ -421,12 +426,18 @@ write_stub($stub_dir, 'Plugins::SpotOn::Unified::DaemonManager', <<'END');
 package Plugins::SpotOn::Unified::DaemonManager;
 our @HELPERS = ();
 sub helperInstances { return @HELPERS }
+# 94-02 (D-04/D-05): the public lazy-idle read. The real predicate (connected, non-slave, paired, Connect off,
+# no registered helper) is proven against the REAL DaemonManager in t/soloist/94_lazy_daemon_soloist.t; here the
+# decision is a per-mac fixture (%LAZY) so these cells pin what Status.pm does with it.
+our %LAZY = ();
+sub lazyIdleFor { my ($class, $c) = @_; return $LAZY{ ref $c ? $c->{mac} : $c } ? 1 : 0; }
 # 84.1 plan 03 (D-04): Status.pm's _collectDaemons now reads these for its
 # controlMode/health fields -- undef for every MAC in this stub (no test
 # here exercises the health tick itself, only that the fields exist and
 # stay undef/null for a helper the tick has never touched).
-sub soloistHealthFor  { return undef }
-sub crashStateSnapshot { return undef }
+our (%HEALTH, %CRASH);    # 94 review WR-05: per-mac health record / crash state fixtures
+sub soloistHealthFor  { return $HEALTH{ $_[1] } }
+sub crashStateSnapshot { return $CRASH{ $_[1] } }
 # 89-02: the audio-key advice of the status row (the real one is DaemonManager::audioKeyAdvice) and a
 # controllable backendName; unset, backendName dies as the stub always did (Status.pm then reads the raw state).
 our $ADVICE  = 'soloist';
@@ -667,7 +678,7 @@ require Plugins::SpotOn::Plugin;
 # Tests
 # ============================================================
 
-plan tests => 123;   # 90.1-04: +4 (status.html Account row 2, librespot account undef 2); 89 review IN-01: +1 (docs anchor against the TROUBLESHOOTING.md slug, unread AUDIOKEY_ constants); 89-02: +27 (audio-key advice rows: 11 collect and parity cells, 16 node render cells); 261111-j57: +2 (capped ok run, skipped 0 keeps the partial text); 261110-k1b: +12 (Library metadata row: 7 collectAll cells, 4 node cells, 1 render order);  79-81 D-54: +1 (Audio Keys not_used branch); 79-63 R1: +1 (Status.pm names no backend-side module); 79-60: +7 (Connect row render, English labels, librespot match); 74b WR-01: +3 hasError level cells; 84-09: 57 before the split; 21 Soloist cells moved to t/soloist/13_status_page_soloist.t
+plan tests => 165;   # 94 review WR-05: +11 (lazy entry carries health and lastCrash: 6 collect cells, 4 node render cells, 1 source pin); 94-02: +31 (lazyIdle entry, per-account connect row, renderDaemon neutral state and guards); 90.1-04: +4 (status.html Account row 2, librespot account undef 2); 89 review IN-01: +1 (docs anchor against the TROUBLESHOOTING.md slug, unread AUDIOKEY_ constants); 89-02: +27 (audio-key advice rows: 11 collect and parity cells, 16 node render cells); 261111-j57: +2 (capped ok run, skipped 0 keeps the partial text); 261110-k1b: +12 (Library metadata row: 7 collectAll cells, 4 node cells, 1 render order);  79-81 D-54: +1 (Audio Keys not_used branch); 79-63 R1: +1 (Status.pm names no backend-side module); 79-60: +7 (Connect row render, English labels, librespot match); 74b WR-01: +3 hasError level cells; 84-09: 57 before the split; 21 Soloist cells moved to t/soloist/13_status_page_soloist.t
 
 # Test 1: Status.pm compiles
 require_ok('Plugins::SpotOn::Status');
@@ -1332,4 +1343,202 @@ SKIP: {
 {
     my $render = eval { extract_js_function($page_js, 'render') } // '';
     ok($render =~ /renderMadeForYou\(data\);\s*renderLibraryMeta\(data\);/, 'k1b T3 page: render() calls renderLibraryMeta(data) right after renderMadeForYou(data)');
+}
+
+# ============================================================
+# 94-02 (CONN-01, D-04/D-05): a paired Connect-off player with no daemon is idle on purpose (lazy start,
+# 94-01). The status data carries ONE synthetic lazyIdle entry per such player and the page presents it as a
+# neutral "idle, starts on playback", never as dead or as "No players configured". The decision itself
+# (connected, non-slave, paired, Connect off, no registered helper) is DaemonManager->lazyIdleFor, proven against
+# the real module in t/soloist/94_lazy_daemon_soloist.t; the stub here answers per mac (%LAZY).
+# ============================================================
+{
+    require Plugins::SpotOn::Unified::Daemon;
+    require Plugins::SpotOn::Unified::DaemonManager;
+    my ($L1, $ON, $H1) = ('02:00:00:00:94:01', '02:00:00:00:94:02', '02:00:00:00:94:03');
+    my $mk = sub { return Test::FakeStatusClient->new($_[0]) };
+    no warnings 'redefine';
+    local *Test::FakeStatusClient::name = sub { return 'Kitchen-' . substr($_[0]->{mac}, -2) };
+    local @Slim::Player::Client::CLIENTS = ($mk->($L1), $mk->($L1), $mk->($ON), $mk->($H1));
+    local %Plugins::SpotOn::Unified::DaemonManager::LAZY = ($L1 => 1);
+    local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = (
+        Plugins::SpotOn::Unified::Daemon->new(mac => $H1, alive => 1, pid => 94, uptime => 7, connectEnabled => 1, streamPort => 9094, sessionHealth => undef),
+    );
+
+    my $daemons = Plugins::SpotOn::Status::_collectDaemons();
+    my @lazy = grep { $_->{lazyIdle} } @$daemons;
+    is(scalar(@lazy), 1, '94-02 D-05: exactly one lazyIdle entry for the lazy player (two client objects of one mac count once)');
+    my $e = $lazy[0] || {};
+    is($e->{mac}, $L1, '94-02 D-05: the lazyIdle entry is the lazy player');
+    is($e->{name}, 'Kitchen-01', '94-02 D-05: the entry carries the player name');
+    is_deeply({ map { $_ => $e->{$_} } qw(alive pid uptime connectEnabled playing paired lazyIdle) },
+        { alive => 0, pid => 0, uptime => 0, connectEnabled => 0, playing => 0, paired => 1, lazyIdle => 1 },
+        '94-02 D-05: the fixed fields (alive 0, pid 0, uptime 0, Connect 0, paired 1, lazyIdle 1)');
+    ok(!defined $e->{wsConnected} && !defined $e->{account} && !defined $e->{streamPort}, '94-02 T-94-03: no ws state, no account, no stream port on the lazy entry');
+    is_deeply([ sort keys %$e ],
+        [ sort qw(mac name alive pid uptime connectEnabled streamPort playing currentTrack syncGroup sessionHealth paired wsConnected account controlMode health lazyIdle lastCrash) ],
+        '94-02 T-94-03: the lazy entry has the fixed key set and no account key or short id field');
+    my ($real) = grep { $_->{mac} eq $H1 } @$daemons;
+    ok($real && !exists $real->{lazyIdle} && $real->{alive} == 1, '94-02 D-05: a registered helper keeps its own entry without a lazyIdle marker');
+    is(scalar(grep { $_->{mac} eq $ON } @$daemons), 0, '94-02 D-05: a player the decision does not call lazy (Connect on, unpaired, slave) has no entry');
+
+    # an all-lazy install: no helper at all, the list is NOT empty (the page would fall to "No players configured")
+    {
+        local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = ();
+        my $all = Plugins::SpotOn::Status::_collectDaemons();
+        is(scalar(@$all), 1, '94-02 D-04: an all-lazy install yields a non-empty daemons list');
+        ok($all->[0]{lazyIdle}, '94-02 D-04: ... and its one entry is the lazyIdle one');
+    }
+    {
+        local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = ();
+        local %Plugins::SpotOn::Unified::DaemonManager::LAZY = ();
+        is(scalar(@{ Plugins::SpotOn::Status::_collectDaemons() }), 0, '94-02 D-05: no lazy player, no helper: an empty list as before');
+    }
+    {
+        local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = ();
+        local *Plugins::SpotOn::Unified::DaemonManager::lazyIdleFor = sub { die "boom\n" };
+        my $diedList = eval { Plugins::SpotOn::Status::_collectDaemons() } || [ 'died' ];
+        is(scalar(@$diedList), 0, '94-02: a lazyIdleFor that dies leaves no entry and does not take the status down');
+    }
+
+    # the per-account Connect health row: neutral for an all-lazy account, plain for any other
+    my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
+    $prefs->set(accounts => { fixtureAcct1 => {}, fixtureAcct2 => {} });
+    local %Plugins::SpotOn::Plugin::ACCT = ($L1 => 'fixtureAcct1', $H1 => 'fixtureAcct1');
+    my $conn = sub { return (eval { Plugins::SpotOn::Status::_collectAuthHealth($_[0]) } || {})->{connect} };
+    {
+        local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = ();
+        is_deeply($conn->('fixtureAcct1'), { alive => 0, pid => 0, uptime => 0, lazyIdle => 1 },
+            '94-02 D-04: an account whose only player is lazy-idle reads connect.lazyIdle 1 (alive 0, no alarm field, no account id)');
+        is_deeply($conn->('fixtureAcct2'), { alive => 0, pid => 0, uptime => 0 },
+            '94-02 D-04: an account without a lazy player keeps the plain reading (no lazyIdle key)');
+    }
+    {
+        local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = (
+            Plugins::SpotOn::Unified::Daemon->new(mac => $H1, alive => 1, pid => 94, uptime => 7, accountId => 'fixtureAcct1'),
+        );
+        is_deeply($conn->('fixtureAcct1'), { alive => 1, pid => 94, uptime => 7 },
+            '94-02 D-04: an account with an alive helper is not marked lazyIdle even with a lazy player of its own');
+    }
+    {
+        local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = (
+            Plugins::SpotOn::Unified::Daemon->new(mac => $H1, alive => 0, pid => 0, uptime => 0, accountId => 'fixtureAcct1'),
+        );
+        ok(!exists $conn->('fixtureAcct1')->{lazyIdle},
+            '94-02 D-04: a DEAD helper of the account (a crashed Connect-on daemon) is never painted neutral');
+    }
+}
+
+# ============================================================
+# 94 review fix WR-05: the synthetic lazy-idle entry no longer discards the known failure history of its
+# player. health comes from soloistHealthFor($mac) (a health stop record, e.g. no_login) and lastCrash from
+# crashStateSnapshot($mac); both are read-only MAC-keyed reads that survive stopHelper, and neither carries
+# account data (T-94-03 untouched). A clean player keeps both undef.
+# ============================================================
+{
+    require Plugins::SpotOn::Unified::DaemonManager;
+    my ($F1, $F2, $F3, $F4) = ('02:00:00:00:94:11', '02:00:00:00:94:12', '02:00:00:00:94:13', '02:00:00:00:94:14');
+    no warnings 'redefine';
+    local @Slim::Player::Client::CLIENTS = map { Test::FakeStatusClient->new($_) } ($F1, $F2, $F3, $F4);
+    local %Plugins::SpotOn::Unified::DaemonManager::LAZY   = map { $_ => 1 } ($F1, $F2, $F3, $F4);
+    local @Plugins::SpotOn::Unified::DaemonManager::HELPERS = ();
+    local %Plugins::SpotOn::Unified::DaemonManager::HEALTH = ($F1 => { restarts => 1, last_reason => 'no_login', last_at => 1_800_000_000 });
+    local %Plugins::SpotOn::Unified::DaemonManager::CRASH  = (
+        $F2 => { count => 3, last_crash_at => 1_800_000_100, next_allowed_at => 1_800_000_200, switch_crashes => 3 },
+        $F4 => { count => 0, last_crash_at => 1_800_000_100, next_allowed_at => 0, switch_crashes => 0 },
+    );
+    my %by = map { $_->{mac} => $_ } @{ Plugins::SpotOn::Status::_collectDaemons() };
+    is_deeply($by{$F1}{health}, { restarts => 1, last_reason => 'no_login', last_at => 1_800_000_000 },
+        '94 review WR-05: a health-stopped (no_login) lazy player carries its health record');
+    ok(!defined $by{$F1}{lastCrash}, '94 review WR-05: ... and no crash record');
+    is_deeply($by{$F2}{lastCrash}, { count => 3, at => 1_800_000_100 },
+        '94 review WR-05: a crash-looped lazy player carries lastCrash { count, at } and nothing else');
+    ok(!defined $by{$F2}{health}, '94 review WR-05: ... and no health record');
+    ok(!defined $by{$F3}{health} && !defined $by{$F3}{lastCrash}, '94 review WR-05: a clean lazy player keeps health and lastCrash undef');
+    ok(!defined $by{$F4}{lastCrash}, '94 review WR-05: a recovered crash state (count 0) is no lastCrash');
+}
+
+SKIP: {
+    skip 'node unavailable (Test 28 reported it)', 15 unless $NODE;
+    # a flat view of renderDaemon: one row per metric row; the name row is [NAME, dot class, status text]
+    my $fns = join "\n", map { extract_js_function($page_js, $_) } qw(val createMetricRow formatUptime formatDuration renderDaemon);
+    my $harness = <<"NODE";
+function El(tag) { return { tag: tag, className: '', textContent: '', style: {}, children: [], appendChild: function(c) { this.children.push(c); return c; } }; }
+var body = El('div');
+global.document = {
+    createElement: function(t) { return El(t); },
+    createTextNode: function(t) { return { textContent: t }; },
+    getElementById: function(id) { return body; }
+};
+$fns
+var payloads = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+console.log(JSON.stringify(payloads.map(function(p) {
+    body.children = [];
+    renderDaemon(p);
+    var rows = [];
+    body.children.forEach(function(r) {
+        if (r.tag === 'hr') return;
+        if (r.children.length === 0) { rows.push(['MSG', r.textContent, r.className]); return; }
+        var lbl = r.children[0], val = r.children[1];
+        if (lbl.children && lbl.children.length) rows.push(['NAME', lbl.children[0].className, val.textContent]);
+        else rows.push([lbl.textContent, val.textContent, val.className]);
+    });
+    return rows;
+})));
+NODE
+    my $script = "$stub_dir/render_daemon_harness.js";
+    open(my $o, '>', $script) or die; print $o $harness; close $o;
+    my $run = sub {
+        my $in = "$stub_dir/render_daemon_in.json";
+        open(my $w, '>', $in) or die; print $w JSON::PP->new->canonical->encode(\@_); close $w;
+        my $raw = `"$NODE" "$script" "$in" 2>&1`;
+        return eval { JSON::PP::decode_json($raw) } || do { diag("renderDaemon harness: $raw"); [ ([]) x scalar(@_) ] };
+    };
+    my %base = (mac => '02:00:00:00:94:01', name => '02:00:00:00:94:01', alive => 0, pid => 0, uptime => 0, connectEnabled => 0, streamPort => undef,
+                playing => 0, syncGroup => undef, sessionHealth => undef, paired => 1, wsConnected => undef, account => undef);
+    my $res = $run->(
+        { daemons => [ { %base, lazyIdle => 1 } ] },
+        { daemons => [ { %base, paired => 1, wsConnected => 0 } ] },
+        { daemons => [ { %base, alive => 1, pid => 55, uptime => 9, streamPort => 9001, wsConnected => 1, connectEnabled => 1 } ] },
+        { daemons => [] },
+        { daemons => [ { %base, lazyIdle => 1, health => { restarts => 1, last_reason => 'no_login', last_at => 1_800_000_000 } } ] },
+        { daemons => [ { %base, lazyIdle => 1, lastCrash => { count => 2, at => 1_800_000_100 } } ] },
+    );
+    my ($lz, $dead, $alive, $none, $lzHealth, $lzCrash) = @$res;
+    is_deeply($lz->[0], [ 'NAME', 'dot-idle', 'idle, starts on playback' ], '94-02 D-04: a lazyIdle entry renders the neutral dot-idle and "idle, starts on playback" (never dead)');
+    is_deeply(row_of($lz, 'Connect'), [ 'Connect', 'No', 'metric-value' ], '94-02 D-04: the lazy entry keeps the truthful "Connect: No" row');
+    is(scalar(grep { $_->[0] =~ /\A(?:PID|Uptime|Stream Port|Paired|WS)\z/ } @$lz), 0, '94-02 D-04: a lazy entry shows NO PID, Uptime, Stream Port, Paired or WS row (no fault row under the neutral headline)');
+    is_deeply($dead->[0], [ 'NAME', 'dot-dead', 'dead' ], '94-02: a dead helper entry still renders dead');
+    is(row_of($dead, 'WS')->[1], 'Down', '94-02: ... and still shows its WS row (the guard is for lazy entries only)');
+    is(row_of($dead, 'PID')->[1], '-', '94-02: ... and its PID row');
+    is_deeply($alive->[0], [ 'NAME', 'dot-alive', 'alive' ], '94-02: an alive helper entry still renders alive');
+    is(row_of($alive, 'WS')->[1], 'Connected', '94-02: ... with its WS row');
+    is_deeply($none->[0], [ 'MSG', 'No players configured.', 'muted' ], '94-02: an empty daemons list still reads "No players configured." (the all-lazy list is not empty, see the collect cells)');
+
+    is_deeply($lzHealth->[0], [ 'NAME', 'dot-warn', 'idle, last start failed' ],
+        '94 review WR-05: a lazy entry with a health stop record draws the warn dot "idle, last start failed", not the neutral one');
+    is_deeply($lzCrash->[0], [ 'NAME', 'dot-warn', 'idle, last start failed' ],
+        '94 review WR-05: a lazy entry with a live crash incident draws the warn dot too');
+    is_deeply(row_of($lzHealth, 'Last stop'), [ 'Last stop', 'no_login', 'metric-value' ], '94 review WR-05: the health stop reason is shown');
+    is_deeply(row_of($lzCrash, 'Crashes'), [ 'Crashes', '2', 'metric-value' ], '94 review WR-05: the crash count is shown');
+
+    my $a = eval { run_page_render('renderAuthHealth', {
+        authHealth => {
+            acctLazy => { login => { state => 'ok', hasCredentials => 1 }, playback => {}, connect => { alive => 0, pid => 0, uptime => 0, lazyIdle => 1 }, audioKey => {} },
+        },
+    }, {
+        authHealth => {
+            acctDown => { login => { state => 'ok', hasCredentials => 1 }, playback => {}, connect => { alive => 0, pid => 0, uptime => 0 }, audioKey => {} },
+        },
+    }) } || do { diag("renderAuthHealth 94-02: $@"); [ [], [] ] };
+    is_deeply(row_of($a->[0], 'Connect'), [ 'Connect', 'Idle (starts on playback)', 'metric-value dot-idle' ], '94-02 D-04: the per-account Connect row of an all-lazy account is neutral, never red "Stopped"');
+    is_deeply(row_of($a->[1], 'Connect'), [ 'Connect', 'Stopped', 'metric-value dot-dead' ], '94-02: ... and a plain account with no daemon still reads red "Stopped"');
+}
+{
+    my @guards = $page_js =~ /!d\.lazyIdle/g;
+    cmp_ok(scalar(@guards), '>=', 3, '94-02 D-04: the PID/Uptime, Stream Port and Paired/WS rows are each guarded by !d.lazyIdle');
+    like($page_js, qr/!d\.lazyIdle && d\.paired !== undefined/, '94-02 D-04: the Paired/WS block carries the !d.lazyIdle guard');
+    like($page_js, qr/\.dot-idle \{ color: #[0-9a-f]{6}; \}/, '94-02 D-04: the neutral .dot-idle colour exists');
+    like($page_js, qr/idle, last start failed/, '94 review WR-05: the warn wording of a lazy entry with a failure history exists');
+    ok(index($page_js, 'd.lazyIdle ?') >= 0 && index($page_js, 'd.lazyIdle ?') < index($page_js, "d.alive ? 'dot-alive'"), '94-02 D-04: the lazyIdle branch precedes the alive/dead decision');
 }

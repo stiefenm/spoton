@@ -53,6 +53,7 @@ SKIP: {
         PLUGIN_SPOTON_SOLOIST_FAIL_VERSION
         PLUGIN_SPOTON_SOLOIST_FAIL_OTHER
         PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE
+        PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE
         PLUGIN_SPOTON_CONNECTED_AS
         PLUGIN_SPOTON_ACCOUNT_REMOVE_CONFIRM
         PLUGIN_SPOTON_STEP1_TITLE
@@ -395,6 +396,45 @@ SKIP: {
         my @dash = grep { $langs_of{$key}{$_} =~ /[\x{2013}\x{2014}]/ } keys %{ $langs_of{$key} || {} };
         is(scalar(@dash), 0, "93-02: $key carries no em or en dash");
     }
+
+    # 94-02 (CONN-01, D-04): the neutral idle state of a lazy Connect-off player on the Settings page, and the
+    # reworded Connect-off note (it no longer says the player is still listed in the Spotify app: an idle lazy
+    # player is not). Exactly the eleven shipped languages, non-empty, no em or en dash.
+    for my $key (qw(PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE)) {
+        for my $lang (qw(CS DA DE EN ES FR IT NL NO PL SV)) {
+            ok(defined $langs_of{$key}{$lang} && length $langs_of{$key}{$lang}, "94-02: $key has a $lang translation");
+        }
+        is(scalar(keys %{ $langs_of{$key} || {} }), 11, "94-02: $key has exactly the eleven shipped languages");
+        my @dash = grep { $langs_of{$key}{$_} =~ /[\x{2013}\x{2014}]/ } keys %{ $langs_of{$key} || {} };
+        is(scalar(@dash), 0, "94-02: $key carries no em or en dash");
+    }
+    is($langs_of{PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE}{EN}, 'Idle, starts on playback', '94-02: the idle state EN text');
+    unlike($langs_of{PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE}{EN}, qr/still listed/i, '94-02: the EN Connect-off note no longer claims the player is still listed in the Spotify app');
+    like($langs_of{PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE}{EN}, qr/disappears from the Spotify app while the player is idle.*connects that device when you play from LMS/, '94-02: the EN note describes the lazy behaviour');
+    unlike($langs_of{PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE}{DE}, qr/weiter in der Spotify-App/, '94-02: the DE note no longer claims the player is still listed either');
+
+    # 94 review fix WR-02 + IN-04: the note is honest about power-off (the device is disconnected shortly after
+    # the player is switched off or left idle, the next play is a cold start) and names the hidden Spotify
+    # DEVICE as what is connected and disconnected, never "the player" (which reads as switching the
+    # Squeezebox off). Pinned in all eleven languages.
+    # (this file has no `use utf8`: the literal stems are decoded here to match the decoded strings)
+    my $u = sub { my $s = shift; utf8::decode($s); return qr/\Q$s\E/; };
+    my %poweroff = map { $_->[0] => $u->($_->[1]) } (
+        [CS => 'vypnutí přehrávače'],    [DA => 'slukket'],         [DE => 'Ausschalten des Players'], [EN => 'switched off or left idle'],
+        [ES => 'apagar el reproductor'], [FR => 'extinction du lecteur'], [IT => 'spegnimento del player'], [NL => 'uitgeschakeld'],
+        [NO => 'slått av'],              [PL => 'wyłączeniu odtwarzacza'], [SV => 'stängts av'],
+    );
+    my %device = map { $_->[0] => $u->($_->[1]) } (
+        [CS => 'zařízení'], [DA => 'enheden'], [DE => 'Gerät'], [EN => 'device'], [ES => 'dispositivo'], [FR => 'appareil'],
+        [IT => 'dispositivo'], [NL => 'apparaat'], [NO => 'enheten'], [PL => 'urządzenie'], [SV => 'enheten'],
+    );
+    for my $lang (qw(CS DA DE EN ES FR IT NL NO PL SV)) {
+        my $t = $langs_of{PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE}{$lang} // '';
+        like($t, $poweroff{$lang}, "94 review WR-02: the $lang Connect-off note says the device goes after the player is switched off");
+        like($t, $device{$lang},   "94 review IN-04: the $lang Connect-off note names the Spotify device, not the player, as what is connected");
+    }
+    unlike($langs_of{PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE}{EN}, qr/stops the player|starts it when|stops it again/, '94 review IN-04: the EN note no longer says SpotOn starts or stops "the player"');
+    like($langs_of{PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE}{EN}, qr/the next play from LMS then connects it afresh/, '94 review WR-02: the EN note says the next play is a cold start');
 
     # 79-69 T2 (GH #151, D-36): the three tokens of the power-off-after-Connect setting exist in
     # all eleven languages, and no value carries an em or en dash (plain "-" only).

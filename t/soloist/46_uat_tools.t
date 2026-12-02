@@ -6656,4 +6656,165 @@ subtest 'extract-run-92' => sub {
     like($names[-1], qr/^server\.log: SpotOn next-title dispatch to Control/, '92-11 X92-3: the 90.1-07 entry is still the last server.log category');
 };
 
+# 95-02 (D-04, GH #236): the helper's serial evidence of the /stream relay opening (first audio page after relay start, exit from
+# the start serial, skip receipt) must be printed by extract-run, never only counted (architecture rule 4), BEFORE the first rig
+# capture of 95-03. SYNTHETIC part: the lines are built from the exact texts that librespot-spoton/src/unified.rs pins in the
+# test relay_diag_line_format_is_pinned, in the unified-log form `[YYYY-MM-DDTHH:MM:SSZ LEVEL target] text`. The window is
+# 2026-11-29 10:00:00..10:01:00 local (CET, UTC + 1 h).
+my $p95_d04_cat = 'Daemon-Log: phase-95 D-04 serial evidence (opening page per relay, exit from the opening serial, skip receipt; helper)';
+
+my $p95_open_cat = 'Daemon-Log: phase-95 stream opening anatomy (request, backlog drain, serial switch, position resync; helper)';
+
+subtest 'extract-run-95-relay-diag' => sub {
+    my $stubdir   = tempdir(CLEANUP => 1);
+    my $sudo_stub = write_sudo_passthrough_stub($stubdir);
+    my ($sfh, $server_log) = tempfile();
+    close($sfh);   # empty: this subtest is about the daemon log only
+
+    my %line = (
+        first => '[2026-11-29T09:00:01Z INFO  spoton::unified] [spoton/unified] /stream: first audio page after relay start relay_gen=3 serial=1234 granule=4410 source=kept s0=1233 get_mono_ms=100 start_mono_ms=112 mono_ms=115',
+        left  => '[2026-11-29T09:00:02Z INFO  spoton::unified] [spoton/unified] /stream: relay left start serial relay_gen=3 from=1233 to=1234 s0_audio_pages=5 s0_granule_span=17640 mono_ms=240',
+        next  => '[2026-11-29T09:00:01Z INFO  spoton::unified] [spoton/unified] /control/next: skip received mono_ms=98 sink_serial=1233 dispatched=1 status=204',
+        prev  => '[2026-11-29T09:00:03Z INFO  spoton::unified] [spoton/unified] /control/prev: skip received mono_ms=300 sink_serial=1234 dispatched=0 status=409',
+        other => '[2026-11-29T09:00:04Z INFO  spoton::unified] [spoton/unified] Event dispatcher respawned after reconnect',
+    );
+    my ($dfh, $daemon_log) = tempfile();
+    print $dfh "$line{$_}\n" for qw(next first left prev other);
+    close($dfh);
+
+    my ($exit, $out, $err) = run_perl_tool($extract_run_script,
+        ['02:00:00:5a:11:01', '10:00:00', '10:01:00', '--server-log', $server_log, '--daemon-log', $daemon_log, '--date', '2026-11-29'],
+        SUDO_BIN => $sudo_stub, TZ => 'Europe/Berlin');
+    is($exit, 0, 'extract-run-95-relay-diag: extract-run runs (exit 0)') or diag("stderr: $err");
+
+    like($out, qr/^--- \Q$p95_d04_cat\E[^\n]*\(Anzahl: 4 im Fenster/m,
+        'extract-run-95-relay-diag: the D-04 category counts the four D-04 lines');
+    my ($sec) = $out =~ /^--- \Q$p95_d04_cat\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec //= '';
+    for my $k (qw(first left next prev)) {
+        ok(index($sec, substr($line{$k}, index($line{$k}, '[spoton/unified]'))) >= 0,
+            "extract-run-95-relay-diag: the '$k' D-04 line is printed verbatim");
+    }
+    ok(index($sec, 'Event dispatcher respawned') < 0, 'extract-run-95-relay-diag: an unrelated helper line stays out of the D-04 category');
+    unlike($out, qr/Restzaehler-Selbsttest[^\n]*FEHLGESCHLAGEN/,
+        'extract-run-95-relay-diag: Restzaehler self-test stays silent');
+    unlike($p95_d04_cat, qr/first audio page after relay start |relay left start serial |skip received /,
+        'extract-run-95-relay-diag: the category title carries none of the literals its pattern matches');
+
+    # Task 2 SYNTHETIC: the sink's serial-change line carries an em dash in the helper source; the anatomy pattern stops before it.
+    # A D-04 line is NOT counted in the anatomy category. The dash is written as its UTF-8 bytes (no literal in this file).
+    my $dash = "\xE2\x80\x94";
+    my %syn = (
+        change => "[2026-11-29T09:00:05Z INFO  spoton::unified] [spoton/unified] OGG serial change: 111 -> 222 $dash continuing rate-limiter timeline",
+        d04    => $line{first},
+    );
+    my ($sfh2, $daemon_log2) = tempfile();
+    # the unrelated line of the first part is re-used as the negative
+    print $sfh2 "$_\n" for ($syn{change}, $syn{d04}, $line{other});
+    close($sfh2);
+    my ($exit3, $out3, $err3) = run_perl_tool($extract_run_script,
+        ['02:00:00:5a:11:01', '10:00:00', '10:01:00', '--server-log', $server_log, '--daemon-log', $daemon_log2, '--date', '2026-11-29'],
+        SUDO_BIN => $sudo_stub, TZ => 'Europe/Berlin');
+    is($exit3, 0, 'extract-run-95-relay-diag: synthetic serial change - extract-run runs (exit 0)') or diag("stderr: $err3");
+    like($out3, qr/^--- \Q$p95_open_cat\E[^\n]*\(Anzahl: 1 im Fenster/m,
+        'extract-run-95-relay-diag: the anatomy category counts the sink serial-change line (and not the D-04 line)');
+    my ($sec3) = $out3 =~ /^--- \Q$p95_open_cat\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec3 //= '';
+    ok(index($sec3, 'OGG serial change: 111 -> 222') >= 0, 'extract-run-95-relay-diag: the serial-change line is printed in the anatomy category');
+    ok(index($sec3, 'first audio page after relay start') < 0, 'extract-run-95-relay-diag: a D-04 line stays out of the anatomy category');
+    unlike($out3, qr/Restzaehler-Selbsttest[^\n]*FEHLGESCHLAGEN/,
+        'extract-run-95-relay-diag: synthetic serial change - Restzaehler self-test stays silent');
+    unlike($p95_open_cat, qr/GET request received|relay starting, drained |OGG serial change: |resyncing LMS position/,
+        'extract-run-95-relay-diag: the anatomy title carries none of the literals its pattern matches');
+    unlink($daemon_log2);
+
+    # Task 2 REAL: a cut of the archived 88-11 unified log (device ids never entered it; gate: no 32+ hex run, no spotify:user: URI).
+    # UTC 09:02:24..09:07:59 on 2026-11-09 = 10:02:24..10:07:59 local (CET, UTC + 1 h): three stream openings (one with the GH #128
+    # resync after a stuck relay, two with a kept audio chunk), one sink serial change and two unrelated helper lines.
+    my $cut = "$project_dir/t/fixtures/uat/95-02-unified-relay-anatomy-cut.log";
+    ok(-s $cut, 'extract-run-95-relay-diag: real unified-log cut present');
+    my ($exit4, $out4, $err4) = run_perl_tool($extract_run_script,
+        ['02:00:00:5a:11:01', '10:02:00', '10:08:30', '--server-log', $server_log, '--daemon-log', $cut, '--date', '2026-11-09'],
+        SUDO_BIN => $sudo_stub, TZ => 'Europe/Berlin');
+    is($exit4, 0, 'extract-run-95-relay-diag: real cut - extract-run runs (exit 0)') or diag("stderr: $err4");
+    like($out4, qr/^--- \Q$p95_open_cat\E[^\n]*\(Anzahl: 8 im Fenster/m,
+        'extract-run-95-relay-diag: real cut - the anatomy category counts 3 GET, 3 relay starting, 1 resync and 1 serial change');
+    my ($sec4) = $out4 =~ /^--- \Q$p95_open_cat\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec4 //= '';
+    my $n_get    = () = $sec4 =~ /\/stream: GET request received/g;
+    my $n_start  = () = $sec4 =~ /\/stream: relay starting, drained /g;
+    my $n_resync = () = $sec4 =~ /\[spoton\] \/stream relay start \S+ resyncing LMS position to 41\.283s/g;
+    is($n_get, 3, 'extract-run-95-relay-diag: real cut - the three GET received lines are printed');
+    is($n_start, 3, 'extract-run-95-relay-diag: real cut - the three relay starting lines (drained and kept) are printed');
+    is($n_resync, 1, 'extract-run-95-relay-diag: real cut - the GH #128 resync line is printed');
+    like($sec4, qr/OGG serial change: 3213425314 -> 3213582527/, 'extract-run-95-relay-diag: real cut - the sink serial change is printed');
+    ok(index($sec4, 'replayed 2 OGG header pages') < 0 && index($sec4, 'channel accepts chunks again') < 0,
+        'extract-run-95-relay-diag: real cut - the two unrelated helper lines stay out');
+    unlike($out4, qr/^--- \Q$p95_d04_cat\E[^\n]*\(Anzahl: [1-9]/m,
+        'extract-run-95-relay-diag: real cut - the D-04 category stays empty on the cut');
+    unlike($out4, qr/Restzaehler-Selbsttest[^\n]*FEHLGESCHLAGEN/,
+        'extract-run-95-relay-diag: real cut - Restzaehler self-test stays silent');
+
+    unlink($server_log, $daemon_log);
+};
+
+# 95-04 (D-95-03, CONN-03, GH #236): the four helper lines of the old-serial drop (skip mark armed, skip filter armed, skip filter
+# disarmed, relay start without position resync) must be printed by extract-run, never only counted (architecture rule 4), so
+# 95-07 reads them from the run's extract.txt. SYNTHETIC part: the lines are built from the exact texts that
+# librespot-spoton/src/unified.rs pins in the test skip95_log_lines_are_pinned (gen 2, s0 1234, relay_gen 3, dropped 1, after_ms 15),
+# in the unified-log form `[YYYY-MM-DDTHH:MM:SSZ LEVEL target] text`. Window 2026-11-30 10:00:00..10:01:00 local (CET, UTC + 1 h).
+my $p95_drop_cat = 'Daemon-Log: phase-95 CONN-03 old-serial drop (mark, drop state, resync suppression; helper)';
+
+subtest 'extract-run-95-old-serial-drop' => sub {
+    my $stubdir   = tempdir(CLEANUP => 1);
+    my $sudo_stub = write_sudo_passthrough_stub($stubdir);
+    my ($sfh, $server_log) = tempfile();
+    close($sfh);   # empty: this subtest is about the daemon log only
+
+    my %line = (
+        mark_next => '[2026-11-30T09:00:01Z INFO  spoton::unified] [spoton/unified] /control/next: skip mark armed gen=2 s0=1234 ttl_ms=3000',
+        mark_prev => '[2026-11-30T09:00:05Z INFO  spoton::unified] [spoton/unified] /control/prev: skip mark armed gen=3 s0=1235 ttl_ms=3000',
+        armed_st  => '[2026-11-30T09:00:01Z INFO  spoton::unified] [spoton/unified] /stream: skip filter armed relay_gen=3 gen=2 s0=1234 at=start',
+        armed_lp  => '[2026-11-30T09:00:06Z INFO  spoton::unified] [spoton/unified] /stream: skip filter armed relay_gen=4 gen=3 s0=1235 at=loop',
+        dis_new   => '[2026-11-30T09:00:02Z INFO  spoton::unified] [spoton/unified] /stream: skip filter disarmed relay_gen=3 gen=2 reason=new_serial dropped_pages=1 after_ms=15',
+        dis_exp   => '[2026-11-30T09:00:09Z INFO  spoton::unified] [spoton/unified] /stream: skip filter disarmed relay_gen=4 gen=3 reason=expired dropped_pages=0 after_ms=3001',
+        no_resync => '[2026-11-30T09:00:01Z INFO  spoton::unified] [spoton/unified] /stream: relay start without position resync relay_gen=3 reason=skip gen=2',
+        d04       => '[2026-11-30T09:00:01Z INFO  spoton::unified] [spoton/unified] /control/next: skip received mono_ms=98 sink_serial=1233 dispatched=1 status=204',
+        negative  => '[2026-11-30T09:00:04Z INFO  spoton::unified] [spoton/unified] /stream: skip filtered page counter reset',
+    );
+    my ($dfh, $daemon_log) = tempfile();
+    print $dfh "$line{$_}\n" for qw(mark_next armed_st no_resync dis_new d04 mark_prev armed_lp dis_exp negative);
+    close($dfh);
+
+    my ($exit, $out, $err) = run_perl_tool($extract_run_script,
+        ['02:00:00:5a:11:01', '10:00:00', '10:01:00', '--server-log', $server_log, '--daemon-log', $daemon_log, '--date', '2026-11-30'],
+        SUDO_BIN => $sudo_stub, TZ => 'Europe/Berlin');
+    is($exit, 0, 'extract-run-95-old-serial-drop: extract-run runs (exit 0)') or diag("stderr: $err");
+
+    like($out, qr/^--- \Q$p95_drop_cat\E[^\n]*\(Anzahl: 7 im Fenster/m,
+        'extract-run-95-old-serial-drop: the category counts the seven pinned-text lines (two marks, two arms, two disarms, one no-resync)');
+    my ($sec) = $out =~ /^--- \Q$p95_drop_cat\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec //= '';
+    for my $k (qw(mark_next mark_prev armed_st armed_lp dis_new dis_exp no_resync)) {
+        ok(index($sec, substr($line{$k}, index($line{$k}, '[spoton/unified]'))) >= 0,
+            "extract-run-95-old-serial-drop: the '$k' line is printed verbatim");
+    }
+    ok(index($sec, 'skip filtered page counter reset') < 0,
+        'extract-run-95-old-serial-drop: a line that is not one of the four prefixes stays out');
+    ok(index($sec, 'skip received') < 0,
+        'extract-run-95-old-serial-drop: the D-04 skip-received line stays out of the new category');
+    like($out, qr/^--- \Q$p95_d04_cat\E[^\n]*\(Anzahl: 1 im Fenster/m,
+        'extract-run-95-old-serial-drop: the D-04 category still counts only its own skip-received line');
+    my ($sec_d04) = $out =~ /^--- \Q$p95_d04_cat\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec_d04 //= '';
+    ok(index($sec_d04, 'skip mark armed') < 0 && index($sec_d04, 'skip filter ') < 0 && index($sec_d04, 'without position resync') < 0,
+        'extract-run-95-old-serial-drop: the D-04 category does not print the new lines');
+    unlike($out, qr/Restzaehler-Selbsttest[^\n]*FEHLGESCHLAGEN/,
+        'extract-run-95-old-serial-drop: Restzaehler self-test stays silent');
+    unlike($p95_drop_cat, qr/skip mark armed |skip filter armed |skip filter disarmed |relay start without position resync /,
+        'extract-run-95-old-serial-drop: the category title carries none of the literals its pattern matches');
+
+    unlink($server_log, $daemon_log);
+};
+
 done_testing();

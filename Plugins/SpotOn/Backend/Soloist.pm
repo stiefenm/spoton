@@ -652,6 +652,28 @@ sub accountIdForHelper {
 }
 sub authHealthListsPlayers { return 1; }
 
+# lazyWhenConnectOff($class) -> 1
+# 94-01 (CONN-01, GH #203): the core asks the role whether a player of this backend
+# may run WITHOUT a daemon while Spotify Connect is off and the player is paired
+# (DaemonManager::_lazyApplies; it never names a backend). A Soloist daemon is cheap
+# to restore from its cached login (~1.3 s), so an idle Connect-off player needs none.
+sub lazyWhenConnectOff { return 1; }
+
+# canStartNow($class) -> 1 | 0
+# 94 review WR-04: could a daemon start on demand right now? The core's lazyIdleFor (the
+# Status and Settings "idle, starts on playback" read) asks it so that a missing binary or
+# spak key reads as "cannot start", never as the neutral idle. A PURE read: the status poll
+# is an informational reader and must not call the activating Soloist->get (see the
+# comment above Soloist::get), so this looks at the installed binary and the key file only.
+# The build-expiry flag stays in the core (it owns that cache entry); a binary below the
+# pin or parked is the renewal pipeline's business and is not repeated here.
+sub canStartNow {
+    require Plugins::SpotOn::Soloist;
+    return 0 unless Plugins::SpotOn::Soloist::installedBinaryPath();
+    return 0 unless Plugins::SpotOn::Soloist::hasKey();
+    return 1;
+}
+
 # deferTrackRequestForClient($class, $clientId, $uri, $posMs, $opts)
 # Phase 82 Plan 44 (D-09/D-10/D-12, Runde 44): Case 2's entry -- registers
 # a requestTrack that arrived before ANY daemon object existed for
@@ -1411,6 +1433,20 @@ sub settingsInfo {
         my $helper = Plugins::SpotOn::Unified::DaemonManager->helperForClient($c);
         my $daemonAlive = ($helper && $helper->alive && $helper->backendName eq 'soloist') ? 1 : 0;
 
+        # 94-02 (CONN-01, D-04): a paired Connect-off player has no daemon while idle (lazy start, 94-01) -
+        # idle on purpose, not stopped. The core decides (DaemonManager->lazyIdleFor: connected, paired, Connect
+        # off, no registered helper, never a slave); a sync slave takes the answer of its master, whose daemon it
+        # would use. A failed read is 0, the plain reading. A boolean only crosses into the template.
+        my $lazyIdle = eval {
+            my $owner = $c;
+            if ($c->can('isSynced') && $c->isSynced && $c->can('master')) {
+                my $m = $c->master;
+                $owner = $m if $m && ($m->id // '') ne ($c->id // '');
+            }
+            Plugins::SpotOn::Unified::DaemonManager->lazyIdleFor($owner) ? 1 : 0;
+        } || 0;
+        $lazyIdle = 0 if $daemonAlive;
+
         # T-73-13: only booleans/names cross into the template -- no
         # spak-key, no data-dir paths (those stay host-local).
         my $wsState = $wsCache->get("spoton_soloist_ws_$macClean");
@@ -1442,6 +1478,7 @@ sub settingsInfo {
             mac         => $mac,
             paired      => $qPaired,
             daemonAlive => $daemonAlive,
+            lazyIdle    => $lazyIdle,
             loggedIn    => ($wsState && $wsState->{logged_in}) ? 1 : 0,
             isActive    => ($wsState && $wsState->{is_active}) ? 1 : 0,
             qualityEffective      => $qEffective,
