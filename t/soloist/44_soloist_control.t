@@ -182,6 +182,8 @@ sub showBriefly {
     push @Slim::Player::Client::ORDER, 'hint:' . ($t ? $t->[0] : '');
 }
 sub id     { return $_[0]->{mac}; }
+# 95-15 SA-2: the player's own report of its decoded, not yet played audio (bytes; STAT packet of LMS).
+sub outputBufferFullness { return $_[0]->{outputBufferFullness}; }
 sub volume {
     my $self = shift;
     $self->{volume} = shift if @_;
@@ -513,6 +515,8 @@ our @SEEK_KEEP_WRITES;
 # End-gap early EOF: POST /near-end?ms=<remaining> is its own channel too (no /boundary or
 # /seek-arm count shifts); @NEAR_END_WRITES holds the request lines in order.
 our @NEAR_END_WRITES;
+# 95-15 SA-2: POST /top-up?ff=<ms> (the Connect lead top-up) is its own channel as well.
+our @TOP_UP_WRITES;
 sub syswrite {
     my $self = shift;
     my ($data) = @_;
@@ -527,6 +531,20 @@ sub syswrite {
         pop @CALLS;
         pop @REQUESTS;
         push @NEAR_END_WRITES, $data;
+        print { $self } $data;
+        return length($data);
+    }
+    if ($data =~ m{^POST /top-up\?}) {
+        pop @CALLS;
+        pop @REQUESTS;
+        push @TOP_UP_WRITES, $data;
+        # 95.1 LB-8: a partial write of the top-up request (the harness knob of the other channels; transport only)
+        if (defined $PARTIAL_WRITE) {
+            my $n = $PARTIAL_WRITE;
+            $PARTIAL_WRITE = undef;
+            print { $self } substr($data, 0, $n);
+            return $n;
+        }
         print { $self } $data;
         return length($data);
     }
@@ -14409,6 +14427,330 @@ END
         ok(!(grep { $_->[0] eq 'seek' && ($_->[1]{position_ms} // -1) == 0 } @{ $ws->sent }),
             "84.2-05 D2: no seek to 0 (R2-CR04 Fall A shape)");
     }
+
+    # ==========================================================
+    # 95-14 SA-1 -- the continuation mark of a LIVE Connect change
+    # (.planning/debug/resolved/conn02-soloist-change-silence.md, SA-1).
+    # The shim's boundary reply says via=live (the old title was still being
+    # streamed: a natural end): the successor is marked for PREFETCH_CONTINUE_S
+    # BEFORE the `change` goes out, so ProtocolHandler::bufferThreshold gets
+    # earlyEndContinues = 1 for LMS's stream of it (20 KB, not 255 KB). A skip
+    # (via=departed), a reply with a reason, stopped players, a seek hook, a
+    # change to another title, the time bound, the pref and the other mode all
+    # answer 0. The clock is driven with d50_at (Time::HiRes::time), LMS's
+    # players with ee_lms, the reply through Slim::Networking::Select::deliver.
+    # ==========================================================
+    {
+        my $CC_T0  = Time::HiRes::time();
+        my $CC_BND = Plugins::SpotOn::Soloist::Control::PREFETCH_CONTINUE_S();
+        my $cc_url    = sub { return 'spoton://track:' . $_[0]; };
+        my $cc_direct = sub { return 'http://192.168.1.50:39755/stream?uri=spotify%3Atrack%3A' . $_[0] . '&g=1'; };
+        my @CC_LINES;
+
+        # The reply, delivered at $CC_T0. {timeout} lets the cap timer fire instead (reason=no_reply).
+        my $cc_deliver = sub {
+            my ($ctl, %o) = @_;
+            my $orig = Plugins::SpotOn::Soloist::Control->can('_connectContinueMark');
+            no warnings 'redefine';
+            local *Plugins::SpotOn::Soloist::Control::_connectContinueMark = sub {
+                my $r = $orig ? $orig->(@_) : undef;
+                push @CC_LINES, $r if defined $r && !ref($r);
+                return $r;
+            };
+            if ($o{timeout}) {
+                Slim::Utils::Timers::fire_due(Time::HiRes::time() + 1);
+            }
+            else {
+                $IO::Socket::INET::READ_REPLY = $reply->($o{via} // 'live', anchor => ($o{anchor} // 'drain'));
+                d50_at($CC_T0, sub { Slim::Networking::Select::deliver(); });
+            }
+        };
+        # A Connect session on $mac, LMS playing, the change PREV -> $uri (default NEXT), the reply delivered.
+        my $cc_open = sub {
+            my ($mac, %o) = @_;
+            $reset->();
+            my ($ctl, $daemon, $ws) = $connect_ctl->(mac => $mac);
+            ee_lms($mac, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            @CC_LINES = ();
+            $ctl->onEvent($tc->($o{uri} // $NEXT));
+            $cc_deliver->($ctl, %o);
+            return ($ctl, $daemon, $ws);
+        };
+        # earlyEndContinues at $CC_T0 + $dt
+        my $cc_q = sub {
+            my ($ctl, $url, $dt) = @_;
+            return d50_at($CC_T0 + ($dt // 0.7), sub { $ctl->earlyEndContinues($url) });
+        };
+        my $cc_mark = sub { my $c = $_[0]->observed->{connectContinue}; return ref($c) eq 'HASH' ? $c->{uri} : undef; };
+
+        # -- CC-1: a live change marks the successor: 1 for both URL forms, 0 for another title ---
+        {
+            my ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:01');
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1,
+                "95-14 CC-1: via=live anchor=drain -> earlyEndContinues 1 for LMS's spoton:// url of the successor");
+            is($cc_q->($ctl, $cc_direct->($NEXTID)), 1,
+                "95-14 CC-1: and 1 for the direct-stream form of the same title");
+            is($cc_q->($ctl, $cc_url->($NEX2ID)), 0, "95-14 CC-1: and 0 for the url of another title");
+            is($cc_q->($ctl, $cc_url->($PREVID)), 0, "95-14 CC-1: and 0 for the title that ended");
+        }
+
+        # -- CC-2: the mark exists before the `change` is emitted; the wire order of 84-17 is unchanged ---
+        {
+            $reset->();
+            my ($ctl, $daemon, $ws) = $connect_ctl->(mac => 'aa:95:14:00:00:02');
+            ee_lms('aa:95:14:00:00:02', playing => 1, paused => 0, buffering => 0, stopped => 0);
+            $ctl->onEvent($tc->($NEXT));
+            my $seen;
+            {
+                my $orig = \&Plugins::SpotOn::Soloist::Control::_emit;
+                no warnings 'redefine';
+                local *Plugins::SpotOn::Soloist::Control::_emit = sub {
+                    my ($self, $cmd) = @_;
+                    $seen = $cc_mark->($self) if $cmd eq 'change' && !defined $seen;
+                    return $orig->(@_);
+                };
+                $IO::Socket::INET::READ_REPLY = $reply->('live');
+                d50_at($CC_T0, sub { Slim::Networking::Select::deliver(); });
+            }
+            is($seen, $NEXT, "95-14 CC-2: observed.connectContinue already names the successor when the `change` is emitted");
+            is_deeply([ @Slim::Player::Client::EXECUTED ],
+                [ [ 'spottyconnect', 'change', $NEXTID, $PREVID, 'live' ] ],
+                "95-14 CC-2: the wire is still `spottyconnect change <id> <prev> live` and nothing else");
+        }
+
+        # -- CC-3: a gapless change (anchor=popped) is marked the same way ---
+        {
+            my ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:03', anchor => 'popped');
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1, "95-14 CC-3: via=live anchor=popped (gapless) -> 1");
+            like($CC_LINES[0] // '', qr/anchor=popped/, "95-14 CC-3: the INFO line names the anchor");
+        }
+
+        # -- CC-4: a skip's departed and a reply with a reason set no mark ---
+        {
+            my ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:04', via => 'departed', anchor => 'pushed');
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-4: via=departed (a skip's flush) -> 0");
+            ok(!defined $cc_mark->($ctl), "95-14 CC-4: and no mark written");
+            my ($ctl2, $daemon2, $ws2) = $cc_open->('aa:95:14:00:00:44', timeout => 1);
+            is(scalar(grep { $_->[1] eq 'change' && $_->[4] eq 'timeout' } @Slim::Player::Client::EXECUTED), 1,
+                "95-14 CC-4: setup, the cap fired (via=timeout, reason=no_reply)");
+            is($cc_q->($ctl2, $cc_url->($NEXTID)), 0, "95-14 CC-4: a reply with a reason -> 0");
+            ok(!defined $cc_mark->($ctl2), "95-14 CC-4: and no mark written");
+        }
+
+        # -- CC-5: LMS's players stopped -> 0; buffering and paused count as not stopped ---
+        {
+            my $mac = 'aa:95:14:00:00:05';
+            my ($ctl, $daemon, $ws) = $cc_open->($mac);
+            ee_lms($mac, playing => 0, paused => 0, buffering => 0, stopped => 1);
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-5: players stopped -> 0");
+            ee_lms($mac, playing => 0, paused => 0, buffering => 1, stopped => 0);
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1, "95-14 CC-5: players buffering -> 1");
+            ee_lms($mac, playing => 0, paused => 1, buffering => 0, stopped => 0);
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1, "95-14 CC-5: players paused -> 1");
+        }
+
+        # -- CC-6: the time bound is PREFETCH_CONTINUE_S ---
+        {
+            my ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:06');
+            is($CC_BND, 2.5, "95-14 CC-6: PREFETCH_CONTINUE_S is 2.5 s");
+            is($cc_q->($ctl, $cc_url->($NEXTID), $CC_BND - 0.1), 1, "95-14 CC-6: 1 just inside the bound");
+            is($cc_q->($ctl, $cc_url->($NEXTID), $CC_BND + 0.1), 0, "95-14 CC-6: 0 once the bound passed");
+        }
+
+        # -- CC-7: an LMS seek of the marked title (getSeekData's noteSeekIntent) drops the mark ---
+        {
+            my ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:07');
+            is($cc_mark->($ctl), $NEXT, "95-14 CC-7: setup, the successor is marked");
+            d50_at($CC_T0 + 0.3, sub { $ctl->noteSeekIntent($cc_url->($NEXTID), 30000); });
+            ok(!defined $cc_mark->($ctl), "95-14 CC-7: noteSeekIntent drops the mark");
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-7: a seek restart keeps LMS's own threshold (0)");
+        }
+
+        # -- CC-8: a change to a further title drops the mark; its own live reply marks it ---
+        {
+            my $mac = 'aa:95:14:00:00:08';
+            my ($ctl, $daemon, $ws) = $cc_open->($mac);
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1, "95-14 CC-8: setup, the successor is marked");
+            d50_at($CC_T0 + 0.3, sub { $ctl->onEvent($tc->($NEX2)); });
+            ok(!defined $cc_mark->($ctl), "95-14 CC-8: the change to another title drops the mark");
+            is($cc_q->($ctl, $cc_url->($NEXTID), 0.4), 0, "95-14 CC-8: 0 for the title that was left");
+            @CC_LINES = ();
+            $cc_deliver->($ctl);
+            is($cc_mark->($ctl), $NEX2, "95-14 CC-8: after its own via=live reply the new title is marked");
+            is($cc_q->($ctl, $cc_url->($NEX2ID)), 1, "95-14 CC-8: 1 for the new title");
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-8: 0 for the old one");
+        }
+
+        # -- CC-9: shutdown and a closed transport each drop the mark ---
+        for my $c (
+            [ '09', 'shutdown',         sub { my $ctl = shift; $ctl->shutdown; } ],
+            [ '19', 'transport closed', sub { my $ctl = shift; $ctl->onEvent({ type => '_transport', state => 'closed' }); } ],
+        ) {
+            my ($sfx, $what, $do) = @$c;
+            my ($ctl, $daemon, $ws) = $cc_open->("aa:95:14:00:00:$sfx");
+            is($cc_mark->($ctl), $NEXT, "95-14 CC-9: setup ($what), the successor is marked");
+            d50_at($CC_T0 + 0.3, sub { $do->($ctl); });
+            ok(!defined $cc_mark->($ctl), "95-14 CC-9: $what drops the mark");
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-9: 0 after $what");
+        }
+
+        # -- CC-10: the hidden pref soloistEarlyEnd 0 switches SA-1 off ---
+        {
+            my ($ctl, $daemon, $ws);
+            {
+                local $Slim::Utils::Prefs::FAKE_VALUES{soloistEarlyEnd} = 0;
+                ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:0a');
+                ok(!defined $cc_mark->($ctl), "95-14 CC-10: soloistEarlyEnd 0 -> no mark");
+                is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-10: earlyEndContinues 0");
+                is(scalar(@CC_LINES), 0, "95-14 CC-10: and no INFO line");
+            }
+            my ($ctl2, $daemon2, $ws2) = $cc_open->('aa:95:14:00:00:1a');
+            is($cc_q->($ctl2, $cc_url->($NEXTID)), 1, "95-14 CC-10: back at the default the mark works again");
+        }
+
+        # -- CC-11: no answer across modes; the INFO line is in no existing extract-run category ---
+        {
+            my $mac = 'aa:95:14:00:00:0b';
+            my ($ctl, $daemon, $ws) = $cc_open->($mac);
+            is(scalar(@CC_LINES), 1, "95-14 CC-11: setup, the mark wrote exactly one INFO line");
+            my $line = $CC_LINES[0] // '';
+            like($line, qr/^Control: connect change \Q$PREVID\E -> \Q$NEXTID\E: continuation threshold for LMS's stream of the successor \(via=live anchor=drain\) \(\Q$mac\E\)$/,
+                "95-14 CC-11: the INFO line has the planned form");
+            unlike($line, qr/^Control: boundary reply via=/, "95-14 CC-11: it is no `boundary reply via=` line (the two neighbouring categories only, not the whole extract-run table)");
+            unlike($line, qr/^Control: end gap /, "95-14 CC-11: and no `end gap` line");
+            $ctl->mode('browse');
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-11: a leftover connectContinue answers 0 in browse mode");
+
+            my $mac2 = 'aa:95:14:00:00:1b';
+            my ($c2, $d2, $w2) = $connect_ctl->(mac => $mac2);
+            ee_lms($mac2, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            $c2->observed->{earlyEnd}         = { uri => $NEXT };
+            $c2->observed->{prefetchContinue} = { uri => $NEXT, from => $PREV, until => $CC_T0 + 60 };
+            is($cc_q->($c2, $cc_url->($NEXTID)), 0,
+                "95-14 CC-11: a leftover earlyEnd or prefetchContinue answers 0 in connect mode");
+
+            my $mac3 = 'aa:95:14:00:00:2b';
+            my ($c3, $d3, $w3) = $connect_ctl->(mac => $mac3, mode => 'browse');
+            ee_lms($mac3, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            $c3->observed->{prefetchContinue} = { uri => $NEXT, from => $PREV, until => $CC_T0 + 60 };
+            is($cc_q->($c3, $cc_url->($NEXTID)), 1, "95-14 CC-11: the Browse answer (prefetchContinue) is unchanged");
+        }
+
+        # -- CC-12: what a seek does to the mark inside the window ---
+        {
+            # (a) an app seek of the marked title: Control emits its own `seek`, the mark stays
+            my $mac = 'aa:95:14:00:00:0c';
+            my ($ctl, $daemon, $ws) = $cc_open->($mac);
+            @Slim::Player::Client::EXECUTED = ();
+            d50_at($CC_T0 + 0.3, sub {
+                $ctl->onEvent({ type => 'position_sync', position => { position_ms => 30000, timestamp_ms => 30000, speed => 1 } });
+            });
+            is(scalar(grep { $_->[1] eq 'seek' } @Slim::Player::Client::EXECUTED), 1,
+                "95-14 CC-12 a: setup, the app seek of the marked title makes Control emit its own `seek`");
+            is($cc_mark->($ctl), $NEXT, "95-14 CC-12 a: the mark stays as it was");
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1, "95-14 CC-12 a: and the answer stays 1 (an app seek opens no new stream)");
+
+            # (b) LMS's restart at 0 of the marked title (the rew hook): the mark drops
+            my ($cb, $db, $wb) = $cc_open->('aa:95:14:00:00:1c');
+            d50_at($CC_T0 + 0.3, sub { $cb->noteSeekIntent($cc_url->($NEXTID), 0); });
+            is($cc_q->($cb, $cc_url->($NEXTID)), 0, "95-14 CC-12 b: the rew hook (noteSeekIntent, target 0) -> 0");
+
+            # (c) the queued echo behind the change is no restart: the answer stays 1
+            $reset->();
+            my $macc = 'aa:95:14:00:00:2c';
+            my ($cx, $dx, $wx) = $connect_ctl->(mac => $macc);
+            ee_lms($macc, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            $cx->onEvent($tc->($NEXT));
+            $cx->onEvent({ type => 'position_sync', position => { position_ms => 30000, timestamp_ms => 30000, speed => 1 } });
+            is(scalar(@Slim::Player::Client::EXECUTED), 0, "95-14 CC-12 c: setup, the seek echo is queued behind the pending change");
+            $cc_deliver->($cx);
+            my @cmds = map { $_->[1] } @Slim::Player::Client::EXECUTED;
+            is_deeply(\@cmds, [ 'change', 'seek' ], "95-14 CC-12 c: setup, `change` first, the queued `seek` echo right behind it");
+            is($cc_q->($cx, $cc_url->($NEXTID)), 1, "95-14 CC-12 c: the queued seek echo does not switch the mark off");
+        }
+
+        # -- CC-13 (review WR-01): a daemon change that Control swallows (a remembered own leftover at the
+        # head: skip_next, return before _hangTrackChanged) leaves the marked title all the same; the mark
+        # must not outlive it, or the stream LMS opens behind that skip's flush starts at 20 KB ---
+        {
+            my $mac = 'aa:95:14:00:00:0d';
+            my ($ctl, $daemon, $ws) = $cc_open->($mac);
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 1, "95-14 CC-13: setup, the successor is marked");
+            my $luid = 'q9514wr01';
+            $ctl->observed->{ownLeftovers} = { $luid => $NEX2 };
+            $ctl->observed->{queueHead}    = { uid => $luid, uri => $NEX2 };
+            d50_at($CC_T0 + 0.3, sub { $ctl->onEvent($tc->($NEX2)); });
+            is(scalar(grep { $_->[0] eq 'skip_next' } @{ $ws->sent }), 1,
+                "95-14 CC-13: setup, the leftover head is swallowed and answered by one skip_next");
+            ok(!defined $cc_mark->($ctl), "95-14 CC-13: the swallowed change drops the mark of the title the daemon left");
+            is($cc_q->($ctl, $cc_url->($NEXTID), 0.4), 0, "95-14 CC-13: 0 for the title that was left");
+        }
+
+        # -- CC-14 (review WR-02): _emit refuses the `change` when the Connect switch is off for the player;
+        # mark, INFO line and emit must not disagree: no mark, no line, nothing on the wire ---
+        {
+            my $mac = 'aa:95:14:00:00:0e';
+            $reset->();
+            my ($ctl, $daemon, $ws) = $connect_ctl->(mac => $mac);
+            ee_lms($mac, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            @CC_LINES = ();
+            $ctl->onEvent($tc->($NEXT));
+            {
+                local $Slim::Utils::Prefs::FAKE_VALUES{enableSpotifyConnect} = 0;
+                $cc_deliver->($ctl);
+            }
+            is(scalar(grep { $_->[1] eq 'change' } @Slim::Player::Client::EXECUTED), 0,
+                "95-14 CC-14: setup, Connect off for the player: no `change` reaches LMS");
+            ok(!defined $cc_mark->($ctl), "95-14 CC-14: and no mark is written for it");
+            is(scalar(@CC_LINES), 0, "95-14 CC-14: and no INFO line");
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-14: and earlyEndContinues answers 0");
+        }
+
+        # -- CC-15 (review WR-03): a body that carries a reason beside via=live sets no mark (data from another
+        # process; the cap's via=timeout is refused by the via check alone and does not pin the reason guard) ---
+        {
+            my $mac = 'aa:95:14:00:00:0f';
+            $reset->();
+            my ($ctl, $daemon, $ws) = $connect_ctl->(mac => $mac);
+            ee_lms($mac, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            @CC_LINES = ();
+            $ctl->onEvent($tc->($NEXT));
+            my $body = "via=live boundary=75169288 anchor=drain reason=x gen=1\n";
+            $IO::Socket::INET::READ_REPLY = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " . length($body)
+                . "\r\nConnection: close\r\n\r\n$body";
+            my $orig = Plugins::SpotOn::Soloist::Control->can('_connectContinueMark');
+            {
+                no warnings 'redefine';
+                local *Plugins::SpotOn::Soloist::Control::_connectContinueMark = sub {
+                    my $r = $orig->(@_);
+                    push @CC_LINES, $r if defined $r && !ref($r);
+                    return $r;
+                };
+                d50_at($CC_T0, sub { Slim::Networking::Select::deliver(); });
+            }
+            is(scalar(grep { $_->[1] eq 'change' } @Slim::Player::Client::EXECUTED), 1,
+                "95-14 CC-15: setup, the reply was taken and the `change` went out");
+            ok(!defined $cc_mark->($ctl), "95-14 CC-15: via=live with a reason sets no mark");
+            is(scalar(@CC_LINES), 0, "95-14 CC-15: and writes no INFO line");
+            is($cc_q->($ctl, $cc_url->($NEXTID)), 0, "95-14 CC-15: and earlyEndContinues answers 0");
+        }
+
+        # -- CC-16 (review WR-03): connect -> browse without _dropPendingChange (requestTrack, :974 and :1021)
+        # leaves a pending change that can resolve via=live in browse mode: no mark, no line there ---
+        {
+            my $mac = 'aa:95:14:00:00:10';
+            $reset->();
+            my ($ctl, $daemon, $ws) = $connect_ctl->(mac => $mac);
+            ee_lms($mac, playing => 1, paused => 0, buffering => 0, stopped => 0);
+            @CC_LINES = ();
+            $ctl->onEvent($tc->($NEXT));
+            $ctl->mode('browse');
+            $cc_deliver->($ctl);
+            is($ctl->mode, 'browse', "95-14 CC-16: setup, the delivery ran in browse mode");
+            ok(!defined $cc_mark->($ctl), "95-14 CC-16: a via=live reply in browse mode sets no connect mark");
+            is(scalar(@CC_LINES), 0, "95-14 CC-16: and writes no INFO line");
+        }
+    }
 }
 
 # ===== 84.2-01: own-queue set (CAUSE-3 D-04/D-06/D-07, IN-04) =====
@@ -18442,6 +18784,1495 @@ sub rw_run {
     d50_feed($ctl, \@fx, 0, $#fx);
     my @w = grep { /Control: refused title suspected \Q$RW_W\E -> foreign \Q$RW_X\E/ } @Slim::Utils::Log::WARNINGS;
     is(scalar(@w), 1, "93-05 WARN-SUP2: a foreign title Control did not request itself still raises the line (the exclusion is narrow)");
+}
+
+# ============================================================
+# 95-15 SA-2 -- the lead top-up at the Connect end gap (CONN-02, LT-1 .. LT-9).
+# In connect mode the `buffering` frame of the observed title within the near-end bound of its known
+# duration asks the shim for POST /top-up?ff=<ms> (no early end): ff = target - lead, never above what is
+# left of the title. The lead is ALWAYS the player's own output buffer minus what the sink still holds
+# (POLICY_95_15 lead_read=player_buffer_connect, user decision 2026-12-02): never songTime, no marker, no
+# switch; nothing is posted where the player reports no buffer. A read that proves the under-read budget
+# (CONNECT_UNDERREAD_MS) blown is refused as `lead unknown`: the bound target + underread holds only then.
+# Browse keeps exactly its songTime top-up (_earlyEndTopUp), also after an LMS seek and after connect -> idle -> browse.
+# INFOLOG is a constant 0 in this file, so the line is read from what _connectLeadTopUp returns.
+# ============================================================
+{
+    my $LT_ID     = 'ltTitle0000000000000';
+    my $LT_T      = "spotify:track:$LT_ID";
+    my $LT_ID2    = 'ltTitle2000000000000';
+    my $LT_T2     = "spotify:track:$LT_ID2";
+    my $LT_RATE   = 44100 * 8;                      # bytes per second of the player's decoded audio (LMS's own conversion)
+    my $LT_TARGET = 3000;                           # target_ms of TASK0_95_15
+    my $LT_UNDER  = 1500;                           # underread_ms of TASK0_95_15
+    my $LT_POS    = 9195;                           # the end-gap frame: 12195 ms title, 3000 ms left
+    my $LT_REM    = 3000;
+    my $lt_bytes  = sub { return int($_[0] * $LT_RATE / 1000); };
+    my (@LT_LINES, @LT_KEEP);
+    if (my $orig = Plugins::SpotOn::Soloist::Control->can('_connectLeadTopUp')) {
+        no warnings 'redefine';
+        *Plugins::SpotOn::Soloist::Control::_connectLeadTopUp = sub {
+            my $r = $orig->(@_);
+            push @LT_LINES, $r if defined $r;
+            return $r;
+        };
+    }
+    my $lt_session = sub {
+        my ($mac, %o) = @_;
+        my ($ctl, $daemon, $ws) = fresh_control(
+            mac  => $mac,
+            mode => ($o{mode} // 'connect'),
+            observed => {
+                wsConnected => 1, is_active => 1, track => $LT_T, status => 'playing', startEmittedFor => $LT_T,
+                meta => ($o{nometa} ? {} : { $LT_T => { duration => 12.195 }, $LT_T2 => { duration => 12.195 } }),
+                %{ $o{observed} || {} },
+            },
+        );
+        $ctl->pending($o{pending}) if defined $o{pending};
+        push @LT_KEEP, [ $daemon, $ws ];    # Control holds its daemon weakly
+        my $client = Slim::Player::Client::getClient($mac);
+        $client->playingSong(Test::MockSong->new(Test::MockTrack->new($o{playUrl} // "spoton://track:$LT_ID")));
+        $client->{outputBufferFullness} = $o{buffer};
+        return ($ctl, $daemon, $ws, $client);
+    };
+    my $lt_frame = sub {
+        my ($ctl, $pos, %o) = @_;
+        # songTime: undef (unreadable) unless the case gives one. Connect never reads it; it is set to prove that.
+        local $Slim::Player::Source::SONGTIME = $o{songtime};
+        $ctl->onEvent({ type => 'playback_state', status => ($o{status} // 'buffering'), is_active => JSON::PP::true(),
+            item => { uri => ($o{uri} // $LT_T) }, position => { position_ms => $pos, timestamp_ms => 1, speed => 0 } });
+    };
+    my $lt_reset = sub {
+        @IO::Socket::INET::TOP_UP_WRITES   = ();
+        @IO::Socket::INET::NEAR_END_WRITES = ();
+        @IO::Socket::INET::SEEK_KEEP_WRITES = ();
+        @LT_LINES = ();
+    };
+    # One end-gap frame of a fresh connect controller; returns (the ff posted or undef, the line or undef, $ctl).
+    my $lt_run = sub {
+        my ($mac, %o) = @_;
+        $lt_reset->();
+        my ($ctl, $daemon, $ws, $client) = $lt_session->($mac, %o);
+        $ctl->noteSeekIntent("spoton://track:$LT_ID", 5000) if $o{intent};
+        $ctl->observed->{leadUnknownFor} = $LT_T if $o{marker};
+        {
+            # a client without the accessor: take the method out of the stub class for this frame (can() is false then)
+            no strict 'refs';
+            no warnings 'redefine';
+            my $saved = *{'Slim::Player::Client::Recorder::outputBufferFullness'}{CODE};
+            undef *{'Slim::Player::Client::Recorder::outputBufferFullness'} if $o{noaccessor};
+            my $gc = \&Slim::Player::Client::getClient;
+            *Slim::Player::Client::getClient = sub { return undef; } if $o{noclient};
+            eval { $lt_frame->($ctl, ($o{pos} // $LT_POS), songtime => $o{songtime}); 1 } or diag("95-15 lt_run: $@");
+            *Slim::Player::Client::getClient = $gc;
+            *{'Slim::Player::Client::Recorder::outputBufferFullness'} = $saved;
+        }
+        my @w = @IO::Socket::INET::TOP_UP_WRITES;
+        my ($ff) = ($w[0] // '') =~ m{^POST /top-up\?ff=(\d+) HTTP/1\.0\r\n};
+        return ($ff, $LT_LINES[0], $ctl, scalar(@w), scalar(@LT_LINES));
+    };
+    my $lt_like_line = sub {
+        my ($line, $lead, $src, $ff, $outcome, $mac, $name, $rem) = @_;
+        $rem //= $LT_REM;
+        like($line // '', qr/^Control: connect lead top-up \Q$LT_T\E: lead=\Q$lead\E src=\Q$src\E target=$LT_TARGET ff=$ff remaining=$rem -- \Q$outcome\E \(\Q$mac\E\)$/, $name);
+    };
+    # a frame stream that keeps the anchor in step with the position, as the daemon's ticks do (each step below SEEK_THRESHOLD)
+    my $lt_walk = sub {
+        my ($ctl, $uri, @pos) = @_;
+        $lt_frame->($ctl, $_, status => q(playing), uri => $uri) for @pos;
+    };
+
+    # -- LT-1: lead 600 from the player buffer < target 3000 -> one POST ff=2400, one INFO line; songTime plays no part -----
+    {
+        my $mac = 'aa:95:15:00:00:01';
+        my ($ff, $line, $ctl, $n, $nl) = $lt_run->($mac, songtime => 8.595, buffer => $lt_bytes->($LT_REM + 600));
+        is($n, 1, "95-15 LT-1: one POST /top-up");
+        is($ff, 2400, "95-15 LT-1: the player holds 600 ms beyond the sink -> ff = 3000 - 600");
+        $lt_like_line->($line, 600, 'player_buffer', 2400, 'posted', $mac, "95-15 LT-1: the INFO line names lead, src=player_buffer, target, ff and remaining");
+        is(scalar(@IO::Socket::INET::NEAR_END_WRITES), 0, "95-15 LT-1: and no /near-end (no early end in Connect)");
+        # songTime (lead 3195 here, at the target) would give no POST: Connect does not read it
+        my ($ff2, $line2, $ctl2, $n2) = $lt_run->('aa:95:15:00:01:02', songtime => 6.0, buffer => $lt_bytes->($LT_REM + 600));
+        is($ff2, 2400, "95-15 LT-1: a songTime at the target does not hold the top-up back (the buffer is the read)");
+        $lt_like_line->($line2, 600, 'player_buffer', 2400, 'posted', 'aa:95:15:00:01:02', "95-15 LT-1: src=player_buffer with songTime readable");
+    }
+
+    # -- LT-2: lead at or above the target -> no POST, one line -----------------------------------
+    {
+        my $mac = 'aa:95:15:00:00:02';
+        my ($ff, $line, $ctl, $n) = $lt_run->($mac, buffer => $lt_bytes->($LT_REM + $LT_TARGET));
+        is($n, 0, "95-15 LT-2: lead exactly at the target -> no POST");
+        $lt_like_line->($line, 3000, 'player_buffer', 0, 'not posted: lead at target', $mac, "95-15 LT-2: the line ends `not posted: lead at target`");
+        my ($ff2, $line2, $ctl2, $n2) = $lt_run->('aa:95:15:00:00:12', buffer => $lt_bytes->($LT_REM + $LT_TARGET + 195));
+        is($n2, 0, "95-15 LT-2: lead above the target -> no POST");
+        $lt_like_line->($line2, 3195, 'player_buffer', 0, 'not posted: lead at target', 'aa:95:15:00:00:12', "95-15 LT-2: and the line says so");
+    }
+
+    # -- LT-3: ff never above the remaining time of the title ------------------------------------
+    {
+        local $Slim::Utils::Prefs::FAKE_VALUES{soloistConnectLeadMs} = '5000';    # the CLI sets a string
+        my $mac = 'aa:95:15:00:00:03';
+        my ($ff, $line) = $lt_run->($mac, buffer => $lt_bytes->($LT_REM + 100));
+        is($ff, $LT_REM, "95-15 LT-3: lead 100 ms, target 5000 -> ff capped at the remaining 3000 ms");
+        like($line // '', qr/ target=5000 ff=3000 remaining=3000 -- posted /, "95-15 LT-3: the line carries the pref target and the capped ff");
+    }
+
+    # -- LT-4: the read is the player buffer on every route (POLICY_95_15) ----------------------------
+    {
+        # (a) a full buffer: remaining + target + 500 ms worth of bytes -> lead at target, no POST
+        # (b) remaining + 1000 ms worth -> lead 1000, ff = target - 1000, src=player_buffer
+        # (c) 500 ms short of the remaining time -> lead floors at 0, ff = min(target, remaining); exactly
+        #     CONNECT_UNDERREAD_MS short is still inside the bound
+        # (c2) more than CONNECT_UNDERREAD_MS short: the buffer cannot show the lead (the under-read budget of the bound
+        #     target + underread is blown), nothing is posted, `lead unknown`, src=player_buffer (WR-03)
+        # (d) no report -> nothing posted, `lead unknown`, src=none
+        # songTime would read 600 here and give ff 2400 in (a): it must not be used. The routes differ only in what Control
+        # was told before the frame (nothing, an LMS seek, a stale marker): none of them changes the read.
+        for my $via ('plain', 'intent', 'marker') {
+            my $k = $via;
+            my $tag = { plain => '04', intent => '14', marker => '24' }->{$via};
+            my $m = sub { return sprintf('aa:95:15:00:%s:%02x', $tag, $_[0]); };
+            my ($ff, $line, $ctl, $n) = $lt_run->($m->(1), $k => 1, songtime => 8.595, buffer => $lt_bytes->($LT_REM + $LT_TARGET + 500));
+            is($n, 0, "95-15 LT-4a ($via): a full player buffer -> no POST");
+            $lt_like_line->($line, 3500, 'player_buffer', 0, 'not posted: lead at target', $m->(1), "95-15 LT-4a ($via): lead at target, src=player_buffer");
+            ($ff, $line, $ctl, $n) = $lt_run->($m->(2), $k => 1, songtime => 8.595, buffer => $lt_bytes->($LT_REM + 1000));
+            is($ff, $LT_TARGET - 1000, "95-15 LT-4b ($via): lead 1000 -> ff = target - 1000");
+            $lt_like_line->($line, 1000, 'player_buffer', 2000, 'posted', $m->(2), "95-15 LT-4b ($via): src=player_buffer in the line");
+            ($ff, $line, $ctl, $n) = $lt_run->($m->(3), $k => 1, songtime => 8.595, buffer => $lt_bytes->($LT_REM - 500));
+            is($ff, $LT_REM, "95-15 LT-4c ($via): fewer bytes than the remaining time -> lead 0, ff = min(target, remaining)");
+            $lt_like_line->($line, 0, 'player_buffer', 3000, 'posted', $m->(3), "95-15 LT-4c ($via): lead 0 from the buffer");
+            ($ff, $line, $ctl, $n) = $lt_run->($m->(9), $k => 1, songtime => 8.595, buffer => $lt_bytes->($LT_REM - $LT_UNDER));
+            is($ff, $LT_REM, "95-15 LT-4c ($via): exactly the under-read budget short is still inside the bound -> posted");
+            ($ff, $line, $ctl, $n) = $lt_run->($m->(10), $k => 1, songtime => 8.595, buffer => $lt_bytes->($LT_REM - $LT_UNDER - 500));
+            is($n, 0, "95-15 LT-4c2 ($via): more than the under-read budget short -> no POST (the bound cannot be kept)");
+            $lt_like_line->($line, 'unknown', 'player_buffer', 0, 'not posted: lead unknown', $m->(10), "95-15 LT-4c2 ($via): `lead unknown`, src=player_buffer");
+            my $i = 4;
+            for my $case ([ undef, 'undef' ], [ 0, '0' ]) {
+                ($ff, $line, $ctl, $n) = $lt_run->($m->($i), $k => 1, songtime => 8.595, buffer => $case->[0]);
+                is($n, 0, "95-15 LT-4d ($via): no report ($case->[1]) -> no POST");
+                $lt_like_line->($line, 'unknown', 'none', 0, 'not posted: lead unknown', $m->($i), "95-15 LT-4d ($via): `lead unknown`, src=none ($case->[1])");
+                $i++;
+            }
+            ($ff, $line, $ctl, $n) = $lt_run->($m->($i), $k => 1, songtime => 8.595, buffer => $lt_bytes->($LT_REM + 1000), noaccessor => 1);
+            is($n, 0, "95-15 LT-4d ($via): a client without the accessor -> no POST");
+            $lt_like_line->($line, 'unknown', 'none', 0, 'not posted: lead unknown', $m->($i), "95-15 LT-4d ($via): and the line says unknown");
+        }
+        # the Connect app seek sets no marker (the lead is never read from songTime) but drops the title end's latch
+        $lt_reset->();
+        my ($ctl) = $lt_session->('aa:95:15:00:00:34', buffer => $lt_bytes->($LT_REM + 1000));
+        my $t0 = Time::HiRes::time();
+        $ctl->observed->{anchor} = { uri => $LT_T, position_ms => 10000, timestamp_ms => 1, speed => 1, seen_at => $t0, seen_hr => $t0 };
+        $ctl->observed->{connectLeadFor} = $LT_T;
+        $ctl->_detectSeek(60000, $t0, 0);
+        ok(!defined $ctl->observed->{leadUnknownFor}, "95-15 LT-4e: the forwarded Connect app seek marks nothing (CR-01: no marker in connect)");
+        ok(!defined $ctl->observed->{connectLeadFor}, "95-15 LT-4e: and opens a new end gap for the title");
+    }
+
+    # -- LT-5: nothing posted and nothing logged ---------------------------------------------------
+    {
+        my $lt_none = sub {
+            my ($what, $ff, $line, $ctl, $n, $nl) = @_;
+            is($n, 0, "95-15 LT-5 ($what): no POST");
+            is($nl, 0, "95-15 LT-5 ($what): and no line");
+        };
+        # each of these would post ff=3000 (lead 0 from a buffer that holds only the sink) if its guard were missing
+        my %ok = (songtime => undef, buffer => $lt_bytes->($LT_REM));
+        {
+            $lt_reset->();
+            my ($ctl) = $lt_session->('aa:95:15:00:05:01', %ok);
+            $lt_frame->($ctl, 2000);
+            $lt_none->('a reposition in the middle of the title', undef, undef, $ctl, scalar(@IO::Socket::INET::TOP_UP_WRITES), scalar(@LT_LINES));
+        }
+        $lt_none->('unknown duration', $lt_run->('aa:95:15:00:05:02', %ok, nometa => 1));
+        $lt_none->('browse mode', $lt_run->('aa:95:15:00:05:03', %ok, mode => 'browse'));
+        {
+            local $Slim::Utils::Prefs::FAKE_VALUES{soloistConnectLeadMs} = 0;
+            $lt_none->('soloistConnectLeadMs 0', $lt_run->('aa:95:15:00:05:04', %ok));
+        }
+        {
+            local $Slim::Utils::Prefs::FAKE_VALUES{soloistEarlyEnd} = 0;
+            $lt_none->('soloistEarlyEnd 0', $lt_run->('aa:95:15:00:05:05', %ok));
+        }
+        $lt_none->('no client', $lt_run->('aa:95:15:00:05:06', %ok, noclient => 1));
+        $lt_none->('another title playing in LMS', $lt_run->('aa:95:15:00:05:07', %ok, playUrl => 'spoton://track:ltOtherTitle0000000'));
+        {
+            $lt_reset->();
+            my ($ctl) = $lt_session->('aa:95:15:00:05:08', %ok);
+            $lt_frame->($ctl, $LT_POS, status => 'playing');
+            $lt_none->('a playing frame', undef, undef, $ctl, scalar(@IO::Socket::INET::TOP_UP_WRITES), scalar(@LT_LINES));
+        }
+        # WR-04: a reposition that lands inside the near-end bound is no title end. The anchor of the same title is at 2 s and in
+        # step with the clock; the frame reports 9.2 s: a jump of 7 s, which _detectSeek reads as an app seek.
+        {
+            my $t = Time::HiRes::time();
+            $lt_reset->();
+            my ($ctl) = $lt_session->('aa:95:15:00:05:09', %ok,
+                observed => { anchor => { uri => $LT_T, position_ms => 2000, timestamp_ms => 1, speed => 1, seen_at => $t, seen_hr => $t } });
+            $lt_frame->($ctl, $LT_POS);
+            $lt_none->('WR-04 a jump into the near-end bound', undef, undef, $ctl, scalar(@IO::Socket::INET::TOP_UP_WRITES), scalar(@LT_LINES));
+            ok(!defined $ctl->observed->{connectLeadFor}, "95-15 LT-5 (WR-04 a jump into the near-end bound): and no decision is taken for it");
+        }
+        # WR-04: own commands in flight (a pending play or seek, a pending title change) are no title end either
+        for my $own ([ 'a pending own seek', pending => { cmd => 'seek' } ],
+                     [ 'a pending own play', pending => { cmd => 'play' } ],
+                     [ 'a pending title change', observed => { pendingChange => { uri => $LT_T2 } } ]) {
+            my ($what, @opt) = @$own;
+            $lt_reset->();
+            my ($ctl) = $lt_session->('aa:95:15:00:05:' . sprintf('%02x', 16 + scalar(@LT_KEEP)), %ok, @opt);
+            my $r = eval { $ctl->_connectLeadTopUp($LT_T, $LT_POS) };
+            $lt_none->("WR-04 $what", undef, undef, $ctl, scalar(@IO::Socket::INET::TOP_UP_WRITES), scalar(@LT_LINES));
+            ok(!defined $r, "95-15 LT-5 (WR-04 $what): nothing decided");
+        }
+        # and the guards do not over-fire: an anchor in step with the position leaves the end-gap frame a title end
+        {
+            my $t = Time::HiRes::time();
+            $lt_reset->();
+            my ($ctl) = $lt_session->('aa:95:15:00:05:0a', %ok,
+                observed => { anchor => { uri => $LT_T, position_ms => $LT_POS - 1000, timestamp_ms => 1, speed => 1, seen_at => $t - 1.0, seen_hr => $t - 1.0 } });
+            $lt_frame->($ctl, $LT_POS);
+            is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95-15 LT-5 (WR-04 control): an anchor in step with the frame still tops up at the end gap");
+        }
+    }
+
+    # -- LT-6: at most one decision and one line per title end; the next title gets its own -------
+    {
+        $lt_reset->();
+        my ($ctl) = $lt_session->('aa:95:15:00:00:06', buffer => $lt_bytes->($LT_REM));
+        $lt_frame->($ctl, $LT_POS);
+        $lt_frame->($ctl, $LT_POS + 105);
+        is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95-15 LT-6: a second buffering frame of the same title end posts nothing more");
+        is(scalar(@LT_LINES), 1, "95-15 LT-6: and logs nothing more");
+        # a decision that did not post (lead at target) counts as well
+        $lt_reset->();
+        my ($ctl2) = $lt_session->('aa:95:15:00:06:02', buffer => $lt_bytes->($LT_REM + $LT_TARGET + 500));
+        $lt_frame->($ctl2, $LT_POS);
+        $lt_frame->($ctl2, $LT_POS + 105);
+        is(scalar(@LT_LINES), 1, "95-15 LT-6: a `not posted` decision is one decision too (one line for two frames)");
+        # the next title end, driven through the frames of a real title change (CR-01 / IN-02): A's end, B's first frame
+        # (0, buffering), B's end. The player buffer is the read for B as it was for A.
+        $lt_reset->();
+        my ($ctl3, $d3, $w3, $cl3) = $lt_session->('aa:95:15:00:06:03', buffer => $lt_bytes->($LT_REM + 600));
+        $lt_frame->($ctl3, $LT_POS, songtime => 8.595);
+        delete $ctl3->observed->{anchor};    # no anchor (a transport gap): only the title change itself can drop the latch
+        $lt_frame->($ctl3, 0, uri => $LT_T2);
+        ok(!defined $ctl3->observed->{connectLeadFor}, "95-15 LT-6 (IN-02): the latch of A goes where the observed title changes");
+        ok(!defined $ctl3->observed->{leadUnknownFor}, "95-15 LT-6 (CR-01): the title change marks nothing");
+        $lt_walk->($ctl3, $LT_T2, 2500, 5000, 7500, 9000);
+        $cl3->playingSong(Test::MockSong->new(Test::MockTrack->new("spoton://track:$LT_ID2")));
+        $lt_frame->($ctl3, $LT_POS, uri => $LT_T2, songtime => 8.595);
+        is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 2, "95-15 LT-6: the next title end gets its own top-up");
+        is(scalar(@LT_LINES), 2, "95-15 LT-6: and its own line");
+        like($LT_LINES[1] // '', qr/^Control: connect lead top-up \Q$LT_T2\E: lead=600 src=player_buffer /, "95-15 LT-6 (CR-01): the second title of a session reads src=player_buffer too");
+        # the same title again after another one in between: its second end is a decision of its own (IN-02)
+        $lt_reset->();
+        my ($ctl4, $d4, $w4, $cl4) = $lt_session->('aa:95:15:00:06:04', buffer => $lt_bytes->($LT_REM));
+        $lt_frame->($ctl4, $LT_POS);
+        delete $ctl4->observed->{anchor};
+        $lt_frame->($ctl4, 0, uri => $LT_T2);
+        $lt_frame->($ctl4, 0, status => 'playing');
+        $lt_walk->($ctl4, $LT_T, 2500, 5000, 7500, 9000);
+        $lt_frame->($ctl4, $LT_POS);
+        is(scalar(@LT_LINES), 2, "95-15 LT-6 (IN-02): A, B, A again: the second end of A is its own decision");
+        # WR-05 (1): an LMS seek (noteSeekIntent) in the title opens a new end gap
+        $lt_reset->();
+        my ($ctl5) = $lt_session->('aa:95:15:00:06:05', buffer => $lt_bytes->($LT_REM));
+        $lt_frame->($ctl5, $LT_POS);
+        $ctl5->noteSeekIntent("spoton://track:$LT_ID", 5000);
+        $lt_frame->($ctl5, $LT_POS);
+        is(scalar(@LT_LINES), 2, "95-15 LT-6 (WR-05): end gap, an LMS seek, end gap again on the same title: two decisions");
+        # WR-05 (2): a buffering frame of the same title outside the end gap (a replay: 200 ms back, no jump for _detectSeek,
+        # which would drop the latch on its own) drops the latch
+        # (95.1-01 review WR-03: the frames of this case lie 5895 ms before the end, above the default sink depth plus CONNECT_LEAD_STALL_MS;
+        # the latch is what is pinned here, so the sink depth of the environment is 5000 for this case: LT_EDIT_95_1 reason=geometry)
+        $lt_reset->();
+        my ($ctl6) = $lt_session->('aa:95:15:00:06:06', buffer => $lt_bytes->(12195 - 6300));
+        {
+            local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = '5000';
+            $lt_frame->($ctl6, 6300);
+            $lt_frame->($ctl6, 6100);
+            $lt_frame->($ctl6, 6300);
+        }
+        is(scalar(@LT_LINES), 2, "95-15 LT-6 (WR-05): end gap, a frame outside it, end gap again: two decisions");
+        # WR-05 (3): a failed post is `post failed`, counts as the one decision and is not retried at the next frame
+        $lt_reset->();
+        my ($ctl7) = $lt_session->('aa:95:15:00:06:07', buffer => $lt_bytes->($LT_REM));
+        {
+            local $IO::Socket::INET::FAIL = 1;
+            $lt_frame->($ctl7, $LT_POS);
+            $lt_frame->($ctl7, $LT_POS + 105);
+        }
+        is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 0, "95-15 LT-6 (WR-05): a failed connect writes nothing");
+        is(scalar(@LT_LINES), 1, "95-15 LT-6 (WR-05): and is one decision, not retried at the next frame");
+        $lt_like_line->($LT_LINES[0], 0, 'player_buffer', 3000, 'post failed', 'aa:95:15:00:06:07', "95-15 LT-6 (WR-05): the line ends `post failed`");
+    }
+
+    # -- LT-7: the seek keep and its post are unchanged; no /near-end in connect --------------------
+    {
+        $lt_reset->();
+        my ($ctl) = $lt_session->('aa:95:15:00:00:07', buffer => $lt_bytes->($LT_REM),
+            observed => { anchor => { uri => $LT_T, position_ms => 2000, timestamp_ms => 1, speed => 1, seen_at => time(), seen_hr => Time::HiRes::time() } });
+        $lt_frame->($ctl, 2000);
+        is(scalar(@IO::Socket::INET::SEEK_KEEP_WRITES), 1, "95-15 LT-7: a reposition in the middle of the title still posts its one seek keep");
+        like($IO::Socket::INET::SEEK_KEEP_WRITES[0] // '', qr{^POST /seek-keep HTTP/1\.0\r\n}, "95-15 LT-7: the bare loopback POST as before");
+        is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 0, "95-15 LT-7: and no top-up for it");
+        is(scalar(@IO::Socket::INET::NEAR_END_WRITES), 0, "95-15 LT-7: and no /near-end");
+        $lt_reset->();
+        my ($ctl2) = $lt_session->('aa:95:15:00:07:02', buffer => $lt_bytes->($LT_REM),
+            observed => { queueHead => { uri => $LT_T2 }, queuedByUs => { $LT_T2 => 1 } });
+        $lt_frame->($ctl2, $LT_POS);
+        is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95-15 LT-7: the end-gap frame posts the top-up");
+        is(scalar(@IO::Socket::INET::NEAR_END_WRITES), 0, "95-15 LT-7: even with a queued successor no /near-end is posted in connect mode");
+    }
+
+    # -- LT-8: Browse unchanged: no marker from noteSeekIntent in either mode, no leak through idle ----------
+    {
+        is(eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_MS() }, $LT_TARGET, "95-15 LT-8: CONNECT_LEAD_MS equals target_ms of TASK0_95_15");
+        is(eval { Plugins::SpotOn::Soloist::Control::CONNECT_UNDERREAD_MS() }, $LT_UNDER, "95-15 LT-8: CONNECT_UNDERREAD_MS equals underread_ms of TASK0_95_15");
+        is(Plugins::SpotOn::Soloist::Control::EARLY_END_LEAD_MS(), 2500, "95-15 LT-8: EARLY_END_LEAD_MS is still 2500 (Browse)");
+        # Browse: the EE top-up of the title is read once without and once after noteSeekIntent for it
+        for my $target (undef, 0) {
+            local $Slim::Utils::Prefs::FAKE_VALUES{soloistEarlyEndLeadMs} = $target if defined $target;
+            my $tag = defined $target ? 'target 0' : 'target 2500';
+            my ($ctl) = ee_session_lead('aa:95:15:00:08:' . (defined $target ? '02' : '01'), 8.595);
+            (my $id = $D50_HM) =~ s/^spotify:track://;
+            my @before = do { local $Slim::Player::Source::SONGTIME = 8.595; $ctl->_earlyEndTopUp($D50_HM, 9195, 3000) };
+            $ctl->noteSeekIntent("spoton://track:$id", 5000);
+            my @after  = do { local $Slim::Player::Source::SONGTIME = 8.595; $ctl->_earlyEndTopUp($D50_HM, 9195, 3000) };
+            ok(!defined $ctl->observed->{leadUnknownFor}, "95-15 LT-8 browse ($tag): noteSeekIntent sets no marker");
+            is_deeply(\@after, \@before, "95-15 LT-8 browse ($tag): the pair (ff, lead) is the same after the seek intent");
+            ok(defined $target ? ($before[0] == 0) : ($before[0] > 0), "95-15 LT-8 browse ($tag): and it is the pair of the top-up (ff above 0 only with the target)");
+            ee_done($ctl);
+        }
+        # Connect: no marker either; the next end-gap frame reads the player buffer and is a new decision
+        {
+            $lt_reset->();
+            my ($ctl) = $lt_session->('aa:95:15:00:08:03', buffer => $lt_bytes->($LT_REM + 1000));
+            $ctl->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            ok(!defined $ctl->observed->{leadUnknownFor}, "95-15 LT-8 connect: noteSeekIntent marks nothing (CR-01)");
+            $lt_frame->($ctl, $LT_POS, songtime => 8.595);
+            like($LT_LINES[0] // '', qr/ lead=1000 src=player_buffer /, "95-15 LT-8 connect: the next end-gap frame reads src=player_buffer");
+        }
+        # the dormant-session handover to browse carries no marker (there is none to carry)
+        {
+            my ($ctl) = $lt_session->('aa:95:15:00:08:04', observed => { status => 'paused' });
+            $ctl->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            $ctl->requestTrack($LT_T, 0, { source => 'getNextTrack' });
+            is($ctl->mode, 'browse', "95-15 LT-8 handover: LMS's play of the dormant title hands over to browse");
+            ok(!defined $ctl->observed->{leadUnknownFor}, "95-15 LT-8 handover: and the marker does not leak into browse");
+            my ($ctl2) = $lt_session->('aa:95:15:00:08:05');
+            $ctl2->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            $ctl2->requestTrack($LT_T2, 0, { source => 'getNextTrack' });
+            is($ctl2->mode, 'browse', "95-15 LT-8 handover: a different title taken over by LMS is browse");
+            ok(!defined $ctl2->observed->{leadUnknownFor}, "95-15 LT-8 handover: and carries no marker either");
+        }
+        # WR-02: connect -> idle (leaveConnect) -> browse: the Browse title end keeps its songTime top-up
+        {
+            my ($ctl) = $lt_session->('aa:95:15:00:08:06', buffer => $lt_bytes->($LT_REM));
+            $ctl->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            $lt_frame->($ctl, $LT_POS, songtime => 8.595);
+            eval { $ctl->leaveConnect('95-15 LT-8'); 1 } or diag("95-15 LT-8 leaveConnect: $@");
+            is($ctl->mode, 'idle', "95-15 LT-8 idle route: leaveConnect leaves the controller idle");
+            eval { $ctl->requestTrack($LT_T, 0, { source => 'getNextTrack' }); 1 } or diag("95-15 LT-8 requestTrack: $@");
+            is($ctl->mode, 'browse', "95-15 LT-8 idle route: the next play of the title is browse");
+            my @pair = do { local $Slim::Player::Source::SONGTIME = 8.595; $ctl->_earlyEndTopUp($LT_T, $LT_POS, 3000) };
+            is_deeply(\@pair, [ 1900, 600 ], "95-15 LT-8 idle route: Browse reads songTime for it (ff 1900, lead 600) as on the 95-14 tree");
+        }
+    }
+
+    # -- LT-9: Connect never reads songTime: unreadable, negative, known - the same player-buffer read ------
+    {
+        my @reads = (
+            [ 'unreadable undef',      undef ],
+            [ 'unreadable non-number', 'abc' ],
+            [ 'negative lead',         ($LT_POS + 300) / 1000 ],
+            [ 'known lead 600',        8.595 ],
+            [ 'known lead 3195',       6.0 ],
+        );
+        my $i = 0;
+        for my $r (@reads) {
+            my ($what, $st) = @$r;
+            my $m = sub { return sprintf('aa:95:15:00:09:%02x', $i * 8 + $_[0]); };
+            my ($ff, $line, $ctl, $n) = $lt_run->($m->(1), songtime => $st, buffer => $lt_bytes->($LT_REM + $LT_TARGET + 500));
+            is($n, 0, "95-15 LT-9a ($what): a full player buffer -> no POST");
+            $lt_like_line->($line, 3500, 'player_buffer', 0, 'not posted: lead at target', $m->(1), "95-15 LT-9a ($what): as LT-4a");
+            ($ff, $line, $ctl, $n) = $lt_run->($m->(2), songtime => $st, buffer => $lt_bytes->($LT_REM + 1000));
+            is($ff, $LT_TARGET - 1000, "95-15 LT-9b ($what): lead 1000 -> ff = target - 1000");
+            $lt_like_line->($line, 1000, 'player_buffer', 2000, 'posted', $m->(2), "95-15 LT-9b ($what): as LT-4b");
+            ($ff, $line, $ctl, $n) = $lt_run->($m->(3), songtime => $st, buffer => undef);
+            is($n, 0, "95-15 LT-9d ($what): no report -> no POST");
+            $lt_like_line->($line, 'unknown', 'none', 0, 'not posted: lead unknown', $m->(3), "95-15 LT-9d ($what): as LT-4d");
+            $i++;
+        }
+    }
+
+    # -- WR-07 (pinned under LT-6, the plan gate wants LT ids 1..9): a title end with no time left is its own outcome, with the lead of the player buffer ------
+    {
+        my $mac = 'aa:95:15:00:0a:01';
+        my ($ff, $line, $ctl, $n) = $lt_run->($mac, pos => 12400, buffer => $lt_bytes->(1500));
+        is($n, 0, "95-15 LT-6 (WR-07): a frame at the end of the title (remaining 0) with a lead below the target -> no POST");
+        $lt_like_line->($line, 1500, 'player_buffer', 0, 'not posted: no time left', $mac, "95-15 LT-6 (WR-07): the line ends `not posted: no time left`", 0);
+    }
+    # ============================================================
+    # 95.1-01 (CONN-02, WR-03) -- the report check and the budget mode per lead generation of the Connect lead top-up (LB-1 .. LB-22).
+    # A generation is the span between two LMS stream restarts of one player (noteSeekIntent, or requestTrack from getNextTrack with
+    # LMS's players stopped). In report mode the read decides exactly as in the tree accepted in 95-16 (LT-1 .. LT-9 above keep
+    # pinning that); a generation whose reads leave more than CONNECT_UNDERREAD_MS of applied top-up unshown changes to budget
+    # mode, where the top-up is limited to B = target + CONNECT_UNDERREAD_MS - CONNECT_LEAD_BASELINE_MS (3000 ms at the defaults)
+    # minus the unshown top-up minus what the read has risen since the generation's first read. A read that shows a top-up posted
+    # in budget mode (since above 200 ms, rise at least half of it) takes the generation back. The player model of each test gives
+    # one floored read per title end and answers the post with `applied=<ms> asked=<ms>` unless the test says otherwise.
+    # ============================================================
+    {
+        my @LB_RESETS;
+        if (my $orig = Plugins::SpotOn::Soloist::Control->can('_connectLeadBudgetReset')) {
+            no warnings 'redefine';
+            *Plugins::SpotOn::Soloist::Control::_connectLeadBudgetReset = sub {
+                my $r = $orig->(@_);
+                push @LB_RESETS, $r if defined $r;
+                return $r;
+            };
+        }
+        my $lb_n = 0;
+        my $lb_case = sub {
+            my ($id, $code) = @_;
+            my $ok = eval { $code->(); 1 };
+            fail("95.1 $id: the case died: " . ($@ // '?')) unless $ok;
+        };
+        my $lb_reply = sub {
+            my ($body) = @_;
+            $body .= "\n";
+            return "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " . length($body)
+                . "\r\nConnection: close\r\n\r\n$body";
+        };
+        my $lb_new = sub {
+            my (%o) = @_;
+            $lb_n++;
+            my $mac = sprintf('aa:95:01:%02x:%02x:%02x', int($lb_n / 65536) % 256, int($lb_n / 256) % 256, $lb_n % 256);
+            my ($ctl, $daemon, $ws, $client) = $lt_session->($mac, buffer => 0, %o);
+            return { ctl => $ctl, mac => $mac, client => $client, daemon => $daemon };
+        };
+        my $lb_state = sub { return eval { $_[0]->_connectLeadGen('peek') }; };
+        my $S = sub { my ($ctl, $k) = @_; my $st = $lb_state->($ctl); return $st ? $st->{$k} : undef; };
+        my $lb_line = sub {
+            my ($mac, $lead, $ff, $rem, $word) = @_;
+            return "Control: connect lead top-up $LT_T: lead=$lead src=player_buffer target=3000 ff=$ff remaining=$rem -- $word ($mac)";
+        };
+        my $lb_on   = sub { my ($mac, $short, $open, $budget, $ends) = @_;
+            return "Control: connect lead top-up $LT_T: budget mode on reason=short_read short=$short open=$open budget=$budget ends=$ends player=$mac"; };
+        my $lb_back = sub { my ($mac, $rise, $topup, $ends) = @_;
+            return "Control: connect lead top-up $LT_T: report mode back reason=shown rise=$rise topup=$topup ends=$ends player=$mac"; };
+        my $lb_gone = sub { my ($mac, $reason, $mode, $ends, $spent) = @_;
+            return "Control: connect lead top-up $LT_T: lead generation ended reason=$reason mode=$mode ends=$ends spent=$spent player=$mac"; };
+        # One title end of the player model: $read is the floored lead the line prints, raw (default: the read) what the buffer shows
+        # minus the remaining time, remaining the time left of the title, noreport = the player reports no buffer, noreply = the
+        # shim's reply is not delivered (the cap timers of the post are returned in cap), applied = what the shim reports as applied
+        # (default: the asked ff), reply = the whole reply body.
+        my $lb_end = sub {
+            my ($t, $read, %o) = @_;
+            my $ctl = $t->{ctl};
+            @IO::Socket::INET::TOP_UP_WRITES = ();
+            @Slim::Networking::Select::READS = ();
+            @LT_LINES = ();
+            delete $ctl->observed->{connectLeadFor};
+            my $raw = defined $o{raw} ? $o{raw} : $read;
+            my $rem = defined $o{remaining} ? $o{remaining} : $LT_REM;
+            $t->{client}->{outputBufferFullness} = $o{noreport} ? undef : $lt_bytes->($rem + $raw);
+            my %pre = map { ($_ + 0) => 1 } @Slim::Utils::Timers::TIMERS;
+            my $line = eval { $ctl->_connectLeadTopUp($LT_T, 12195 - $rem) };
+            my %r = (line => $line, died => ($@ // ''), writes => [ @IO::Socket::INET::TOP_UP_WRITES ]);
+            ($r{ff}) = ($r{writes}[0] // '') =~ m{^POST /top-up\?ff=(\d+) HTTP/1\.0\r\n};
+            ($r{word}) = ($line // '') =~ / -- (.+) \(\Q$t->{mac}\E\)$/;
+            ($r{lff})  = ($line // '') =~ / ff=(\d+) /;
+            my $st = $lb_state->($ctl);
+            $r{state} = [ @{ ($st && $st->{lines}) || [] } ];
+            $r{cap}   = [ grep { !$pre{ $_ + 0 } && $_->[0] == $ctl } @Slim::Utils::Timers::TIMERS ];
+            if (defined $r{ff} && !$o{noreply}) {
+                my $applied = defined $o{applied} ? $o{applied} : $r{ff};
+                $IO::Socket::INET::READ_REPLY = $lb_reply->(defined $o{reply} ? $o{reply} : "applied=$applied asked=$r{ff}");
+                Slim::Networking::Select::deliver();
+                $IO::Socket::INET::READ_REPLY = undef;
+            }
+            $r{short} = $S->($ctl, 'short');
+            return \%r;
+        };
+        my $lb_fire_cap = sub {
+            my ($r) = @_;
+            my @cap = @{ $r->{cap} || [] };
+            my %c = map { ($_ + 0) => 1 } @cap;
+            @Slim::Utils::Timers::TIMERS = grep { !$c{ $_ + 0 } } @Slim::Utils::Timers::TIMERS;
+            $_->[2]->($_->[0], @{$_}[3 .. $#$_]) for @cap;
+            return scalar(@cap);
+        };
+        my $lb_flat = sub {
+            my ($read, $ends, %o) = @_;
+            my $t = $lb_new->();
+            my @r = map { $lb_end->($t, $read, %o) } 1 .. $ends;
+            return ($t, \@r);
+        };
+        my $lb_snap = sub { my ($ctl) = @_; return join('|', map { $S->($ctl, $_) // 'u' } qw(mode short open first last since applied gen ends)); };
+        my $lb_first_state = sub { my ($r) = @_; for my $i (0 .. $#$r) { return $i if @{ $r->[$i]{state} }; } return -1; };
+        my $lb_sum = sub { my $s = 0; for my $r (@{ $_[0] }) { $s += $r->{ff} // 0; } return $s; };
+
+        # -- LB-1: the constants and the budget formula --------------------------------------------------------------------
+        $lb_case->('LB-1', sub {
+            is(eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_BASELINE_MS() }, 1500, "95.1 LB-1: CONNECT_LEAD_BASELINE_MS is 1500");
+            ok((eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_BASELINE_MS() } // 9e9) <= Plugins::SpotOn::Soloist::Control::CONNECT_UNDERREAD_MS(),
+                "95.1 LB-1: and not above CONNECT_UNDERREAD_MS (B is at least the target)");
+            is(eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_LOSS_MS() }, 100, "95.1 LB-1: CONNECT_LEAD_LOSS_MS is 100");
+            my $t = $lb_new->();
+            is(eval { $t->{ctl}->_connectLeadBudget(3000) }, 3000, "95.1 LB-1: the budget is 3000 at the defaults (target + underread - baseline)");
+            is(eval { $t->{ctl}->_connectLeadBudget(5000) }, 5000, "95.1 LB-1: and 5000 for a target of 5000");
+            my $low = 1;
+            for my $tg (1, 100, 1500, 3000, 10000) { my $b = eval { $t->{ctl}->_connectLeadBudget($tg) }; $low = 0 unless defined $b && $b >= $tg; }
+            ok($low, "95.1 LB-1: B is at least the target for every target (the first title end of a generation is never cut)");
+            # the pref soloistConnectLeadMs: the line and the state line carry it
+            local $Slim::Utils::Prefs::FAKE_VALUES{soloistConnectLeadMs} = '5000';
+            my $t5 = $lb_new->();
+            my $r1 = $lb_end->($t5, 1000);
+            my $r2 = $lb_end->($t5, 1000);
+            like($r2->{state}[0] // '', qr/ budget=5000 ends=2 player=/, "95.1 LB-1: with the pref at 5000 the budget in the state line is 5000");
+            like($r1->{line} // '', qr/ target=5000 ff=3000 remaining=3000 -- posted /, "95.1 LB-1: and the first title end is posted as before (ff capped by the remaining time)");
+        });
+
+        # -- LB-2: blind spot 1, a report flat at 1000 ----------------------------------------------------------------------
+        $lb_case->('LB-2', sub {
+            my $t = $lb_new->();
+            my @r = map { $lb_end->($t, 1000) } 1 .. 6;
+            my $m = $t->{mac};
+            is($r[0]{line}, $lb_line->($m, 1000, 2000, 3000, 'posted'), "95.1 LB-2: the first title end posts 2000 as `posted` (report mode)");
+            is_deeply($r[0]{state}, [], "95.1 LB-2: and writes no state line");
+            is_deeply($r[1]{state}, [ $lb_on->($m, 1900, 2000, 3000, 2) ], "95.1 LB-2: the second title end writes `budget mode on reason=short_read short=1900 open=2000 budget=3000`");
+            is($r[1]{line}, $lb_line->($m, 1000, 1000, 3000, 'posted: budget'), "95.1 LB-2: and posts the 1000 the budget still has as `posted: budget`");
+            for my $i (2 .. 5) {
+                is($r[$i]{line}, $lb_line->($m, 1000, 0, 3000, 'not posted: budget'), "95.1 LB-2: title end " . ($i + 1) . " is `not posted: budget` with ff=0");
+                is(scalar(@{ $r[$i]{writes} }), 0, "95.1 LB-2: title end " . ($i + 1) . " posts nothing");
+                is_deeply($r[$i]{state}, [], "95.1 LB-2: title end " . ($i + 1) . " writes no state line (no `report mode back`)");
+            }
+            is($S->($t->{ctl}, 'applied'), 3000, "95.1 LB-2: the applied sum is 3000");
+            is($S->($t->{ctl}, 'mode'), 'budget', "95.1 LB-2: and the generation is in budget mode");
+        });
+
+        # -- LB-3: the first title end of a generation -----------------------------------------------------------------------
+        $lb_case->('LB-3', sub {
+            my $t = $lb_new->();
+            my $r = $lb_end->($t, 0);
+            is($r->{line}, $lb_line->($t->{mac}, 0, 3000, 3000, 'posted'), "95.1 LB-3: the first title end of a generation with lead 0 posts 3000 as `posted`");
+            is_deeply($r->{state}, [], "95.1 LB-3: and writes no state line");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-3: in report mode");
+        });
+
+        # -- LB-4: S1, a seek in LMS ends the generation -----------------------------------------------------------------------
+        $lb_case->('LB-4', sub {
+            my $t = $lb_new->();
+            $lb_end->($t, 1000) for 1 .. 2;
+            is($S->($t->{ctl}, 'mode'), 'budget', "95.1 LB-4 setup: budget mode after two title ends");
+            @LB_RESETS = ();
+            $t->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            is_deeply(\@LB_RESETS, [ $lb_gone->($t->{mac}, 'seek', 'budget', 2, 3000) ], "95.1 LB-4: noteSeekIntent writes `lead generation ended reason=seek mode=budget`");
+            ok(!$lb_state->($t->{ctl}), "95.1 LB-4: and nothing of the generation is left");
+            my $r = $lb_end->($t, 1000);
+            is($r->{line}, $lb_line->($t->{mac}, 1000, 2000, 3000, 'posted'), "95.1 LB-4: the next title end posts in full as `posted`");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-4: in report mode");
+        });
+
+        # -- LB-5: S2, requestTrack from getNextTrack with LMS's players stopped ends the generation ----------------------------
+        $lb_case->('LB-5', sub {
+            my $mk  = sub { my $t = $lb_new->(); $lb_end->($t, 1000) for 1 .. 2; return $t; };
+            my $ask = sub {
+                my ($t, %o) = @_;
+                @LB_RESETS = ();
+                eval { $t->{ctl}->requestTrack($LT_T2, 0, { source => ($o{source} // 'getNextTrack') }); 1 };
+                return scalar(@LB_RESETS);
+            };
+            my $stop = sub { my ($t, %k) = @_; my $c = $t->{client}->controller; %$c = (paused => 0, stopped => 0, playing => 0, buffering => 0, %k); };
+            my $t = $mk->(); $stop->($t, stopped => 1);
+            is($ask->($t), 1, "95.1 LB-5: getNextTrack with the controller stopped ends the generation (one line)");
+            is_deeply(\@LB_RESETS, [ $lb_gone->($t->{mac}, 'start', 'budget', 2, 3000) ], "95.1 LB-5: `lead generation ended reason=start mode=budget`");
+            ok(!$lb_state->($t->{ctl}), "95.1 LB-5: nothing of the generation is left");
+            for my $c ([ 'playing', playing => 1 ], [ 'paused', paused => 1 ], [ 'buffering', buffering => 1 ]) {
+                my ($what, @k) = @$c;
+                my $u = $mk->(); $stop->($u, @k);
+                is($ask->($u), 0, "95.1 LB-5: getNextTrack with the controller $what does not end it");
+                is($S->($u->{ctl}, 'mode'), 'budget', "95.1 LB-5: and the mode stays ($what)");
+            }
+            my $o = $mk->(); $stop->($o, stopped => 1);
+            is($ask->($o, source => 'onStream'), 0, "95.1 LB-5: another source with the controller stopped does not end it");
+            my $n = $mk->();
+            {
+                no warnings 'redefine';
+                my $gc = \&Slim::Player::Client::getClient;
+                local *Slim::Player::Client::getClient = sub { return undef; };
+                is($ask->($n), 1, "95.1 LB-5: no client ends it (fails closed: the premise P3)");
+                *Slim::Player::Client::getClient = $gc;
+            }
+            my $z = $lb_new->(); $stop->($z, stopped => 1);
+            is($ask->($z), 0, "95.1 LB-5: a reset in a generation that decided no title end writes no line");
+            ok(!$lb_state->($z->{ctl}), "95.1 LB-5: and leaves no state behind");
+            @LB_RESETS = ();
+            my $z2 = $lb_new->();
+            $z2->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            ok(!@LB_RESETS && !$lb_state->($z2->{ctl}), "95.1 LB-5: nor does a seek in LMS (S1) in such a generation");
+        });
+
+        # -- LB-6: no reset through a seek from the app, a pause and resume, the transport closing -------------------------------
+        $lb_case->('LB-6', sub {
+            for my $mode ('report', 'budget') {
+                my $t = $lb_new->();
+                $lb_end->($t, 1000) for 1 .. ($mode eq 'report' ? 1 : 2);
+                is($S->($t->{ctl}, 'mode'), $mode, "95.1 LB-6 setup ($mode): the generation is in $mode mode");
+                my $before = $lb_snap->($t->{ctl});
+                @LB_RESETS = ();
+                my $t0 = Time::HiRes::time();
+                $t->{ctl}->observed->{anchor} = { uri => $LT_T, position_ms => 10000, timestamp_ms => 1, speed => 1, seen_at => $t0, seen_hr => $t0 };
+                eval { $t->{ctl}->_detectSeek(60000, $t0, 0); 1 };
+                is($lb_snap->($t->{ctl}), $before, "95.1 LB-6 ($mode): a seek from the Spotify app (_detectSeek) leaves the generation as it was");
+                eval { $lt_frame->($t->{ctl}, 5000, status => 'paused'); $lt_frame->($t->{ctl}, 5000, status => 'playing'); 1 };
+                is($lb_snap->($t->{ctl}), $before, "95.1 LB-6 ($mode): pause and resume leave it as it was");
+                eval { $t->{ctl}->_transportClosed; 1 };
+                is($lb_snap->($t->{ctl}), $before, "95.1 LB-6 ($mode): a closed transport leaves it as it was");
+                is(scalar(@LB_RESETS), 0, "95.1 LB-6 ($mode): and no `lead generation ended` line is written");
+            }
+        });
+
+        # -- LB-7: the shim's reply settles the charge ---------------------------------------------------------------------------
+        $lb_case->('LB-7', sub {
+            # report mode, a player flat at 1000: a first post of 2000 answered applied=1200 -> since 1200, short 1100 at the next read
+            my $t = $lb_new->();
+            $lb_end->($t, 1000, applied => 1200);
+            is($S->($t->{ctl}, 'since'), 1200, "95.1 LB-7: a post of 2000 answered `applied=1200 asked=2000` makes since 1200");
+            is($S->($t->{ctl}, 'applied'), 1200, "95.1 LB-7: and the applied sum 1200");
+            my $r2 = $lb_end->($t, 1000);
+            is($S->($t->{ctl}, 'short'), 1100, "95.1 LB-7: short is 1100 at the next read");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-7: the generation stays in report mode (the full charge would have changed it: 1900)");
+            is_deeply($r2->{state}, [], "95.1 LB-7: and writes no state line");
+            # budget mode: the player of LB-2, its budget post of 1000 answered applied=400
+            my $b = $lb_new->();
+            $lb_end->($b, 1000);
+            $lb_end->($b, 1000, applied => 400);
+            my $r3 = $lb_end->($b, 1000);
+            is($S->($b->{ctl}, 'open'), 2400, "95.1 LB-7: a budget post of 1000 answered applied=400 is charged with 400 (open 2400 at the next read)");
+            is($r3->{line}, $lb_line->($b->{mac}, 1000, 600, 3000, 'posted: budget'), "95.1 LB-7: and 600 are posted as `posted: budget`");
+            # refused: counts 0
+            my $f = $lb_new->();
+            $lb_end->($f, 1000, reply => 'refused reason=young_stream asked=2000');
+            is($S->($f->{ctl}, 'applied'), 0, "95.1 LB-7: `refused reason=young_stream asked=2000` counts 0");
+            my $fr = $lb_end->($f, 1000);
+            is($S->($f->{ctl}, 'mode'), 'report', "95.1 LB-7: and a read that did not rise after it trips nothing");
+            is($fr->{line}, $lb_line->($f->{mac}, 1000, 2000, 3000, 'posted'), "95.1 LB-7: the next title end posts in full");
+            # no reply inside the cap: the full charge stays
+            my $n = $lb_new->();
+            my $nr = $lb_end->($n, 1000, noreply => 1);
+            ok($lb_fire_cap->($nr) >= 1, "95.1 LB-7 setup: the cap timer of the unanswered post fires");
+            is($S->($n->{ctl}, 'since'), 2000, "95.1 LB-7: no reply inside the cap keeps the full charge");
+            $lb_end->($n, 1000);
+            is($S->($n->{ctl}, 'mode'), 'budget', "95.1 LB-7: so the report check changes to budget mode at the next title end");
+            # an unreadable reply (no `asked=`, then EOF)
+            my $u = $lb_new->();
+            $lb_end->($u, 1000, noreply => 1);
+            $IO::Socket::INET::READ_REPLY = "HTTP/1.0 200 OK\r\n\r\nnonsense\n";
+            Slim::Networking::Select::deliver();
+            $IO::Socket::INET::READ_REPLY = undef;
+            Slim::Networking::Select::deliver();
+            is($S->($u->{ctl}, 'since'), 2000, "95.1 LB-7: an unreadable reply keeps the full charge");
+            # applied above asked counts as asked
+            my $a = $lb_new->();
+            $lb_end->($a, 1000, applied => 5000);
+            is($S->($a->{ctl}, 'applied'), 2000, "95.1 LB-7: applied above asked counts as asked");
+            # a reply after a reset belongs to an older generation
+            my $g = $lb_new->();
+            $lb_end->($g, 1000, noreply => 1);
+            my ($old1) = @Slim::Networking::Select::READS;
+            $g->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            $IO::Socket::INET::READ_REPLY = $lb_reply->('applied=0 asked=2000');
+            my $ok = eval { $old1->[1]->($old1->[0]) if $old1; 1 };
+            $IO::Socket::INET::READ_REPLY = undef;
+            ok($ok && !$lb_state->($g->{ctl}), "95.1 LB-7: a reply after a reset is dropped and creates no state");
+            my $g2 = $lb_new->();
+            $lb_end->($g2, 1000, noreply => 1);
+            my ($o2) = @Slim::Networking::Select::READS;
+            $g2->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            $lb_end->($g2, 1000, noreply => 1);
+            $IO::Socket::INET::READ_REPLY = $lb_reply->('applied=0 asked=2000');
+            $ok = eval { $o2->[1]->($o2->[0]) if $o2; 1 };
+            $IO::Socket::INET::READ_REPLY = undef;
+            is($S->($g2->{ctl}, 'applied'), 2000, "95.1 LB-7: and an old reply does not change the charge of the new generation");
+            # a reply after _shutDown is dropped without dying
+            my $s = $lb_new->();
+            $lb_end->($s, 1000, noreply => 1);
+            $s->{ctl}->_shutDown(1);
+            $IO::Socket::INET::READ_REPLY = $lb_reply->('applied=0 asked=2000');
+            $ok = eval { Slim::Networking::Select::deliver(); 1 };
+            $IO::Socket::INET::READ_REPLY = undef;
+            ok($ok, "95.1 LB-7: a reply after _shutDown does not die");
+            is($S->($s->{ctl}, 'applied'), 2000, "95.1 LB-7: and changes nothing");
+        });
+
+        # -- LB-8: the four ways a post is not read back ----------------------------------------------------------------------------
+        $lb_case->('LB-8', sub {
+            my $t = $lb_new->();
+            $t->{daemon}->{streamPort} = undef;
+            my $r = $lb_end->($t, 0);
+            is($r->{line}, $lb_line->($t->{mac}, 0, 3000, 3000, 'post failed'), "95.1 LB-8 (1): no stream port reads `post failed`");
+            is($S->($t->{ctl}, 'applied'), 0, "95.1 LB-8 (1): and charges nothing");
+            my $c = $lb_new->();
+            my $rc = do { local $IO::Socket::INET::FAIL = 1; $lb_end->($c, 0); };
+            is($rc->{line}, $lb_line->($c->{mac}, 0, 3000, 3000, 'post failed'), "95.1 LB-8 (3): a refused connect reads `post failed`");
+            is($S->($c->{ctl}, 'applied'), 0, "95.1 LB-8 (3): and charges nothing (no byte left)");
+            my $p = $lb_new->();
+            my $rp = do { local $IO::Socket::INET::PARTIAL_WRITE = 5; $lb_end->($p, 0); };
+            is($rp->{line}, $lb_line->($p->{mac}, 0, 3000, 3000, 'post failed'), "95.1 LB-8 (4): a partial write reads `post failed`");
+            is(scalar(@{ $rp->{writes} }), 1, "95.1 LB-8 (4): the request was written");
+            is($S->($p->{ctl}, 'applied'), 3000, "95.1 LB-8 (4): and keeps the full charge");
+            my $u = $lb_new->();
+            my $ru = do { local $INC{'Slim/Networking/Select.pm'} = undef; $lb_end->($u, 0); };
+            is($ru->{line}, $lb_line->($u->{mac}, 0, 3000, 3000, 'posted'), "95.1 LB-8 (2): the branch without Select reads `posted`");
+            is(scalar(@{ $ru->{writes} }), 1, "95.1 LB-8 (2): the request was sent");
+            is($S->($u->{ctl}, 'applied'), 3000, "95.1 LB-8 (2): with the full charge (no reply to settle by)");
+        });
+
+        # -- LB-9: the bound for a report that shows lead 0 at every title end ---------------------------------------------------
+        $lb_case->('LB-9', sub {
+            for my $N (0, 600, 1136, 1500) {
+                my $t = $lb_new->();
+                my @r = map { $lb_end->($t, 0) } 1 .. 6;
+                my $m = $t->{mac};
+                is($r[0]{line}, $lb_line->($m, 0, 3000, 3000, 'posted'), "95.1 LB-9 (N=$N): the first title end posts 3000 as `posted`");
+                is_deeply($r[1]{state}, [ $lb_on->($m, 2900, 3000, 3000, 2) ], "95.1 LB-9 (N=$N): the change to budget mode is at the second title end");
+                is($r[1]{line}, $lb_line->($m, 0, 0, 3000, 'not posted: budget'), "95.1 LB-9 (N=$N): which is `not posted: budget`");
+                is(scalar(grep { $_->{word} eq 'not posted: budget' } @r[1 .. 5]), 5, "95.1 LB-9 (N=$N): and so are the following title ends");
+                my $sum = $lb_sum->(\@r);
+                is($sum, 3000, "95.1 LB-9 (N=$N): the applied sum is exactly 3000");
+                ok($N + $sum <= 4500, "95.1 LB-9 (N=$N): the lead N + sum is at most 4500");
+            }
+        });
+
+        # -- LB-10: the replay of the ten accepted sessions of 95-16 ---------------------------------------------------------------
+        $lb_case->('LB-10', sub {
+            # [lead, remaining, ff asked (0 = lead at target), applied]; 'S' is the seek in LMS between two title ends
+            my @sessions = (
+                [ 'lms-mid-1', [458, 2995, 2542, 2541], 'S', [160, 2916, 2840, 2840] ],
+                [ 'lms-mid-2', [359, 2997, 2641, 2640], 'S', [0, 3000, 3000, 2944] ],
+                [ 'lms-mid-3', [333, 2999, 2667, 2666], 'S', [0, 2996, 2996, 2942] ],
+                [ 'lms-mid-4', [739, 2999, 2261, 2260], 'S', [54, 2967, 2946, 2913] ],
+                [ 'lms-mid-5', [312, 2948, 2688, 2687], 'S', [357, 2973, 2643, 2642] ],
+                [ 'multi-1', [0, 2999, 2999, 2944], [3351, 2980, 0], [3557, 2993, 0], [3121, 2934, 0] ],
+                [ 'multi-2', [202, 2934, 2798, 2797], [2821, 2937, 179, 178], [2891, 2964, 109, 108], [3063, 2922, 0] ],
+                [ 'multi-3', [437, 2967, 2563, 2562], [1717, 2939, 1283, 1282], [4116, 2985, 0], [4288, 2973, 0] ],
+                [ 'multi-4', [545, 2924, 2455, 2454], [2942, 2999, 58, 57] ],
+                [ 'multi-5', [345, 2979, 2655, 2654], [2930, 2960, 70, 70], [3026, 2997, 0], [2701, 2997, 299, 298] ],
+            );
+            my ($lines, $identical, $words, $changes, $seeks, @peaks) = (0, 0, 0, 0, 0);
+            for my $s (@sessions) {
+                my ($name, @ends) = @$s;
+                my $t = $lb_new->();
+                my $peak = 0;
+                @LB_RESETS = ();
+                for my $e (@ends) {
+                    if (!ref($e)) { $t->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000); next; }
+                    my ($lead, $rem, $ff, $applied) = @$e;
+                    my $r = $lb_end->($t, $lead, remaining => $rem, applied => $applied);
+                    my $exp = $lb_line->($t->{mac}, $lead, $ff, $rem, ($ff ? 'posted' : 'not posted: lead at target'));
+                    $lines++;
+                    $identical++ if ($r->{line} // '') eq $exp;
+                    is($r->{line}, $exp, "95.1 LB-10 ($name): the recorded outcome line");
+                    $words++ if ($r->{line} // '') =~ /budget/;
+                    $changes += scalar(grep { /budget mode on/ } @{ $r->{state} });
+                    my $sh = $r->{short} // 0;
+                    $peak = $sh if $sh > $peak;
+                }
+                $seeks += scalar(grep { /lead generation ended reason=seek/ } @LB_RESETS);
+                push @peaks, $peak if $name =~ /^multi/;
+                is(scalar(@LB_RESETS), ($name =~ /^lms-mid/ ? 1 : 0), "95.1 LB-10 ($name): " . ($name =~ /^lms-mid/ ? 'one `lead generation ended reason=seek` line' : 'no reset line'));
+            }
+            is($lines, 28, "95.1 LB-10: 28 outcome lines are replayed");
+            is($identical, 28, "95.1 LB-10: all 28 are the recorded ones");
+            is($words, 0, "95.1 LB-10: with no budget word");
+            is($changes, 0, "95.1 LB-10: and no `budget mode on` line");
+            is_deeply(\@peaks, [ 0, 86, 1182, 0, 0 ], "95.1 LB-10: short peaks at 0, 86, 1182, 0 and 0 in the five multi sessions");
+            my $max = 0; for (@peaks) { $max = $_ if $_ > $max; }
+            diag("REPLAY_95_1 sessions=" . scalar(@sessions) . " lines=$lines identical=$identical budget_words=$words mode_changes=$changes short_max_ms=$max");
+        });
+
+        # -- LB-11: blind spot 2, a report above the true lead (a resampling player) ---------------------------------------------
+        $lb_case->('LB-11', sub {
+            my $t = $lb_new->();
+            $lb_end->($t, 1000);
+            $lb_end->($t, 1700);
+            ok(($S->($t->{ctl}, 'short') // 0) > 0, "95.1 LB-11 setup: the reads leave some unshown top-up (short above 0)");
+            my $r = $lb_end->($t, 4600);
+            is($r->{line}, $lb_line->($t->{mac}, 4600, 0, 3000, 'not posted: lead at target'), "95.1 LB-11: a report above the true lead reads `not posted: lead at target`");
+            is(scalar(@{ $r->{writes} }), 0, "95.1 LB-11: charges nothing");
+            is($S->($t->{ctl}, 'short'), 0, "95.1 LB-11: and takes short to 0");
+        });
+
+        # -- LB-12: the lines ----------------------------------------------------------------------------------------------------
+        $lb_case->('LB-12', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            is($lb_end->($t, 600)->{line}, "Control: connect lead top-up $LT_T: lead=600 src=player_buffer target=3000 ff=2400 remaining=3000 -- posted ($m)", "95.1 LB-12: the posted line is byte-identical (LT-1)");
+            my $a = $lb_new->(); my $ma = $a->{mac};
+            is($lb_end->($a, 3000)->{line}, "Control: connect lead top-up $LT_T: lead=3000 src=player_buffer target=3000 ff=0 remaining=3000 -- not posted: lead at target ($ma)", "95.1 LB-12: lead at target (LT-2)");
+            my $u = $lb_new->(); my $mu = $u->{mac};
+            is($lb_end->($u, 0, raw => -1800)->{line}, "Control: connect lead top-up $LT_T: lead=unknown src=player_buffer target=3000 ff=0 remaining=3000 -- not posted: lead unknown ($mu)", "95.1 LB-12: lead unknown, src=player_buffer (LT-4c2)");
+            my $n = $lb_new->(); my $mn = $n->{mac};
+            is($lb_end->($n, 0, noreport => 1)->{line}, "Control: connect lead top-up $LT_T: lead=unknown src=none target=3000 ff=0 remaining=3000 -- not posted: lead unknown ($mn)", "95.1 LB-12: no report, src=none (LT-4d)");
+            my $f = $lb_new->(); my $mf = $f->{mac};
+            my $rf = do { local $IO::Socket::INET::FAIL = 1; $lb_end->($f, 0); };
+            is($rf->{line}, "Control: connect lead top-up $LT_T: lead=0 src=player_buffer target=3000 ff=3000 remaining=3000 -- post failed ($mf)", "95.1 LB-12: post failed (LT-6 WR-05)");
+            my $z = $lb_new->(); my $mz = $z->{mac};
+            is($lb_end->($z, 1500, remaining => 0)->{line}, "Control: connect lead top-up $LT_T: lead=1500 src=player_buffer target=3000 ff=0 remaining=0 -- not posted: no time left ($mz)", "95.1 LB-12: no time left (LT-6 WR-07)");
+            # the budget lines and the state lines (the player of LB-2 and of LB-17)
+            my $b = $lb_new->(); my $mb = $b->{mac};
+            my @r = map { $lb_end->($b, 1000) } 1 .. 3;
+            like($r[1]{line}, qr/^Control: connect lead top-up \Q$LT_T\E: lead=1000 src=player_buffer target=3000 ff=1000 remaining=3000 -- posted: budget \(\Q$mb\E\)$/, "95.1 LB-12: `posted: budget` keeps the fields and their order and ends with the MAC in brackets");
+            like($r[2]{line}, qr/^Control: connect lead top-up \Q$LT_T\E: lead=1000 src=player_buffer target=3000 ff=0 remaining=3000 -- not posted: budget \(\Q$mb\E\)$/, "95.1 LB-12: so does `not posted: budget`");
+            my $ev = qr/Control: connect lead top-up spotify:\S+:.* \(([0-9a-f]{2}(?::[0-9a-f]{2}){5})\)\s*$/i;
+            my $back = $lb_new->(); my $mk = $back->{mac};
+            my @q = ($lb_end->($back, 437), $lb_end->($back, 300), $lb_end->($back, 794));
+            my @states = (@{ $r[1]{state} }, @{ $q[1]{state} }, @{ $q[2]{state} });
+            is(scalar(@states), 3, "95.1 LB-12 setup: a change and a return write two state lines (three with the first player's change)");
+            ok(scalar(grep { m{^Control: connect lead top-up spotify:\S+: .+ player=(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$} } @states) == 3, "95.1 LB-12: the state lines start with `Control: connect lead top-up spotify:` and end with `player=<mac>`");
+            ok(!grep({ / lead=/ } @states), "95.1 LB-12: no state line holds a field `lead=`");
+            ok(!grep({ $_ =~ $ev } @states), "95.1 LB-12: none matches the evaluator's pattern of a top-up decision (conn02_eval.py)");
+            ok(scalar(grep { $_->{line} =~ $ev } @r) == 3, "95.1 LB-12: while every outcome line does");
+            @LB_RESETS = ();
+            $b->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            ok(@LB_RESETS == 1 && $LB_RESETS[0] !~ $ev && $LB_RESETS[0] !~ / lead=/ && $LB_RESETS[0] =~ /^Control: connect lead top-up spotify:\S+: lead generation ended reason=seek /,
+                "95.1 LB-12: the reset line follows the same rules");
+        });
+
+        # -- LB-13: an honest player, a long run ---------------------------------------------------------------------------------
+        $lb_case->('LB-13', sub {
+            my $t = $lb_new->();
+            my $true = 400;
+            my @u = (0, 300, 1100, -170, 600);
+            my ($sum, $maxshort, $bad, $states, $words) = (0, 0, 0, 0, 0);
+            for my $n (0 .. 39) {
+                my $raw  = $true - $u[$n % 5];
+                my $read = $raw < 0 ? 0 : $raw;
+                my $r    = $lb_end->($t, $read, raw => $raw);
+                my ($eff, $eword) = $read >= 3000 ? (0, 'not posted: lead at target') : (3000 - $read, 'posted');
+                $bad++ unless ($r->{line} // '') eq $lb_line->($t->{mac}, $read, $eff, 3000, $eword);
+                $states += scalar(@{ $r->{state} });
+                $words++ if ($r->{line} // '') =~ /budget/;
+                my $sh = $r->{short} // 0;
+                $maxshort = $sh if $sh > $maxshort;
+                $sum += $eff;
+                $true += $eff;
+                $true -= 80;
+            }
+            is($bad, 0, "95.1 LB-13: every one of the 40 lines equals the one the accepted tree writes for the same read (posted in full)");
+            is($states, 0, "95.1 LB-13: no state line");
+            is($words, 0, "95.1 LB-13: no budget word");
+            ok($maxshort <= 660, "95.1 LB-13: short never passes 660 (peak $maxshort)");
+            is($sum, 6660, "95.1 LB-13: the applied sum ends at 6660");
+            ok($sum > 3000, "95.1 LB-13: above the budget of 3000");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-13: still in report mode");
+        });
+
+        # -- LB-14: a raw read below -1500 changes nothing ----------------------------------------------------------------------------
+        $lb_case->('LB-14', sub {
+            my $t = $lb_new->();
+            $lb_end->($t, 1000);
+            my $before = join('|', map { $S->($t->{ctl}, $_) // 'u' } qw(mode short open first last since));
+            my $r = $lb_end->($t, 0, raw => -1800);
+            is($r->{line}, "Control: connect lead top-up $LT_T: lead=unknown src=player_buffer target=3000 ff=0 remaining=3000 -- not posted: lead unknown ($t->{mac})", "95.1 LB-14: the line is `not posted: lead unknown`, byte-identical to today");
+            is_deeply($r->{state}, [], "95.1 LB-14: no state line is written");
+            is(join('|', map { $S->($t->{ctl}, $_) // 'u' } qw(mode short open first last since)), $before, "95.1 LB-14: mode, short, open, first, last and since are what they were");
+            # an honest player with nothing posted between
+            my $h = $lb_new->();
+            my $h1 = $lb_end->($h, 3180);
+            is($h1->{word}, 'not posted: lead at target', "95.1 LB-14 setup: read 3180 is `not posted: lead at target`");
+            $lb_end->($h, 0, raw => -1800);
+            my $h3 = $lb_end->($h, 250);
+            is($h3->{line}, $lb_line->($h->{mac}, 250, 2750, 3000, 'posted'), "95.1 LB-14: then read 250 is topped up in full as `posted` 2750");
+            is_deeply($h3->{state}, [], "95.1 LB-14: in report mode, no state line");
+            # a flat report at 0 with one such title end between two reads still changes at the next read
+            my $f = $lb_new->();
+            my @r = ($lb_end->($f, 0), $lb_end->($f, 0, raw => -1800), $lb_end->($f, 0));
+            is_deeply($r[1]{state}, [], "95.1 LB-14: the title end without a read writes nothing");
+            is_deeply($r[2]{state}, [ $lb_on->($f->{mac}, 2900, 3000, 3000, 3) ], "95.1 LB-14: the next read changes to budget mode (ends counts the title end without a read)");
+            is($lb_sum->(\@r), 3000, "95.1 LB-14: and the applied sum ends at 3000");
+        });
+
+        # -- LB-15: the corners of contract item 6 and P5, pinned as they are -------------------------------------------------------------
+        $lb_case->('LB-15', sub {
+            my ($t1, $r1) = $lb_flat->(1399, 6);
+            is($lb_first_state->($r1), 1, "95.1 LB-15: a report flat at 1399 changes at the second title end");
+            is($lb_sum->($r1), 3000, "95.1 LB-15: and ends at an applied sum of 3000");
+            my ($t2, $r2) = $lb_flat->(1400, 6);
+            is($r2->[0]{ff} . '/' . $r2->[1]{ff}, '1600/1600', "95.1 LB-15: a report flat at 1400 posts 1600 twice");
+            is($r2->[1]{word}, 'posted', "95.1 LB-15: the second one in report mode");
+            is($lb_first_state->($r2), 2, "95.1 LB-15: and changes at the third title end");
+            is($lb_sum->($r2), 3200, "95.1 LB-15: ending at 3200");
+            my ($t3, $r3) = $lb_flat->(2950, 12);
+            is($lb_first_state->($r3), -1, "95.1 LB-15: a report flat at 2950 never changes");
+            is($S->($t3->{ctl}, 'mode'), 'report', "95.1 LB-15: it stays in report mode (the creep of P5)");
+            my ($t4, $r4) = $lb_flat->(1300, 2, noreply => 1);
+            is($lb_first_state->($r4), 1, "95.1 LB-15: a post without a reply whose read does not rise changes at the next title end when the charge was above 1600");
+            my ($t5, $r5) = $lb_flat->(1400, 2, noreply => 1);
+            is($lb_first_state->($r5), -1, "95.1 LB-15: and does not when the charge was 1600");
+        });
+
+        # -- LB-16: a real loss of lead charges nothing beyond the top-up between the reads ---------------------------------------------------
+        $lb_case->('LB-16', sub {
+            my $t = $lb_new->();
+            $lb_end->($t, 3180);
+            my $r = $lb_end->($t, 300);
+            is($r->{line}, $lb_line->($t->{mac}, 300, 2700, 3000, 'posted'), "95.1 LB-16: read 3180 `not posted: lead at target`, then read 300: `posted` 2700 in full");
+            is_deeply($r->{state}, [], "95.1 LB-16: no state line");
+            is($S->($t->{ctl}, 'short'), 0, "95.1 LB-16: short 0");
+            my $s = $lb_new->();
+            my @q = map { $lb_end->($s, $_) } (400, 2920, 2920);
+            is(join(',', map { $_->{ff} } @q), '2600,80,80', "95.1 LB-16 setup: the posts are 2600, 80 and 80");
+            my $r4 = $lb_end->($s, 300);
+            is($r4->{line}, $lb_line->($s->{mac}, 300, 2700, 3000, 'posted'), "95.1 LB-16: then read 300: `posted` 2700 in full");
+            is_deeply($r4->{state}, [], "95.1 LB-16: no state line");
+            is($S->($s->{ctl}, 'short'), 80, "95.1 LB-16: short 80");
+        });
+
+        # -- LB-17: a real loss in the pair of a large top-up, the budget leaves a post, the next read shows it ----------------------------------
+        $lb_case->('LB-17', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            my @r = (map { $lb_end->($t, $_) } (437, 300, 794));
+            is($r[0]{line}, $lb_line->($m, 437, 2563, 3000, 'posted'), "95.1 LB-17: read 437 `posted` 2563");
+            is_deeply($r[1]{state}, [ $lb_on->($m, 2563, 2563, 3000, 2) ], "95.1 LB-17: read 300: `budget mode on reason=short_read short=2563 open=2563 budget=3000`");
+            is($r[1]{line}, $lb_line->($m, 300, 574, 3000, 'posted: budget'), "95.1 LB-17: and `posted: budget` ff=574 (3000 - 2563 - (300 - 437))");
+            is_deeply($r[2]{state}, [ $lb_back->($m, 494, 574, 3) ], "95.1 LB-17: read 794: `report mode back reason=shown rise=494 topup=574`");
+            is($r[2]{line}, $lb_line->($m, 794, 2206, 3000, 'posted'), "95.1 LB-17: and `posted` 2206 in full");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-17: in report mode");
+            my @n = map { $lb_end->($t, $_) } (3000, 3100);
+            is($n[0]{line}, $lb_line->($m, 3000, 0, 3000, 'not posted: lead at target'), "95.1 LB-17: the title ends after it read as the accepted tree writes them");
+            ok(!grep({ $_->{line} =~ /budget/ } @n) && !grep({ @{ $_->{state} } } @n), "95.1 LB-17: with no budget word and no state line");
+        });
+
+        # -- LB-18: the same through an output underrun ------------------------------------------------------------------------------------------
+        $lb_case->('LB-18', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            my $r1 = $lb_end->($t, 437);
+            my $u  = $lb_end->($t, 0, raw => -1800);
+            is($r1->{line}, $lb_line->($m, 437, 2563, 3000, 'posted'), "95.1 LB-18: read 437 `posted` 2563");
+            is($u->{word}, 'not posted: lead unknown', "95.1 LB-18: a title end with a raw read below -1500 is `not posted: lead unknown`");
+            is_deeply($u->{state}, [], "95.1 LB-18: and writes no state line");
+            my $r3 = $lb_end->($t, 200);
+            is_deeply($r3->{state}, [ $lb_on->($m, 2563, 2563, 3000, 3) ], "95.1 LB-18: read 200: `budget mode on ... short=2563 open=2563`");
+            is($r3->{line}, $lb_line->($m, 200, 674, 3000, 'posted: budget'), "95.1 LB-18: and `posted: budget` ff=674");
+            my $r4 = $lb_end->($t, 794);
+            is_deeply($r4->{state}, [ $lb_back->($m, 594, 674, 4) ], "95.1 LB-18: read 794: `report mode back reason=shown rise=594 topup=674`");
+            is($r4->{line}, $lb_line->($m, 794, 2206, 3000, 'posted'), "95.1 LB-18: and `posted` 2206");
+        });
+
+        # -- LB-19: what does not return ---------------------------------------------------------------------------------------------------------
+        $lb_case->('LB-19', sub {
+            my $none = sub {
+                my ($what, $reads) = @_;
+                my $t = $lb_new->();
+                my @r = map { $lb_end->($t, $_) } @$reads;
+                ok(!grep({ grep { /report mode back/ } @{ $_->{state} } } @r), "95.1 LB-19 ($what): no `report mode back` line");
+                is($r[-1]{word}, 'not posted: budget', "95.1 LB-19 ($what): and `not posted: budget` at the last title end");
+                is($S->($t->{ctl}, 'mode'), 'budget', "95.1 LB-19 ($what): the generation stays in budget mode");
+                return ($t, \@r);
+            };
+            my ($t1, $r1) = $none->('a budget post of 200 ms or less', [ 150, 150, 300 ]);
+            is($r1->[0]{ff} . '/' . $r1->[1]{ff}, '2850/150', "95.1 LB-19 (a budget post of 200 ms or less): `posted` 2850, `posted: budget` 150");
+            is($r1->[1]{word}, 'posted: budget', "95.1 LB-19 (a budget post of 200 ms or less): the second is the budget post");
+            my ($t2, $r2) = $none->('a rise below half of the budget post', [ 437, 300, 500 ]);
+            is($r2->[1]{ff}, 574, "95.1 LB-19 (a rise below half): the budget post is 574");
+            is($S->($t2->{ctl}, 'open'), 3137, "95.1 LB-19 (a rise below half): and open is 3137");
+            my ($t3) = $none->('a rise with no top-up between', [ 0, 0, 500 ]);
+            my ($t4) = $none->('a flat read after a budget post', [ 1000, 1000, 1000 ]);
+        });
+
+        # -- LB-20: the budget is charged with unshown top-up, not with everything applied --------------------------------------------------------------
+        $lb_case->('LB-20', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            my @r = ($lb_end->($t, 400), map { $lb_end->($t, 2920) } 1 .. 8);
+            is($r[0]{ff}, 2600, "95.1 LB-20: read 400 `posted` 2600");
+            is(join(',', map { $_->{ff} } @r[1 .. 8]), '80,80,80,80,80,80,80,80', "95.1 LB-20: then eight times read 2920 `posted` 80");
+            is($S->($t->{ctl}, 'applied'), 3240, "95.1 LB-20: the applied sum is 3240, above the budget");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-20: in report mode");
+            my $l1 = $lb_end->($t, 500);
+            is($l1->{line}, $lb_line->($m, 500, 2500, 3000, 'posted'), "95.1 LB-20: a loss (read 500): `posted` 2500 in report mode");
+            my $l2 = $lb_end->($t, 500);
+            is_deeply($l2->{state}, [ $lb_on->($m, 2480, 2580, 3000, 11) ], "95.1 LB-20: a second loss in the pair of that top-up: `budget mode on ... short=2480 open=2580`");
+            is($l2->{line}, $lb_line->($m, 500, 320, 3000, 'posted: budget'), "95.1 LB-20: and `posted: budget` ff=320");
+            my $l3 = $lb_end->($t, 740);
+            is_deeply($l3->{state}, [ $lb_back->($m, 240, 320, 12) ], "95.1 LB-20: read 740: `report mode back reason=shown rise=240 topup=320`");
+            is($l3->{line}, $lb_line->($m, 740, 2260, 3000, 'posted'), "95.1 LB-20: and `posted` 2260 in full");
+        });
+
+        # -- LB-21: what the rule cannot tell apart, pinned as it is ------------------------------------------------------------------------------------------
+        $lb_case->('LB-21', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            my @r = map { $lb_end->($t, 0) } 1 .. 5;
+            is_deeply($r[1]{state}, [ $lb_on->($m, 2900, 3000, 3000, 2) ], "95.1 LB-21: an honest player that reads 0, is posted 3000, loses all of it and reads 0: `budget mode on ... short=2900 open=3000`");
+            is(scalar(grep { $_->{word} eq 'not posted: budget' } @r[1 .. 4]), 4, "95.1 LB-21: and `not posted: budget` at every title end");
+            $t->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            my $n = $lb_end->($t, 0);
+            is($n->{line}, $lb_line->($m, 0, 3000, 3000, 'posted'), "95.1 LB-21: after noteSeekIntent the next title end posts in full");
+            is($S->($t->{ctl}, 'mode'), 'report', "95.1 LB-21: in report mode");
+            # loses 293 ms at every title end and is refilled every time
+            my $h = $lb_new->(); my $mh = $h->{mac};
+            my $true = 400;
+            my @q;
+            for my $i (1 .. 9) {
+                push @q, $lb_end->($h, $true);
+                $true += ($q[-1]{ff} // 0);
+                $true -= 293;
+            }
+            is($q[0]{ff}, 2600, "95.1 LB-21: the first title end posts 2600");
+            is(join(',', map { $_->{ff} // 'x' } @q[1 .. 7]), '293,293,293,293,293,293,293', "95.1 LB-21: then seven times 293: `posted` in full at title ends 1 to 8");
+            is_deeply($q[8]{state}, [ $lb_on->($mh, 1544, 2344, 3000, 9) ], "95.1 LB-21: `budget mode on ... short=1544 open=2344` at the 9th");
+            is($q[8]{word}, 'not posted: budget', "95.1 LB-21: and `not posted: budget` there");
+            ok(!grep({ grep { /report mode back/ } @{ $_->{state} } } @q), "95.1 LB-21: no return");
+        });
+
+        # -- LB-22: a report that follows the lead up to a ceiling ------------------------------------------------------------------------------------------------
+        $lb_case->('LB-22', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            my $true = 400;
+            my ($peak, @r) = (0);
+            for my $n (1 .. 34) {
+                my $read = $true < 2000 ? $true : 2000;
+                push @r, $lb_end->($t, $read);
+                $true += ($r[-1]{ff} // 0);
+                $peak = $true if $true > $peak;
+                $true -= 80;
+            }
+            is($r[0]{ff} . '/' . $r[1]{ff}, '2600/1000', "95.1 LB-22: `posted` 2600, `posted` 1000");
+            is($r[1]{word}, 'posted', "95.1 LB-22: the second in report mode");
+            is_deeply($r[2]{state}, [ $lb_on->($m, 1800, 2000, 3000, 3) ], "95.1 LB-22: at the third title end `budget mode on ... short=1800 open=2000`");
+            is($r[2]{word}, 'not posted: budget', "95.1 LB-22: and `not posted: budget` (3000 - 2000 - (2000 - 400) is below 0)");
+            is(scalar(grep { $_->{word} eq 'not posted: budget' } @r[2 .. 32]), 31, "95.1 LB-22: so it stays until the 33rd title end");
+            ok($peak <= 3920, "95.1 LB-22: the true lead never passes 3920 (peak $peak)");
+            is($r[33]{line}, $lb_line->($m, 1360, 40, 3000, 'posted: budget'), "95.1 LB-22: the first post after the change is `posted: budget` ff=40 at the 34th title end, when the read has fallen to 1360");
+        });
+
+        # -- LB-23: review WR-01, a read that rises only through the remaining time does not take the generation back -----------------------------------------
+        # A stuck report has a flat buffer; its read is the buffer minus the remaining time, so a title end with a shorter remaining time reads
+        # higher by the difference. Judged on the read that was a top-up shown and gave the generation a second full budget; the return is judged
+        # on the rise of the buffer (the read plus the remaining time) now.
+        $lb_case->('LB-23', sub {
+            for my $row ([ 201, 101 ], [ 300, 150 ], [ 1000, 500 ], [ 1000, 1000 ], [ 500, 1000 ]) {
+                my ($c, $spike) = @$row;
+                my $t = $lb_new->(); my $m = $t->{mac};
+                my @r;
+                push @r, $lb_end->($t, $c);
+                push @r, $lb_end->($t, $c);
+                push @r, $lb_end->($t, $c + $spike, remaining => $LT_REM - $spike);
+                push @r, $lb_end->($t, $c);
+                push @r, $lb_end->($t, $c);
+                is($r[1]{word}, 'posted: budget', "95.1 LB-23 (flat $c, spike $spike): the second title end is in budget mode and posts what the budget has left");
+                ok(!grep({ grep { /report mode back/ } @{ $_->{state} } } @r), "95.1 LB-23 (flat $c, spike $spike): no `report mode back` although the read rose by $spike once (the buffer did not)");
+                is($S->($t->{ctl}, 'applied'), 3000, "95.1 LB-23 (flat $c, spike $spike): the applied sum stays 3000");
+                is($S->($t->{ctl}, 'mode'), 'budget', "95.1 LB-23 (flat $c, spike $spike): and the generation stays in budget mode");
+            }
+            # a buffer that really rises by the post still takes the generation back, with the remaining time moving as well (an honest player):
+            # read 844 at 50 ms less remaining time is a buffer of 3794 against 3300, a rise of 494 (the read rose by 544)
+            my $h = $lb_new->(); my $mh = $h->{mac};
+            my @h = ($lb_end->($h, 437), $lb_end->($h, 300), $lb_end->($h, 844, remaining => $LT_REM - 50));
+            is_deeply($h[2]{state}, [ $lb_back->($mh, 494, 574, 3) ], "95.1 LB-23: a buffer that rose by 494 after a post of 574 still takes it back, `rise=494` is the buffer's");
+        });
+
+        # -- LB-24: review WR-03, a frame far above the sink depth is no title end -------------------------------------------------------------------------------
+        # The sink holds at most its depth (SPOTON_FAKEPULSE_VSINK_MS, default 3000); a `buffering` frame with a remaining time above the depth plus
+        # CONNECT_LEAD_STALL_MS is a stall in the middle of the end window, its read is too low by the difference: no decision and no latch.
+        $lb_case->('LB-24', sub {
+            my $t = $lb_new->(); my $m = $t->{mac};
+            my $r = $lb_end->($t, 2999, remaining => 6000, raw => -1);
+            ok(!defined $r->{line}, "95.1 LB-24: a stall frame 6000 ms before the end (sink 3000) decides nothing: no line");
+            is(scalar(@{ $r->{writes} }), 0, "95.1 LB-24: and posts nothing");
+            ok(!defined $t->{ctl}->observed->{connectLeadFor}, "95.1 LB-24: sets no latch, so the real end gap of the title is still decided");
+            ok(!$lb_state->($t->{ctl}), "95.1 LB-24: and creates no generation state (no decided title end)");
+            my $r4001 = $lb_end->($t, 1000, remaining => 4001);
+            ok(!defined $r4001->{line}, "95.1 LB-24: 4001 ms before the end is still a stall frame");
+            my $r4000 = $lb_end->($t, 1000, remaining => 4000);
+            is($r4000->{line}, $lb_line->($m, 1000, 2000, 4000, 'posted'), "95.1 LB-24: 4000 ms before the end (the depth plus 1000) is decided");
+            my $r3000 = $lb_end->($t, 1000);
+            like($r3000->{line} // '', qr/ remaining=3000 -- /, "95.1 LB-24: and so is the end-gap frame at the sink depth");
+            {
+                local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = '5000';
+                my $d = $lb_new->();
+                my $r5 = $lb_end->($d, 1000, remaining => 6000);
+                like($r5->{line} // '', qr/ remaining=6000 -- posted /, "95.1 LB-24: with the sink depth 5000 in the environment a frame 6000 ms before the end is decided");
+            }
+            {
+                local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = 'junk';
+                my $d = $lb_new->();
+                my $rj = $lb_end->($d, 1000, remaining => 5000);
+                ok(!defined $rj->{line}, "95.1 LB-24: an unreadable depth in the environment reads as the default 3000, as the shim reads it");
+            }
+        });
+
+        # -- LB-25: review IN-01, a reset ends the open wait for the shim's reply -------------------------------------------------------------------------------------
+        $lb_case->('LB-25', sub {
+            my $t = $lb_new->();
+            my $r = $lb_end->($t, 1000, noreply => 1);
+            is(scalar(@Slim::Networking::Select::READS), 1, "95.1 LB-25 setup: the post waits for its reply (one read watcher)");
+            is(scalar(@{ $r->{cap} }), 1, "95.1 LB-25 setup: with its cap timer");
+            my $sock = $Slim::Networking::Select::READS[0][0];
+            @Slim::Networking::Select::REMOVED = ();
+            $t->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000);
+            is(scalar(@Slim::Networking::Select::READS), 0, "95.1 LB-25: the reset removes the read watcher");
+            ok((grep { $_ == $sock } @Slim::Networking::Select::REMOVED) ? 1 : 0, "95.1 LB-25: of exactly that socket");
+            my %live = map { ($_ + 0) => 1 } @Slim::Utils::Timers::TIMERS;
+            is(scalar(grep { $live{ $_ + 0 } } @{ $r->{cap} }), 0, "95.1 LB-25: and kills the cap timer");
+            # a reply that was already read leaves nothing to end, and the reset still works
+            my $u = $lb_new->();
+            $lb_end->($u, 1000);
+            $lb_end->($u, 1000, noreply => 1);
+            $lb_end->($u, 1000);
+            @Slim::Networking::Select::READS = ();
+            eval { $u->{ctl}->noteSeekIntent("spoton://track:$LT_ID", 5000); 1 } or fail("95.1 LB-25: the reset after settled posts died: $@");
+            ok(!$lb_state->($u->{ctl}), "95.1 LB-25: a reset after settled posts still drops the state");
+        });
+
+        # -- LB-26: review WR-04, the budget is the plain formula (the clamp could not fire) -----------------------------------------------------------------------
+        $lb_case->('LB-26', sub {
+            my $t = $lb_new->();
+            is(eval { $t->{ctl}->_connectLeadBudget(-1000) }, -1000 + 1500 - 1500, "95.1 LB-26: target + underread - baseline, no clamp (the target is validated before and baseline is not above underread)");
+            is(eval { $t->{ctl}->_connectLeadBudget(3000) }, 3000, "95.1 LB-26: 3000 at the defaults");
+        });
+
+        # -- LB-27: re-review RR1-WR-01, a settled wait leaves nothing behind that holds the Control -------------------------------------------------------------
+        # The abort handle of the reply wait stays in the generation's waits until the reset calls it; once the reply (or the cap) has settled the
+        # wait the handle is of no use and it holds the release closure, which holds the Control. A Control that ends without a reset (shutdown from
+        # the daemon's stop) must be collected.
+        $lb_case->('LB-27', sub {
+            require Scalar::Util;
+            for my $row ([ 'one settled post', 1 ], [ 'two settled posts', 2 ]) {
+                my ($name, $n) = @$row;
+                my $t = $lb_new->();
+                $lb_end->($t, 1000) for 1 .. $n;
+                my $st = $lb_state->($t->{ctl});
+                is(scalar(grep { ref($_->{abort}) } @{ ($st && $st->{waits}) || [] }), 0, "95.1 LB-27 ($name): the settled posts of the generation keep no abort handle");
+                undef $st;
+                my $weak = $t->{ctl};
+                Scalar::Util::weaken($weak);
+                $t->{ctl}->shutdown;
+                @Slim::Utils::Timers::TIMERS = grep { !(ref($_) eq 'ARRAY' && ref($_->[0]) && $_->[0] == $weak) } @Slim::Utils::Timers::TIMERS;
+                @Slim::Networking::Select::READS = ();
+                delete $t->{ctl};
+                ok(!defined $weak, "95.1 LB-27 ($name): a Control that ends without a reset (shutdown) is collected");
+            }
+            # a post that still waits keeps its handle: the reset ends the wait (LB-25), the handle is dropped by the settle only
+            my $w = $lb_new->();
+            $lb_end->($w, 1000, noreply => 1);
+            my $ws = $lb_state->($w->{ctl});
+            is(scalar(grep { ref($_->{abort}) } @{ ($ws && $ws->{waits}) || [] }), 1, "95.1 LB-27: a post still waiting for its reply keeps its handle");
+        });
+
+        # -- LB-28: re-review RR1-IN-02, the sink depth is read exactly as the shim reads SPOTON_FAKEPULSE_VSINK_MS ------------------------------------------
+        # fake-libpulse.c _vsink_ms_src: strtol (leading white space skipped), the whole string consumed, 0 off, 1..20000 the depth, anything else the
+        # compiled default; the default has a constant of its own (VSINK_MS_DEFAULT there), not the lead target.
+        $lb_case->('LB-28', sub {
+            my $t = $lb_new->();
+            is(eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_SINK_DEFAULT_MS() }, 3000, "95.1 LB-28: the default sink depth has a constant of its own, 3000");
+            my $sink = sub { local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = $_[0]; return eval { $t->{ctl}->_connectLeadSinkMs }; };
+            for my $row ([ ' 5000', 5000 ], [ "\t5000", 5000 ], [ "5000\n", 3000 ], [ '0', 0 ], [ '-0', 0 ], [ '+0', 0 ], [ '+5000', 5000 ], [ '1', 1 ],
+                         [ '20000', 20000 ], [ '20001', 3000 ], [ '-5', 3000 ], [ '5000ms', 3000 ], [ '5000 ', 3000 ], [ '', 3000 ], [ ' ', 3000 ], [ 'junk', 3000 ]) {
+                my ($e, $want) = @$row;
+                (my $shown = $e) =~ s/\n/\\n/g; $shown =~ s/\t/\\t/g;
+                is($sink->($e), $want, "95.1 LB-28: SPOTON_FAKEPULSE_VSINK_MS='$shown' reads as $want");
+            }
+            my $unset = do { local %ENV = %ENV; delete $ENV{SPOTON_FAKEPULSE_VSINK_MS}; eval { $t->{ctl}->_connectLeadSinkMs } };
+            is($unset, 3000, "95.1 LB-28: unset reads as the default 3000");
+        });
+
+        # ============================================================
+        # 95.1-05 (CONN-02, debug conn02-xfade-change2-no-topup) -- the end-gap frame of a title entered by a daemon-gapless change (GE-1 .. GE-10).
+        # ============================================================
+        my $GE_D = 79066;
+        my $GE_HR = 26.7801;
+        my $ge_ctl = sub {
+            my (%o) = @_;
+            @Slim::Networking::Select::READS = ();
+            $lt_reset->();
+            $lb_n++;
+            my $mac = sprintf('aa:95:15:05:%02x:%02x', int($lb_n / 256) % 256, $lb_n % 256);
+            my $now = Time::HiRes::time();
+            my $hr = $o{hr_ago} // $GE_HR;
+            my %a = (uri => $LT_T, position_ms => $o{anchor}, timestamp_ms => 1, speed => 1, seen_at => $now - $hr - ($o{frac} // 0));
+            $a{seen_at} = int($now - $hr) if $o{prod};    # review WR-01: the anchor as the frame handler writes it (seen_at = CORE::time, a whole second)
+            $a{seen_hr} = $now - $hr unless $o{no_hr};
+            my ($ctl, $daemon, $ws, $client) = $lt_session->($mac, buffer => ($o{buffer} // 1328072),
+                observed => { meta => { $LT_T => { duration => ($o{dur} // $GE_D) / 1000 } }, anchor => \%a,
+                              ($o{status} ? (status => $o{status}) : ()) });
+            return ($ctl, $mac, $client);
+        };
+        # projection P (ms, from seen_hr) and frame position F: the anchor sits $GE_HR s back at P - $GE_HR*1000
+        my $ge_at = sub { my ($P) = @_; return $P - int($GE_HR * 1000 + 0.5); };
+        my $ge_none = sub {
+            my ($ctl, $name) = @_;
+            is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 0, "95.1-05 $name: no POST");
+            is(scalar(@LT_LINES), 0, "95.1-05 $name: and no line");
+            ok(!defined $ctl->observed->{connectLeadFor}, "95.1-05 $name: and no decision");
+        };
+        my $ge_post = sub {
+            my ($ctl, $mac, $ff, $rem, $name) = @_;
+            my @w = @IO::Socket::INET::TOP_UP_WRITES;
+            my ($got) = ($w[0] // '') =~ m{^POST /top-up\?ff=(\d+) HTTP/1\.0\r\n};
+            is(scalar(@w), 1, "95.1-05 $name: one POST /top-up");
+            is($got, $ff, "95.1-05 $name: ff=$ff");
+            like($LT_LINES[0] // '', qr/ ff=$ff remaining=$rem -- posted \(\Q$mac\E\)$/, "95.1-05 $name: the line reads posted");
+        };
+        $lb_case->('GE-1', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl, $mac) = $ge_ctl->(anchor => 52330, hr_ago => 26.7801, frac => 0.1444);
+            my $r = $ctl->_connectLeadTopUp($LT_T, 76080);
+            $lt_like_line->($r, 778, 'player_buffer', 2222, 'posted', $mac, "95.1-05 GE-1: the recorded end-gap frame of a gaplessly entered title posts lead=778 ff=2222", 2986);
+            $ge_post->($ctl, $mac, 2222, 2986, 'GE-1');
+            is($ctl->observed->{connectLeadFor}, $LT_T, "95.1-05 GE-1: and takes the one decision of this title end");
+        });
+        $lb_case->('GE-2', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl, $mac) = $ge_ctl->(anchor => 52330, hr_ago => 26.7801, frac => 0.1444);
+            $lt_frame->($ctl, 76080);
+            $ge_post->($ctl, $mac, 2222, 2986, 'GE-2 (the buffering frame through onEvent)');
+        });
+        $lb_case->('GE-3', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            for my $D (79066, 162507) {
+                for my $frac (0, 0.144, 0.999) {
+                    my ($ctl, $mac) = $ge_ctl->(dur => $D, anchor => $ge_at->($D + 44), frac => $frac, buffer => $lt_bytes->(2986 + 778));
+                    $ctl->_connectLeadTopUp($LT_T, $D - 2986);
+                    $ge_post->($ctl, $mac, 2222, 2986, "GE-3 (duration $D ms, seen_at $frac s before seen_hr)");
+                }
+            }
+        });
+        $lb_case->('GE-4', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl, $mac) = $ge_ctl->(anchor => $ge_at->($GE_D + 44));
+            $ctl->_connectLeadTopUp($LT_T, $GE_D + 44 - 3999);
+            is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95.1-05 GE-4: a jump back of sink + 999 ms from the title end posts");
+            my ($c2) = $ge_ctl->(anchor => $ge_at->($GE_D + 44));
+            $c2->_connectLeadTopUp($LT_T, $GE_D + 44 - 4001);
+            $ge_none->($c2, 'GE-4 (a jump back of sink + 1001 ms)');
+        });
+        $lb_case->('GE-5', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D - 500));
+            $ctl->_connectLeadTopUp($LT_T, $GE_D - 3800);
+            is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95.1-05 GE-5: projection 500 ms short of the title end still reads as the end");
+            my ($c2) = $ge_ctl->(anchor => $ge_at->($GE_D - 501));
+            $c2->_connectLeadTopUp($LT_T, $GE_D - 3801);
+            $ge_none->($c2, 'GE-5 (projection 501 ms short of the title end: an app seek back into the end band)');
+        });
+        $lb_case->('GE-6', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D + 44));
+            $ctl->_connectLeadTopUp($LT_T, $GE_D + 44 + 3300);
+            $ge_none->($ctl, 'GE-6 (a forward jump of about the sink depth from the title end)');
+            my ($c2) = $ge_ctl->(anchor => $ge_at->(int($GE_D / 2)));
+            $c2->_connectLeadTopUp($LT_T, $GE_D - 2986);
+            $ge_none->($c2, 'GE-6 (a forward app seek from mid-title into the last 3 s)');
+        });
+        $lb_case->('GE-7', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D + 5000));
+            $ctl->_connectLeadTopUp($LT_T, $GE_D - 2986);
+            $ge_none->($ctl, 'GE-7 (a backward jump of 7986 ms into the last 3 s)');
+        });
+        $lb_case->('GE-8', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), frac => 0.9);
+            $ctl->_connectLeadTopUp($LT_T, $GE_D + 44 - 3500);
+            is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95.1-05 GE-8: the projection uses seen_hr (seen_at 0.9 s earlier would read a jump of 4.4 s)");
+        });
+        $lb_case->('GE-9', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), no_hr => 1);
+            $ctl->_connectLeadTopUp($LT_T, $GE_D - 2986);
+            is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95.1-05 GE-9: an anchor without seen_hr falls back to seen_at");
+        });
+        $lb_case->('GE-10', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl, $mac) = $ge_ctl->(anchor => 52330, hr_ago => 26.7801, frac => 0.1444);
+            $ctl->_connectLeadTopUp($LT_T, 76080);
+            is($S->($ctl, 'ends'), 1, "95.1-05 GE-10: the decided title end is the first of its lead generation");
+            is($S->($ctl, 'mode'), 'report', "95.1-05 GE-10: in report mode");
+            $IO::Socket::INET::READ_REPLY = $lb_reply->("applied=2222 asked=2222");
+            Slim::Networking::Select::deliver();
+            $IO::Socket::INET::READ_REPLY = undef;
+            is($S->($ctl, 'since'), 2222, "95.1-05 GE-10: the shim's reply charges the generation with 2222");
+            is($S->($ctl, 'applied'), 2222, "95.1-05 GE-10: and the applied sum is 2222");
+        });
+
+        # ------------------------------------------------------------
+        # 95.1-05 review round 1 (WR-01, WR-02): _detectSeek keeps the title end the top-up decided on the same frame (GE-11 .. GE-16).
+        # _detectSeek reads CORE::time (whole seconds), which a case cannot pin: a case that judges it waits for the start of a whole second,
+        # pins Time::HiRes::time to N + phase and ends with a check that CORE::time still reads N, so a crossed second shows as a failing line.
+        # D is 79066 ms; "no seek" is no element of @Slim::Player::Client::EXECUTED whose second field is `seek`.
+        # The titles of GE-11 to GE-13 read `95.1-05 GE-11 (...)` and so on: the case name is built in $name and prefixed by the check.
+        # ------------------------------------------------------------
+        my $ge_prod = sub {
+            my ($phase, $name, $code) = @_;
+            my $f = Time::HiRes::time();
+            $f -= int($f);
+            Time::HiRes::sleep(1.02 - $f);
+            my $N = CORE::time();
+            {
+                no warnings 'redefine';
+                local *Time::HiRes::time = sub { return $N + $phase; };
+                $code->($N);
+            }
+            is(CORE::time(), $N, "95.1-05 $name: the whole second did not change while the case ran");
+        };
+        my $ge_sent = sub {
+            return [ map { join(' ', grep { defined($_) && length($_) } @$_) }
+                     grep { ref($_) eq 'ARRAY' && defined $_->[1] && $_->[1] eq 'seek' } @Slim::Player::Client::EXECUTED ];
+        };
+        my $ge_reply = sub {
+            my ($body) = @_;
+            $IO::Socket::INET::READ_REPLY = $lb_reply->($body);
+            Slim::Networking::Select::deliver();
+            $IO::Socket::INET::READ_REPLY = undef;
+        };
+        for my $ph ([ 0.5, 3250 ], [ 0.92, 2250 ]) {
+            my ($phase, $wsj) = @$ph;
+            my $name = "GE-11 (WR-01, clock phase $phase, whole-second jump $wsj ms)";
+            $lb_case->("GE-11 $phase", sub {
+                $ge_prod->($phase, $name, sub {
+                    my ($ctl, $mac) = $ge_ctl->(anchor => 52330, hr_ago => 26.7801, prod => 1);
+                    @Slim::Player::Client::EXECUTED = ();
+                    $lt_frame->($ctl, 76080);
+                    $ge_post->($ctl, $mac, 2222, 2986, $name);
+                    is($ctl->observed->{connectLeadFor}, $LT_T, "95.1-05 $name: the decision of the title end is still taken after the frame");
+                    is_deeply($ge_sent->(), [], "95.1-05 $name: and no seek was sent to LMS");
+                    $ge_reply->("applied=2222 asked=2222");
+                    $lt_frame->($ctl, 76080);
+                    is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95.1-05 $name: a second buffering frame of the same title end posts nothing more");
+                    is($S->($ctl, 'ends'), 1, "95.1-05 $name: the generation decided one title end");
+                    is($S->($ctl, 'mode'), 'report', "95.1-05 $name: and is in report mode");
+                });
+            });
+        }
+        $lb_case->('GE-12', sub {
+            my $name = 'GE-12 (the accepted residual: an app seek back of 3500 ms stays a seek)';
+            $ge_prod->(0.5, $name, sub {
+                my ($ctl, $mac) = $ge_ctl->(anchor => $ge_at->($GE_D - 300), prod => 1, buffer => $lt_bytes->(3800 + 778));
+                @Slim::Player::Client::EXECUTED = ();
+                $lt_frame->($ctl, $GE_D - 3800);
+                $ge_post->($ctl, $mac, 2222, 3800, $name);
+                is_deeply($ge_sent->(), [ 'spottyconnect seek 75.266' ], "95.1-05 $name: exactly one seek 75.266 is sent");
+                ok(!defined $ctl->observed->{connectLeadFor}, "95.1-05 $name: and the latch is dropped");
+            });
+        });
+        $lb_case->('GE-13', sub {
+            my $name = 'GE-13 (the bound of the hand-off: remaining = sink depth)';
+            $ge_prod->(0.5, $name, sub {
+                my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), prod => 1, buffer => $lt_bytes->(3000 + 778));
+                @Slim::Player::Client::EXECUTED = ();
+                $lt_frame->($ctl, $GE_D - 3000);
+                is($ctl->observed->{connectLeadFor}, $LT_T, "95.1-05 $name: frame D - 3000 keeps the decision");
+                is_deeply($ge_sent->(), [], "95.1-05 $name: and sends no seek");
+                my ($c2) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), prod => 1, buffer => $lt_bytes->(3001 + 778));
+                @Slim::Player::Client::EXECUTED = ();
+                $lt_frame->($c2, $GE_D - 3001);
+                is_deeply($ge_sent->(), [ 'spottyconnect seek 76.065' ], "95.1-05 $name: frame D - 3001 is no hand-off, the seek 76.065 is sent");
+                ok(!defined $c2->observed->{connectLeadFor}, "95.1-05 $name: and the latch is dropped");
+            });
+        });
+        $lb_case->('GE-14', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = '5000';
+            my ($ctl, $mac) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), buffer => $lt_bytes->(4986 + 778));
+            $ctl->_connectLeadTopUp($LT_T, $GE_D - 4986);
+            $ge_post->($ctl, $mac, 2222, 4986, 'GE-14 (sink depth 5000: a jump back of 5030 ms posts)');
+            my ($c2) = $ge_ctl->(anchor => $ge_at->($GE_D + 44));
+            $c2->_connectLeadTopUp($LT_T, $GE_D + 44 - 3500);
+            $ge_none->($c2, 'GE-14 (sink depth 5000: a jump back of 3500 ms is an app seek)');
+        });
+        $lb_case->('GE-15', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), status => 'paused');
+            $ctl->_connectLeadTopUp($LT_T, $GE_D - 2986);
+            $ge_none->($ctl, 'GE-15 (the frozen rule: a paused clock does not advance, the projection is no title end)');
+        });
+        $lb_case->('GE-16', sub {
+            no warnings 'redefine';
+            my $t0 = Time::HiRes::time();
+            local *Time::HiRes::time = sub { return $t0; };
+            my ($ctl, $mac, $client) = $ge_ctl->(anchor => 52330, hr_ago => 26.7801, frac => 0.1444);
+            $ctl->_connectLeadTopUp($LT_T, 76080);
+            $ge_reply->("applied=2000 asked=2222");
+            is($S->($ctl, 'since'), 2000, "95.1-05 GE-16: the shim's reply applied=2000 settles the charge since the last read to 2000");
+            is($S->($ctl, 'applied'), 2000, "95.1-05 GE-16: and the applied sum to 2000");
+            delete $ctl->observed->{connectLeadFor};
+            @LT_LINES = ();
+            $client->{outputBufferFullness} = $lt_bytes->(2986 + 2778);
+            $ctl->_connectLeadTopUp($LT_T, 76080);
+            like($LT_LINES[0] // '', qr/ lead=2778 /, "95.1-05 GE-16: the next end of the generation reads lead=2778");
+            is($S->($ctl, 'ends'), 2, "95.1-05 GE-16: the generation decided two title ends");
+            is($S->($ctl, 'short'), 0, "95.1-05 GE-16: the report check finds no unshown top-up");
+            is($S->($ctl, 'mode'), 'report', "95.1-05 GE-16: and the generation stays in report mode");
+        });
+
+        # ------------------------------------------------------------
+        # 95.1-05 re-review round 1 (RR1-WR-01): where the hand-off of _connectLeadTopUp is set (GE-17 .. GE-19), each through the frame handler
+        # with a production-shaped anchor. GE-17 and GE-18: the bound reads the sink depth of the player, not the default. GE-19: the hand-off
+        # belongs to the decision, so a player that is not on the title (state none, no decision) keeps the seek echo of the frame.
+        # ------------------------------------------------------------
+        $lb_case->('GE-17', sub {
+            my $name = 'GE-17 (RR1-WR-01: sink depth 5000, a true end at remaining 4986 takes the hand-off)';
+            local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = '5000';
+            $ge_prod->(0.5, $name, sub {
+                my ($ctl, $mac) = $ge_ctl->(anchor => $ge_at->($GE_D + 44), prod => 1, buffer => $lt_bytes->(4986 + 778));
+                @Slim::Player::Client::EXECUTED = ();
+                $lt_frame->($ctl, $GE_D - 4986);
+                $ge_post->($ctl, $mac, 2222, 4986, $name);
+                is($ctl->observed->{connectLeadFor}, $LT_T, "95.1-05 $name: the decision of the title end is still taken after the frame");
+                is_deeply($ge_sent->(), [], "95.1-05 $name: and no seek was sent to LMS");
+            });
+        });
+        $lb_case->('GE-18', sub {
+            my $name = 'GE-18 (RR1-WR-01: sink depth 2000, remaining 2500 is decided but above the depth: no hand-off)';
+            local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = '2000';
+            $ge_prod->(0.5, $name, sub {
+                my ($ctl, $mac) = $ge_ctl->(anchor => $ge_at->($GE_D + 400), prod => 1, buffer => $lt_bytes->(2500 + 778));
+                @Slim::Player::Client::EXECUTED = ();
+                $lt_frame->($ctl, $GE_D - 2500);
+                is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 1, "95.1-05 $name: the title end is posted");
+                is_deeply($ge_sent->(), [ 'spottyconnect seek 76.566' ], "95.1-05 $name: and the seek 76.566 is sent");
+                ok(!defined $ctl->observed->{connectLeadFor}, "95.1-05 $name: and the latch is dropped");
+            });
+        });
+        $lb_case->('GE-19', sub {
+            my $name = 'GE-19 (RR1-WR-01: the player is on another title, no decision, no hand-off, the seek is echoed)';
+            $ge_prod->(0.5, $name, sub {
+                my ($ctl, $mac, $client) = $ge_ctl->(anchor => 52330, hr_ago => 26.7801, prod => 1);
+                $client->playingSong(Test::MockSong->new(Test::MockTrack->new('spoton://track:ltOtherTitle0000000')));
+                @Slim::Player::Client::EXECUTED = ();
+                $lt_frame->($ctl, 76080);
+                is(scalar(@IO::Socket::INET::TOP_UP_WRITES), 0, "95.1-05 $name: no POST");
+                ok(!defined $ctl->observed->{connectLeadFor}, "95.1-05 $name: and no latch");
+                is_deeply($ge_sent->(), [ 'spottyconnect seek 76.080' ], "95.1-05 $name: and the seek 76.080 is sent");
+            });
+        });
+    }
+
 }
 
 

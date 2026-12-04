@@ -483,6 +483,20 @@ subtest 'uri' => sub {
     like(build_command('set_volume:50'), qr/"volume":50[,}]/,
         'build_command: set_volume volume is a bare JSON number');
 
+    # plan 95-16: set_shuffle:on / set_shuffle:off, enabled as a bare JSON boolean (the daemon command the rig's shuffle gate sends)
+    my $shuf_on_cmd = build_command('set_shuffle:on');
+    my $shuf_on = defined $shuf_on_cmd ? decode_json($shuf_on_cmd) : {};
+    is($shuf_on->{command}, 'set_shuffle', 'build_command: set_shuffle:on is the daemon command set_shuffle');
+    ok(JSON::PP::is_bool($shuf_on->{enabled}) && $shuf_on->{enabled}, 'build_command: set_shuffle:on carries enabled as a JSON true');
+    like(build_command('set_shuffle:on') // '', qr/"enabled":true[,}]/, 'build_command: set_shuffle:on enabled is a bare true, not a string or a number');
+    my $shuf_off_cmd = build_command('set_shuffle:off');
+    my $shuf_off = defined $shuf_off_cmd ? decode_json($shuf_off_cmd) : {};
+    ok(JSON::PP::is_bool($shuf_off->{enabled}) && !$shuf_off->{enabled}, 'build_command: set_shuffle:off carries enabled as a JSON false');
+    like(build_command('set_shuffle:off') // '', qr/"enabled":false[,}]/, 'build_command: set_shuffle:off enabled is a bare false, not a string or a number');
+    is(build_command('set_shuffle'), undef, 'build_command: set_shuffle without an argument is refused');
+    is(build_command('set_shuffle:1'), undef, 'build_command: set_shuffle:1 is refused (only on and off)');
+    is(build_command('set_shuffle:yes'), undef, 'build_command: set_shuffle:yes is refused (only on and off)');
+
     my $raw = '{"type":"command","command":"get_state"}';
     is(build_command($raw), $raw, 'build_command: raw JSON passes through unchanged');
 

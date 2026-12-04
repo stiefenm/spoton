@@ -341,6 +341,56 @@ use constant NEAR_END_PATH    => '/near-end';
 # End-gap lead top-up: the lag of the players behind the daemon's sink that an early end tops up
 # to (hidden pref soloistEarlyEndLeadMs, 0 = off). See _earlyEndTopUp.
 use constant EARLY_END_LEAD_MS => 2500;
+# 95-15 SA-2 (CONN-02): the lead the Connect end-gap top-up aims at (hidden pref soloistConnectLeadMs, 0 = off).
+# Sized from the measured a of 95-14 (A_95_14 of 95-15-EVIDENCE.md): the latest attach of the successor stream (767 ms)
+# plus the largest attach-to-first-bytes time at the player (a, 1639 ms) plus a reserve (500 ms), rounded up to the next
+# 100 ms. Not EARLY_END_LEAD_MS: that one is Browse's and stays 2500. See _connectLeadTopUp.
+use constant CONNECT_LEAD_MS => 3000;
+# The under-read budget of the bound target + underread (4500 ms with the figures of record): how far the player-buffer read
+# may lie below the real lead (414 to 999 ms over the 13 end-gapped changes of the 95-14 root). A read that proves the budget
+# blown (the buffer shows more than this less than the sink alone holds, so the real lead cannot be 0 or above) cannot keep
+# the bound and is refused as `lead unknown` (_connectLeadTopUp). underread_ms of TASK0_95_15.
+use constant CONNECT_UNDERREAD_MS => 1500;
+# 95.1-01 (CONN-02, WR-03; the budget contract of plan 95.1-01, items in brackets): the Connect lead top-up has a report check and a
+# budget mode per lead generation (the span between two LMS stream restarts of one player), see _connectLeadTopUp.
+# CONNECT_LEAD_BASELINE_MS is the allowance for N, the lead the stream has without any top-up (at most 1500 ms, premise P1; 1136 ms
+# is the highest on record, band_max_ms of 95-14). The budget of budget mode is B = target + CONNECT_UNDERREAD_MS - this value, 3000 ms
+# at the defaults, so the lead stays at or below N + B = 4500 ms for every N up to 1500 (item 2, item 6 a). It is not above
+# CONNECT_UNDERREAD_MS, so B is at least the target and the first title end of a generation is never cut. Where the bound is not kept
+# and what that costs is named with its figures in the contract: a report flat at 1400 ms or more (up to 3200 ms applied, 4336 ms lead
+# with the highest N on record), a first read that is already short, the creep of a report flat within CONNECT_LEAD_LOSS_MS of the
+# target (P5: at most 88 ms per title end), a report that moves without the lead (P7), and an honest player in budget mode (P6).
+use constant CONNECT_LEAD_BASELINE_MS => 1500;
+# 95.1-01 (item 3, P2, P6): the allowance for what one title end takes off the lead by itself. Measured over the 13 usable pairs of
+# consecutive title ends of the five multi sessions of 95-16: ten lie between 64 and 97 ms, the others 12, 20 and 293. The report check
+# holds the applied top-up between two reads against the rise of the read less this allowance (short); below the real loss per title
+# end short would grow at every title end of an honest player (P6 case 4). The return from budget mode reads a top-up as shown when it
+# is above twice this value and the read has risen by at least half of it (item 5).
+use constant CONNECT_LEAD_LOSS_MS => 100;
+# 95.1-01 review WR-03: how far above the sink depth (SPOTON_FAKEPULSE_VSINK_MS, default 3000) the remaining time of a `buffering` frame may
+# lie and still be decided as a title end. The end-gap frame reads 2916 to 3000 on record; a stall frame further up is read too low by the
+# difference (the sink holds no more than its depth), so it decides nothing and sets no latch. The slack is the same as the shim's
+# NEAR_END_SLACK_MS. A stall frame inside the slack is still decided and is read too low by up to 1000 ms on top of the ordinary under-read of
+# the player buffer (414 to 999 ms on record), so once per stall the lead can pass the bound of 4500 ms by up to about 500 ms (review RR1-IN-03);
+# the end-gap frames on record (2916 to 3000 ms) need less than 100 ms of the slack, a smaller slack would trade this against skipping a real one.
+use constant CONNECT_LEAD_STALL_MS => 1000;
+# 95.1-01 review RR1-IN-02: the sink depth the shim falls back to (VSINK_MS_DEFAULT in fake-libpulse.c) where SPOTON_FAKEPULSE_VSINK_MS is
+# unset or invalid. A constant of its own: it follows the shim, not the lead target CONNECT_LEAD_MS (both are 3000 today).
+use constant CONNECT_LEAD_SINK_DEFAULT_MS => 3000;
+# 95.1-05 (debug conn02-xfade-change2-no-topup): how far short of the title end the extrapolated anchor of a `buffering` frame may lie and still
+# be read as the end of the title (_connectLeadEndShape). The recorded end-gap frame came 44 ms after the daemon's clock reached the title end;
+# with the hi-res anchor time the whole-second bias is gone. A smaller slack skips a real end whose frame comes a little early, a larger one lets
+# through a backward app seek of about the sink depth made that far before the clock reaches the end (one top-up of the amount a real end posts).
+use constant CONNECT_LEAD_END_SLACK_MS => 500;
+# The player's decoded, not yet played audio as LMS keeps it (Client::outputBufferFullness, bytes): 44100 frames of 8
+# bytes per second, LMS's own conversion in Slim/Player/Player.pm and Slim/Player/StreamingController.pm. The output
+# buffer holds the lead plus what the shim's virtual sink still holds (see _playerBufferLead).
+# Blind spot 2 (P4 of the 95.1-01 contract): the read assumes 44.1 kHz at 8 bytes per frame. A player that resamples its output
+# over-reads, so a lead is reported that the stream does not have and nothing is posted for it: the old gap can remain, the safe
+# direction in both modes. A read that is too high never trips the report check (it takes short to 0).
+use constant PLAYER_OUT_BYTES_PER_S => 352800;
+# The shim request of the Connect top-up: takes audio out of the virtual sink WITHOUT ending the stream (no early EOF).
+use constant TOP_UP_PATH => '/top-up';
 # End-gap early EOF: how long after the daemon's change a skip into the early-opened title still
 # seeks it back (earlyServed, see _hangTrackChanged): past the hit tolerance the position does it.
 use constant EARLY_SERVED_S => 2.5;
@@ -800,6 +850,7 @@ sub shutdown {
 
     $self->_cancelHangWatch('shutdown');    # 79-78 D-50
     $self->_earlyEndClear('shutdown');
+    delete $self->observed->{connectContinue};    # 95-14 SA-1: kept out of _earlyEndClear, which only runs while the mode is not connect (review IN-01)
     Slim::Utils::Timers::killTimers($self, \&_t1Fire);
     Slim::Utils::Timers::killTimers($self, \&_watchdogRound2);
     # 79-51 runaway D1: a held resume does not outlive the instance (the 82-46 rule).
@@ -890,6 +941,7 @@ sub requestTrack {
         $errorCb->('PROBLEM_OPENING', 'invalid uri') if $errorCb;
         return 0;
     }
+    $self->_connectLeadBudgetReset('start') if ($opts->{source} // '') eq 'getNextTrack' && $self->_lmsPlayersStopped;    # 95.1-01 S2: LMS asks with its players stopped (start, skip, jump), a new lead generation
 
     # 84.1 D-01(b): any requestTrack call is a re-entry into browse/connect
     # -- the stop-triggered leave's autoplay-guard marker no longer applies
@@ -1768,7 +1820,13 @@ sub noteSeekIntent {
     $self->observed->{lastPlaybackCmdAt} = Time::HiRes::time();    # 79-78 D-50: the seek burst that follows is no stall
     delete $self->observed->{nearEnd};    # end-gap early EOF: a seek voids the title-end mark (the shim's flush does too)
     delete $self->observed->{prefetchContinue};    # 90-07: and the continuation mark (LMS reopens the stream)
+    delete $self->observed->{connectContinue};     # 95-14 SA-1: and the connect mark (an LMS seek restart keeps LMS's own threshold)
     $self->_nearEndWaitEnd;               # Fable recheck 2 R2-01: and the wait for its reply
+    # 95-15 SA-2: a seek opens a new end gap for the title: its next end is a new Connect top-up decision. No lead-unknown
+    # marker is set here, in either mode: Connect reads the player's buffer, never songTime (POLICY_95_15), and in Browse
+    # a marker would take the songTime top-up from every title after an LMS seek (LT-8).
+    delete $self->observed->{connectLeadFor};
+    $self->_connectLeadBudgetReset('seek');    # 95.1-01 S1: a seek in LMS restarts the stream, a new lead generation
 
     main::DEBUGLOG && $log->is_debug && $log->debug(
         "Control: noteSeekIntent($uri, $target_ms) (" . ($self->mac // '?') . ")"
@@ -5531,6 +5589,10 @@ sub _onFrameTrackChanged {
                 "Control: the daemon reached $uri, a title SpotOn queued for LMS before the Spotify app took over -- skipping it (skip_next) ("
                 . ($self->mac // '?') . ")");
             $self->observed->{leftoverSkip} = { uri => $uri, until => Time::HiRes::time() + LEFTOVER_CONSUME_S };
+            # 95-14 WR-01: the daemon left the marked title; this frame never reaches _hangTrackChanged (which
+            # drops the connect mark for a change to another title), so the mark ends here: the stream LMS
+            # opens behind this skip's flush keeps LMS's own threshold.
+            delete $self->observed->{connectContinue};
             $self->_execute([ { op => 'send', cmd => 'skip_next', wireArgs => [], slot => undef } ]);
             return;
         }
@@ -6258,6 +6320,8 @@ sub _hangTrackChanged {
     delete @{$o}{qw(hangPre playingSince refusedSuspect)};    # 93-04: a title change retires the refusal suspicion
     # 90-07: the continuation mark ends with a change to another title
     delete $o->{prefetchContinue} if ref($o->{prefetchContinue}) eq 'HASH' && ($o->{prefetchContinue}{uri} // '') ne $uri;
+    # 95-14 SA-1: the connect mark ends with a change to another title too
+    delete $o->{connectContinue} if ref($o->{connectContinue}) eq 'HASH' && ($o->{connectContinue}{uri} // '') ne $uri;
     $self->_cancelHangWatch('track_changed');
     delete $o->{hangReplays} unless defined $o->{track} && $o->{track} eq $uri;
     delete $o->{earlyServed} if ref($o->{earlyServed}) eq 'HASH' && ($o->{earlyServed}{uri} // '') ne $uri;
@@ -6535,6 +6599,367 @@ sub _earlyEndTopUp {
     return ($ff, $lead);
 }
 
+
+# _playerBufferLead($self, $uri, $remainingMs) -- 95-15 SA-2 (POLICY_95_15): the Connect lead as the PLAYER reports it. The
+# client's own output buffer (the client found by the daemon's mac: this player's, not the sync master's) holds the lead
+# plus what the shim's sink still holds, because the shim hands every byte to the player when the daemon writes it:
+# lead = buffer in ms minus the remaining sink time, floored at 0. Returns
+#   ('none')                   LMS is not on this title at all (no client, no playing song, another title playing);
+#   ('unknown')                the player reports no output buffer (no accessor, no number, 0): never taken as 0;
+#   ('read', $lead, $raw)      $lead is $raw floored at 0; $raw may be negative.
+sub _playerBufferLead {
+    my ($self, $uri, $remaining) = @_;
+    my $client = eval { Slim::Player::Client::getClient($self->mac) } or return ('none');
+    my $song = eval { $client->can('playingSong') ? $client->playingSong : undef } or return ('none');
+    my $url  = eval { $song->track->url } // '';
+    my $playing = _normalizeUri($url);
+    return ('none') unless defined $playing && $playing eq $uri;
+    return ('unknown') unless eval { $client->can('outputBufferFullness') };
+    my $bytes = eval { $client->outputBufferFullness };
+    return ('unknown') unless defined $bytes && $bytes =~ /^\d+(?:\.\d+)?$/ && $bytes > 0;
+    my $raw = int($bytes * 1000 / PLAYER_OUT_BYTES_PER_S + 0.5) - $remaining;
+    return ('read', $raw < 0 ? 0 : $raw, $raw);
+}
+
+
+# _connectLeadTopUp($self, $uri, $posMs) -- 95-15 SA-2 (CONN-02, debug conn02-soloist-change-silence): the lead top-up at
+# the Connect end gap. Called for a `buffering` frame of the observed title in connect mode. At Soloist's end-gap frame
+# (the title's last frame written, the sink still holding about its depth) the shim is asked to take audio out of its
+# virtual sink WITHOUT ending the old stream (POST /top-up?ff=<ms>, not /near-end): the daemon then changes title that
+# much earlier while the player still plays every byte, so the player's lead over the daemon grows to the target and the
+# successor's first bytes reach it before its output runs empty. The daemon's own change still plants the boundary and
+# gives LMS its next entry; there is no early EOF in Connect.
+# Once per title end (connectLeadFor: a decision that posted nothing counts as well; a frame of the same title that is not
+# in the end gap, a reposition or a replay, drops it, and so does a new observed title). Only for a known duration and a
+# frame within the near-end bound (_hangNearEnd), so a reposition in the middle of a title never tops up, and not for a
+# frame that is a reposition itself (WR-04): a jump against the anchor of this title, or an own play or seek or a title
+# change in flight. The lead is ALWAYS the player's own output buffer (_playerBufferLead, POLICY_95_15: no songTime, no
+# marker, no pref or constant that switches it); where the player reports none nothing is posted. The bound target +
+# CONNECT_UNDERREAD_MS holds while the read lies at most that far below the real lead; a raw read that is lower than the
+# budget below 0 proves it blown (the real lead cannot be negative), so it posts nothing (`lead unknown`).
+# ff is the target minus the lead, never above what is left of the title and never below 0. Returns the INFO line it
+# wrote (the tests read it; INFOLOG is a constant 0 there), undef where nothing was decided.
+# 95.1-01 (WR-03, the budget contract of plan 95.1-01): per lead generation (the span between two LMS stream restarts: a seek in LMS,
+# or LMS asking for a title with its players stopped) the reads are held against the top-up applied between them (_connectLeadCheck).
+# A generation whose reads leave more than CONNECT_UNDERREAD_MS of applied top-up unshown is in budget mode: the top-up is then limited
+# to B - open - (lead - first) (_connectLeadDecide), B = target + CONNECT_UNDERREAD_MS - CONNECT_LEAD_BASELINE_MS, and charged with
+# what the shim applied (the reply settles it). A read that shows a top-up posted in budget mode takes the generation back. In report
+# mode the decision is exactly the one accepted in 95-16.
+# Not only _hangNearEnd ends the test: a frame whose remaining time lies above the sink depth plus CONNECT_LEAD_STALL_MS (review WR-03) decides
+# nothing, sets no latch and writes no line, at any log level (review RR1-IN-01; in Connect a true end-gap frame skipped for a remaining time
+# of more than 1000 ms in the shim's ring, or for a wrong depth on this side, falls back to the old gap and leaves no line: a field report "gap
+# at a title change, no top-up line" has that reading as well as "no `buffering` frame"; the rule of plan 95.1-02 names it).
+# 95.1-05 (WR-04 end shape, user decision 2026-12-04 "fix before beta.2"): the daemon announces a title entered by a change without a pause
+# when it starts writing it, about one sink depth before it is heard, and its position clock runs from there. At that title's end-gap frame
+# the anchor projection therefore lies about one sink depth above the frame, which the jump test of WR-04 read as an app seek (no line, no
+# latch, no post). A frame that meets the jump test is still a title end when _connectLeadEndShape holds (a backward jump of about the sink
+# depth whose projection lies at the title end, within CONNECT_LEAD_END_SLACK_MS). The jump test projects the anchor from its hi-res time
+# seen_hr (seen_at, a whole second, only where an anchor has none). _positionMsOf and _observedPositionMs are unchanged.
+# Review WR-01: _detectSeek judges the same frame about 100 lines later in the frame handler, on whole seconds and with no end shape, and read this
+# title end as an app seek in most clock phases (a seek echo to LMS and the latch dropped that is set below). So the top-up hands its verdict on the
+# frame to the handler: the optional hash ref $out gets title_end = 1 where the decision of this title end is taken and the frame lies at most one
+# sink depth before the title end; the handler passes it as the fifth argument of the _detectSeek call of its connect branch, and _detectSeek then
+# returns without an echo and without touching the latch (position_sync and Browse pass nothing). A true end of a gaplessly entered title whose jump
+# lies above sink + 1000 ms still returns without a line, a latch or a post (review IN-04; the frame handled more than about a second late, or an
+# anchor that old in whole seconds where seen_hr is missing), a third silent reading of "gap at a title change, no top-up line".
+sub _connectLeadTopUp {
+    my ($self, $uri, $posMs, $out) = @_;
+
+    return undef unless ($self->mode // '') eq 'connect';
+    return undef unless defined $uri && defined $posMs;
+    return undef unless $prefs->get('soloistEarlyEnd') // 1;
+    my $target = $prefs->get('soloistConnectLeadMs') // CONNECT_LEAD_MS;
+    return undef unless $target =~ /^\d+$/ && $target > 0;
+    my $o = $self->observed;
+    unless ($self->_hangNearEnd($uri, $posMs)) {
+        delete $o->{connectLeadFor} if defined $o->{connectLeadFor} && $o->{connectLeadFor} eq $uri;
+        return undef;
+    }
+    return undef if defined $o->{connectLeadFor} && $o->{connectLeadFor} eq $uri;
+    # WR-04: a reposition that lands inside the near-end bound is no title end (the same exclusions as _connectRepositionKeep,
+    # and the jump test of _detectSeek with its frozen-report exemption)
+    return undef if $o->{pendingChange};
+    my $pending = $self->pending;
+    return undef if ref($pending) eq 'HASH' && defined $pending->{cmd} && ($pending->{cmd} eq 'play' || $pending->{cmd} eq 'seek');
+    my $anchor = $o->{anchor};
+    if (ref($anchor) eq 'HASH' && defined $anchor->{uri} && $anchor->{uri} eq $uri && defined $anchor->{position_ms}) {
+        my $expected = _positionMsOf({ status => $o->{status}, anchor => { %$anchor, seen_at => ($anchor->{seen_hr} // $anchor->{seen_at}) } },
+            Time::HiRes::time());
+        return undef if defined $expected && abs($posMs - $expected) / 1000 > SEEK_THRESHOLD
+            && abs($posMs - $anchor->{position_ms}) >= FROZEN_POSITION_TOLERANCE_MS
+            && !$self->_connectLeadEndShape($uri, $posMs, $expected);
+    }
+    my $dur = $self->_effectiveDuration($uri);
+    my $remaining = int($dur * 1000 - $posMs);
+    $remaining = 0 if $remaining < 0;
+    return undef if $remaining > $self->_connectLeadSinkMs + CONNECT_LEAD_STALL_MS;    # 95.1-01 WR-03: a stall frame above the sink depth is no title end
+
+    my ($state, $lead, $raw) = $self->_playerBufferLead($uri, $remaining);
+    return undef if $state eq 'none';    # LMS is not on this title: nothing to read, nothing logged
+    $o->{connectLeadFor} = $uri;    # the one decision of this title end, taken from here on
+    $out->{title_end} = 1 if ref($out) eq 'HASH' && $remaining <= $self->_connectLeadSinkMs;    # review WR-01: _detectSeek keeps this frame's verdict
+
+    my $src = $state eq 'read' ? 'player_buffer' : 'none';
+    $lead = undef if $state eq 'read' && $raw < -CONNECT_UNDERREAD_MS;    # the bound's premise is blown: no read
+    # 95.1-01: the lead generation of this player (created at its first decided title end), the report check and the budget
+    my $gen = $self->_connectLeadGen('create');
+    $gen->{ends}++;
+    $gen->{uri}   = $uri;
+    $gen->{lines} = [];
+    my $budget = $self->_connectLeadBudget($target);
+    $self->_connectLeadCheck($gen, $uri, $lead, $budget, $raw + $remaining) if defined $lead;    # before the decision of this title end
+    my ($ff, $outcome) = (0, 'not posted: lead unknown');
+    if (defined $lead) {
+        if ($lead >= $target) {
+            $outcome = 'not posted: lead at target';
+        }
+        else {
+            $ff = $target - $lead;
+            $ff = $remaining if $ff > $remaining;
+            if ($ff > 0) {
+                ($ff, $outcome) = $self->_connectLeadDecide($gen, $lead, $ff, $budget);
+            }
+            else {
+                $outcome = 'not posted: no time left';
+            }
+        }
+    }
+    my $line = "Control: connect lead top-up $uri: lead=" . (defined $lead ? $lead : 'unknown')
+        . " src=$src target=$target ff=$ff remaining=$remaining -- $outcome (" . ($self->mac // '?') . ")";
+    main::INFOLOG && $log->is_info && $log->info($line);
+    return $line;
+}
+
+# _connectLeadEndShape($self, $uri, $posMs, $expected) -- 95.1-05 (debug conn02-xfade-change2-no-topup): 1 where a frame that meets the WR-04 jump test
+# is the end-gap frame of a title entered by a change without a pause, else 0. The recorded frame (95.1-04 multi n=2 change 2): position 76080 of a
+# 79066 ms title, anchor projection 79110 (79254 from the whole-second time). All three hold: (a) the frame lies BEHIND the projection (signed, never
+# abs: a forward jump is an app seek); (b) the jump is about one sink depth (abs(back - sink) <= CONNECT_LEAD_STALL_MS, the slack of WR-03); (c) the
+# duration is known and the projection has reached the title end within CONNECT_LEAD_END_SLACK_MS (the daemon's clock is at the end). Writes nothing.
+sub _connectLeadEndShape {
+    my ($self, $uri, $posMs, $expected) = @_;
+
+    return 0 unless defined $uri && defined $posMs && defined $expected;
+    my $back = $expected - $posMs;
+    return 0 unless $back > 0;
+    return 0 unless abs($back - $self->_connectLeadSinkMs) <= CONNECT_LEAD_STALL_MS;
+    my $dur = $self->_effectiveDuration($uri);
+    return 0 unless defined $dur && $dur > 0;
+    return $expected >= $dur * 1000 - CONNECT_LEAD_END_SLACK_MS ? 1 : 0;
+}
+
+# The state of the lead generations, one per Control (Control is an array-based Slim::Utils::Accessor object, so the state is kept
+# inside-out by refaddr, as %_burstReplay is): created at the first decided title end of a generation, dropped when it ends. The
+# owner is held weakly and compared, so a Control that was collected can never hand its state to a new one at the same address.
+# _connectLeadGen($self, 'peek'|'create'|'drop') returns the state (undef where there is none); 'drop' returns the state it removed.
+{
+    my (%leadGen, $leadGenSeq);
+    sub _connectLeadGen {
+        my ($self, $how) = @_;
+        my $key = refaddr($self);
+        my $gen = $leadGen{$key};
+        if ($gen && !(defined $gen->{owner} && $gen->{owner} == $self)) {
+            delete $leadGen{$key};
+            undef $gen;
+        }
+        if ($how eq 'drop') {
+            delete $leadGen{$key};
+            return $gen;
+        }
+        return $gen if $gen || $how ne 'create';
+        delete @leadGen{ grep { !defined $leadGen{$_}{owner} } keys %leadGen };
+        $gen = $leadGen{$key} = {
+            owner => $self, gen => ++$leadGenSeq, mode => 'report', applied => 0, short => 0, open => 0,
+            first => undef, last => undef, lastbuf => undef, since => 0, ends => 0, uri => undef, lines => [], posts => [],
+        };
+        Scalar::Util::weaken($gen->{owner});
+        return $gen;
+    }
+}
+
+# _connectLeadBudget($self, $target) -- contract item 2: B = target + CONNECT_UNDERREAD_MS - CONNECT_LEAD_BASELINE_MS. Never below 0 without a clamp
+# (review WR-04): the only caller runs after the target was validated as a positive integer and CONNECT_LEAD_BASELINE_MS is not above
+# CONNECT_UNDERREAD_MS (LB-1 pins both), so B is at least the target.
+sub _connectLeadBudget {
+    my ($self, $target) = @_;
+    return $target + CONNECT_UNDERREAD_MS - CONNECT_LEAD_BASELINE_MS;
+}
+
+# _connectLeadSinkMs($self) -- the sink depth of the shim (review WR-03), read the way the shim reads SPOTON_FAKEPULSE_VSINK_MS (the daemon
+# inherits LMS's environment; fake-libpulse.c _vsink_ms_src: strtol, leading white space skipped, the whole string consumed): 0 is off, 1 to
+# 20000 is the depth, anything else CONNECT_LEAD_SINK_DEFAULT_MS. Perl never sets the variable.
+sub _connectLeadSinkMs {
+    my ($self) = @_;
+    my $e = $ENV{SPOTON_FAKEPULSE_VSINK_MS};
+    return CONNECT_LEAD_SINK_DEFAULT_MS if !defined $e || $e !~ /\A\s*[+-]?\d+\z/;
+    return $e >= 1 && $e <= 20000 ? $e + 0 : ($e == 0 ? 0 : CONNECT_LEAD_SINK_DEFAULT_MS);
+}
+
+# _connectLeadStateLine($self, $gen, $uri, $text) -- one of the three state lines (contract item 9): INFO, ends with `player=<mac>` (never
+# the MAC in brackets, so the registered evaluator does not read it as a top-up decision), no field `lead=`. Kept in $gen->{lines} for the tests.
+sub _connectLeadStateLine {
+    my ($self, $gen, $uri, $text) = @_;
+    my $line = "Control: connect lead top-up $uri: $text ends=$gen->{ends} player=" . ($self->mac // '?');
+    push @{ $gen->{lines} }, $line;
+    main::INFOLOG && $log->is_info && $log->info($line);
+    return $line;
+}
+
+# _connectLeadCheck($self, $gen, $uri, $lead, $budget, $buf) -- the report check (contract item 3) and the return from budget mode (item 5), run for
+# every title end that has a read, before its decision and never both at one read. since is the settled charge of the posts between the last
+# read and this one, rise this read minus the last. In report mode short is the applied top-up the reads have not shown (with the allowance of
+# CONNECT_LEAD_LOSS_MS), open the same without the allowance; the generation changes to budget mode when short passes CONNECT_UNDERREAD_MS.
+# In budget mode every settled top-up is charged in full (open grows by since) unless the read shows it: since above twice the allowance and
+# a rise of at least half of it ends budget mode (short and open back to 0, first stays). The first read of a generation only sets first and last.
+# $buf is the player's buffer in ms (read plus remaining time) and is always passed by the one caller, _connectLeadTopUp, which calls only with a
+# read; lastbuf is set together with first, so it is defined from the second read on (review RR1-WR-03: no defaults for either).
+sub _connectLeadCheck {
+    my ($self, $gen, $uri, $lead, $budget, $buf) = @_;
+
+    unless (defined $gen->{first}) {
+        $gen->{first} = $gen->{last} = $lead;
+        $gen->{lastbuf} = $buf;
+        return;
+    }
+    my $since = $gen->{since};
+    my $rise  = $lead - $gen->{last};
+    my $brise = $buf - $gen->{lastbuf};    # the buffer's own rise: the read minus the remaining time moves with that time alone for a flat report
+    $_->{consumed} = 1 for @{ $gen->{posts} };
+    $gen->{posts} = [];
+    if ($gen->{mode} eq 'report') {
+        my $d     = $since - CONNECT_LEAD_LOSS_MS - $rise;
+        my $short = $gen->{short} + ($since < $d ? $since : $d);
+        $short = 0 if $short < 0;
+        $gen->{open} += ($since < $since - $rise ? $since : $since - $rise) if $d > 0;
+        $gen->{short} = $short;
+        $gen->{open}  = 0 if $short == 0;
+        if ($short > CONNECT_UNDERREAD_MS) {
+            $gen->{mode} = 'budget';
+            $self->_connectLeadStateLine($gen, $uri, "budget mode on reason=short_read short=$short open=$gen->{open} budget=$budget");
+        }
+    }
+    elsif ($since > 2 * CONNECT_LEAD_LOSS_MS && 2 * $brise >= $since) {
+        @{$gen}{qw(mode short open)} = ('report', 0, 0);
+        $self->_connectLeadStateLine($gen, $uri, "report mode back reason=shown rise=$brise topup=$since");
+    }
+    else {
+        $gen->{open} += $since;
+    }
+    $gen->{last}    = $lead;
+    $gen->{lastbuf} = $buf;
+    $gen->{since}   = 0;
+    return;
+}
+
+# _connectLeadDecide($self, $gen, $lead, $ff, $budget) -- the post of a title end that has time left and a lead below the target (item 5):
+# report mode posts $ff as it is; budget mode limits it to B - open - (lead - first). Returns (ff, outcome): `posted`, `posted: budget` where
+# the budget cut ff, `not posted: budget` where nothing is left, `post failed` as before.
+sub _connectLeadDecide {
+    my ($self, $gen, $lead, $ff, $budget) = @_;
+    my $word = 'posted';
+    if ($gen->{mode} eq 'budget') {
+        my $left = $budget - $gen->{open} - ($lead - $gen->{first});
+        return (0, 'not posted: budget') if $left <= 0;
+        if ($left < $ff) {
+            $ff   = $left;
+            $word = 'posted: budget';
+        }
+    }
+    my $sent = $self->_connectLeadPost($gen, $ff);
+    return ($ff, $sent eq 'posted' ? $word : $sent);
+}
+
+# _connectLeadPost($self, $gen, $ff) -- POST /top-up?ff=<ms>, charged with what the shim applied (item 7). The ff is charged at post time and
+# the reply to the same request settles it (_connectLeadSettle). The four ways a post fails to be read back, told apart here with no change
+# to _postBoundaryRead or _loopbackSend: (1) no daemon or no stream port: nothing sent, `post failed`, charge 0. (2) `unavailable` (no
+# Slim::Networking::Select, a bare harness): sent without a reply, `posted`, full charge. (3) `failed` from a refused connect: _loopbackSend's
+# eval died at `connect: ` before its write, no byte left, `post failed`, charge 0. (4) `failed` after a partial write: bytes left, `post failed`,
+# full charge. 3 and 4 return the same word; the text of the dying eval tells them apart (`$@` is read directly after the call; where it is
+# not there for any reason the full charge stays, the safe direction). Returns the outcome word.
+sub _connectLeadPost {
+    my ($self, $gen, $ff) = @_;
+    my $daemon = $self->daemon;
+    my $port   = $daemon && $daemon->_streamPort;
+    return 'post failed' unless $port;
+    my $post = { gen => $gen->{gen}, ff => $ff, charge => $ff, consumed => 0, done => 0 };
+    my $armed = $self->_postBoundaryRead(TOP_UP_PATH . '?ff=' . $ff, sub { $self->_connectLeadSettle($post, $_[0]); }, 'asked', \&_parseTopUpReply);
+    my $err   = $@;
+    if (ref($armed) eq 'CODE') {    # review IN-01: the handle that ends the wait stays with the generation, a reset calls it
+        $post->{abort} = $armed;
+        $gen->{waits} = [ grep { !$_->{done} } @{ $gen->{waits} || [] }, $post ];
+    }
+    my $word  = 'posted';
+    if (!ref($armed) && $armed eq 'failed') {
+        $word = 'post failed';
+        $post->{charge} = 0 if defined $err && !ref($err) && $err =~ /^connect: /;
+    }
+    if ($post->{charge} > 0) {
+        $gen->{applied} += $post->{charge};
+        $gen->{since}   += $post->{charge};
+        push @{ $gen->{posts} }, $post;
+    }
+    return $word;
+}
+
+# _connectLeadSettle($self, $post, $reply) -- the shim's reply to the post (item 7): `applied=<ms> asked=<ms>` settles the charge to the
+# applied figure (between 0 and the asked ff), `refused reason=<word> asked=<ms>` to 0. A reply that is not readable (the cap, no `asked=`)
+# keeps the full charge. A reply after a reset belongs to an older generation and is dropped, so is one after _shutDown. A reply that comes
+# after a read has used the charge corrects the applied sum only.
+sub _connectLeadSettle {
+    my ($self, $post, $reply) = @_;
+    $post->{done} = 1;
+    delete $post->{abort};    # review RR1-WR-01: the wait is over; the handle holds $release and $release holds this Control
+    return if $self->_shutDown;
+    my $gen = $self->_connectLeadGen('peek') or return;
+    return unless $gen->{gen} == $post->{gen} && ref($reply) eq 'HASH';
+    return unless defined $reply->{asked} && $reply->{asked} =~ /^\d+$/;
+    my $settled;
+    if (defined $reply->{applied} && $reply->{applied} =~ /^\d+$/) {
+        $settled = $reply->{applied} > $post->{ff} ? $post->{ff} : $reply->{applied};
+    }
+    elsif ($reply->{refused}) {
+        $settled = 0;
+    }
+    return unless defined $settled;
+    my $delta = $settled - $post->{charge};
+    $post->{charge} = $settled;
+    $gen->{applied} += $delta;
+    $gen->{since}   += $delta unless $post->{consumed};
+    return;
+}
+
+# _connectLeadBudgetReset($self, $reason) -- the end of a lead generation (item 8): a seek in LMS (`seek`, noteSeekIntent) or LMS asking for a
+# title with its players stopped (`start`, requestTrack). Drops the state; writes the `lead generation ended` line only when the generation
+# decided at least one title end, so a reset in a generation without a Connect decision (every Browse reset) writes nothing and leaves
+# nothing behind. Returns the line it wrote.
+sub _connectLeadBudgetReset {
+    my ($self, $reason) = @_;
+    my $gen = $self->_connectLeadGen('drop') or return undef;
+    $_->{abort}->() for grep { !$_->{done} && ref($_->{abort}) eq 'CODE' } @{ $gen->{waits} || [] };    # review IN-01: no watcher or cap timer outlives the generation
+    return undef unless $gen->{ends} > 0;
+    my $line = "Control: connect lead top-up " . ($gen->{uri} // '?') . ": lead generation ended reason=$reason mode=$gen->{mode}"
+        . " ends=$gen->{ends} spent=$gen->{applied} player=" . ($self->mac // '?');
+    main::INFOLOG && $log->is_info && $log->info($line);
+    return $line;
+}
+
+# _parseTopUpReply($raw, $reason) -- the shim's reply to POST /top-up (`applied=<ms> asked=<ms>` or `refused reason=<word> asked=<ms>`,
+# fake-libpulse.c _serve_top_up) as a hash: { asked, applied } or { asked, refused => 1, reason }. Without a recognisable body it is
+# `asked => 'unknown'` with a reason, never a guess.
+sub _parseTopUpReply {
+    my ($raw, $reason) = @_;
+
+    my (undef, $body) = split /\r\n\r\n/, ($raw // ''), 2;
+    my %f;
+    if (defined $body) {
+        $f{$1} = $2 while $body =~ /\b(\w+)=(\S+)/g;
+        if (defined $f{asked} && $f{asked} =~ /^\d+$/) {
+            return { asked => $f{asked}, refused => 1, reason => ($f{reason} // 'unknown') } if $body =~ /^\s*refused\b/;
+            return { asked => $f{asked}, applied => $f{applied} } if defined $f{applied} && $f{applied} =~ /^\d+$/;
+        }
+    }
+    return { asked => 'unknown', reason => ($reason // 'no_asked') };
+}
+
 # _earlyEndPlan($self, $uri, $posMs, $opts, $successCb, $now) -- end-gap early EOF, the planner
 # side: LMS asks for the daemon's queue head while the daemon is still on the title marked by
 # _postNearEnd and within its reported remaining time (+ EARLY_END_WAIT_S), and LMS advanced by
@@ -6633,12 +7058,22 @@ sub _lmsPlayersStopped {
 # 90-07: also 1 for the title the continuation mark names (_prefetchContinueMark: the daemon changed to
 # SpotOn's queued successor by itself, without an end-gap frame) while its PREFETCH_CONTINUE_S run and
 # LMS's players are not stopped (_lmsPlayersStopped fails closed: a skip or jump keeps LMS's threshold).
+# 95-14 SA-1: in connect mode the answer comes from the connect mark only (_connectContinueMark: the
+# successor of a live title change), under the same time bound and players rule; nothing of the Browse
+# state is read there, and the connect mark is read nowhere in Browse. Any other mode: 0.
 sub earlyEndContinues {
     my ($self, $url) = @_;
-    return 0 unless $self->mode eq 'browse';
+    my $mode = $self->mode;
+    return 0 unless $mode eq 'browse' || $mode eq 'connect';
     my $uri = _continuesUri($url);
     return 0 unless defined $uri;
-    my $o  = $self->observed;
+    my $o = $self->observed;
+    if ($mode eq 'connect') {
+        my $cc = $o->{connectContinue};
+        return 0 unless ref($cc) eq 'HASH' && defined $cc->{uri} && $uri eq $cc->{uri};
+        return 0 if Time::HiRes::time() > ($cc->{until} // 0);
+        return $self->_lmsPlayersStopped ? 0 : 1;
+    }
     my $ee = $o->{earlyEnd};
     return 1 if ref($ee) eq 'HASH' && defined $ee->{uri} && $uri eq $ee->{uri};
     my $pc = $o->{prefetchContinue};
@@ -6685,6 +7120,40 @@ sub _prefetchContinueMark {
     $self->observed->{prefetchContinue} = { uri => $uri, from => $prev, until => Time::HiRes::time() + PREFETCH_CONTINUE_S };
     my $line = "Control: end gap $prev -> $uri: early EOF not used (the daemon sent no end-gap frame), "
         . "continuation threshold for LMS's stream of the successor (" . ($self->mac // '?') . ")";
+    main::INFOLOG && $log->is_info && $log->info($line);
+    return $line;
+}
+
+# _connectContinueMark($self, $pc, $reply) -- 95-14 SA-1 (.planning/debug/resolved/conn02-soloist-change-silence.md,
+# lever SA-1, gap SC1 of 95-VERIFICATION.md): the shim's boundary reply to a Connect title change says
+# via=live (the old title was still being streamed: a natural end, the successor follows gaplessly or
+# end-gapped). Measured on the rig: the successor is attached 441..899 ms after the daemon's change while the
+# old audio still plays, and then waits 1955..2675 ms for LMS's 255 KB start threshold and the rebuffer behind
+# it, although the shim already holds 1.5..1.9 s of it. The mark lets earlyEndContinues answer 1 for the
+# successor's url for PREFETCH_CONTINUE_S, so bufferThreshold gives that stream EARLY_END_BUFFER_KB (20). It
+# lives under its own key (observed.connectContinue) so that no Browse state answers in Connect and the
+# reverse; _resolvePendingChange calls this BEFORE it emits the `change`, so LMS cannot open the successor
+# before the mark exists. A reply with a reason (no_reply, the cap) and via=departed (a skip's flush, a
+# context switch) set none: those keep LMS's own threshold. The hidden pref soloistEarlyEnd 0 switches it off
+# with the rest of the early end. Returns the INFO line it wrote, else undef.
+sub _connectContinueMark {
+    my ($self, $pc, $reply) = @_;
+    return undef unless $prefs->get('soloistEarlyEnd') // 1;
+    return undef unless $self->mode eq 'connect';
+    return undef unless $self->_emitAllowed;    # 95-14 WR-02: no mark and no line for a `change` _emit will drop
+    return undef unless ref($pc) eq 'HASH' && ref($reply) eq 'HASH';
+    return undef if defined $reply->{reason};
+    return undef unless ($reply->{via} // '') eq 'live';
+    my $uri = _normalizeUri($pc->{uri});
+    return undef unless defined $uri;
+    $self->observed->{connectContinue} = {
+        uri   => $uri,
+        from  => ($pc->{prevId} // ''),    # diagnostic only: no reader (review IN-04)
+        until => Time::HiRes::time() + PREFETCH_CONTINUE_S,
+    };
+    my $line = "Control: connect change " . ($pc->{prevId} // '') . " -> " . ($pc->{id} // '')
+        . ": continuation threshold for LMS's stream of the successor (via=live anchor=" . ($reply->{anchor} // '?')
+        . ") (" . ($self->mac // '?') . ")";
     main::INFOLOG && $log->is_info && $log->info($line);
     return $line;
 }
@@ -6938,6 +7407,7 @@ sub _onFramePlaybackState {
         # 79 D-31: status and track as they were BEFORE this frame (both are overwritten below).
         my $hrPrevStatus = $self->observed->{status};
         my $hrPrevTrack  = $self->observed->{track};
+        my %tuOut;    # 95.1-05 WR-01: the lead top-up's verdict on this frame, for the _detectSeek call below
 
         if (defined $uri && $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)$/) {
             my $newId = $1;
@@ -6949,6 +7419,11 @@ sub _onFramePlaybackState {
             # D-34 R2 (79-50): decided HERE, before observed.track is overwritten below
             # -- the keep needs the title as it was before this frame.
             $self->_connectRepositionKeep($msg, $uri, $hrPrevTrack) if $mode eq 'connect';
+            # 95-15 SA-2: the end-gap `buffering` frame of the observed title tops the lead up (not the re-load `playing` variant)
+            if ($mode eq 'connect' && ($msg->{status} // '') eq 'buffering' && defined $hrPrevTrack && $hrPrevTrack eq $uri) {
+                my $tuPos = ref($msg->{position}) eq 'HASH' ? $msg->{position}{position_ms} : $msg->{position};
+                $self->_connectLeadTopUp($uri, $tuPos, \%tuOut);
+            }
             $self->_noteLoadState($uri, $msg->{status});    # 79-52: AFTER the keep decision of this frame
 
             # Phase 82-03 flagged assumption (T-1, "Reconnect mitten in
@@ -6974,6 +7449,9 @@ sub _onFramePlaybackState {
             }
 
             $self->_noteItemKind($uri);    # 79-68
+            # 95-15 IN-02: the Connect top-up latch belongs to a title end; a new observed title drops it, so the same title
+            # coming round again (A, B, A) decides its next end afresh. Nothing else resets it at a title change.
+            delete $self->observed->{connectLeadFor} if !defined $prev || $prev ne $uri;
             $self->observed->{track} = $uri;
             $self->_clearAutoplayPausedUnless($uri);    # 84-26 R2 clear (b)
 
@@ -7041,7 +7519,7 @@ sub _onFramePlaybackState {
                 : $msg->{position};
             if (defined $posMs) {
                 if ($mode eq 'connect' && defined $self->observed->{anchor}) {
-                    $self->_detectSeek($posMs, time());
+                    $self->_detectSeek($posMs, time(), undef, $tuOut{title_end});
                 }
                 elsif ($mode eq 'browse' && defined $self->observed->{anchor}) {
                     # D-34 (79-48): an app seek / previous during Browse
@@ -8507,7 +8985,7 @@ sub _observedPositionMs {
     return _positionMsOf($self->observed, $now);
 }
 
-# _detectSeek($self, $posMs, $now) -- 1:1 from SoloistWS::_detectSeek:839-848,
+# _detectSeek($self, $posMs, $now, $browse, $titleEnd) -- 1:1 from SoloistWS::_detectSeek:839-848,
 # rebased onto observed.anchor (position_ms/seen_at) and observed.status
 # (paused/stopped = frozen baseline) instead of the old lastPositionMs/
 # lastPositionTs/sessionPaused accessors. Only ever called from mode=connect
@@ -8515,8 +8993,10 @@ sub _observedPositionMs {
 # site, not in here (CR-S1 divergence, preserved). The rebasing itself now
 # goes through _observedPositionMs (82-08 CR-01) -- unchanged behavior, one
 # fewer place carrying the anchor math.
+# $titleEnd (95.1-05 review WR-01, only the playback_state call of the connect branch passes it): the lead top-up took the title-end decision on
+# this very frame, so the jump is the end of a title and no app seek (the frame lies at most one sink depth before the title end).
 sub _detectSeek {
-    my ($self, $posMs, $now, $browse) = @_;
+    my ($self, $posMs, $now, $browse, $titleEnd) = @_;
 
     my $expectedMs = $self->_observedPositionMs($now) // 0;
     my $deltaSec   = abs($posMs - $expectedMs) / 1000;
@@ -8554,6 +9034,18 @@ sub _detectSeek {
             $self->_forwardBrowseSeek($posMs);
             return;
         }
+        # 95.1-05 (review WR-01): the top-up's own verdict on this frame (hi-res projection, end shape, WR-03 rule) holds; a second judgement on whole
+        # seconds would send a seek to LMS and drop the latch of the title end that was just decided.
+        if ($titleEnd) {
+            main::INFOLOG && $log->is_info && $log->info(sprintf(
+                "Control: position report %.3fs is the title end the lead top-up decided on this frame -- no seek echo (%s)",
+                $posMs / 1000, ($self->mac // '?')
+            ));
+            return;
+        }
+        # 95-15 SA-2: the Connect app seek opens a new end gap for the title (its next end is a new top-up decision). It marks
+        # nothing: Connect reads the player's output buffer, never songTime (POLICY_95_15).
+        delete $self->observed->{connectLeadFor};
         $self->_emit('seek', sprintf('%.3f', $posMs / 1000));
     }
 }
@@ -8653,6 +9145,7 @@ sub _transportClosed {
     # fallback still fires (observed.track is gone, so its 'track eq B' guard cannot stop it) and
     # reconciles into the ws-down deferral.
     $self->_earlyEndClear('transport closed');
+    delete $self->observed->{connectContinue};    # 95-14 SA-1: the mark belonged to the closed connection
     $self->_reloadForget;    # 79-52
     # 85-07 D-09: the Up Next cache describes the queue of a connection that
     # is gone; the next queue_changed / get_queue reply rebuilds it.
@@ -9064,6 +9557,9 @@ sub _resolvePendingChange {
     else {
         main::INFOLOG && $log->is_info && $log->info($self->_boundaryReplyLine($reply));
     }
+
+    # 95-14 SA-1: the continuation mark of a live change, BEFORE the `change` goes out (LMS opens the successor behind it).
+    $self->_connectContinueMark($pc, $reply);
 
     $self->_emit('change', $pc->{id}, $pc->{prevId}, undef, $via);
     for my $q (@{ $pc->{queued} }) {

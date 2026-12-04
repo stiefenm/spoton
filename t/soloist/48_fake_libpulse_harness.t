@@ -337,7 +337,16 @@ for my $want (
     qr/^ok: early-end: a not_end refusal voids an older mark \(armed, then refused, the stream stays open\)/m,
     # Fable WR-05: the T + 5 s freshness of the early record. (Its sibling, `POST /near-end is refused off-loopback`,
     # prints `skip:` on a host without a non-loopback IPv4 and is not listed, like the other off-loopback cells.)
+    # 95-15 WR-06: the same holds for `connect top-up: POST /top-up is refused off-loopback` (skip-aware, not listed).
     qr/^ok: early-end: an early record older than T \+ 5 s is stale, the \/boundary plants as before \(anchor not early\)/m,
+    # 95-15 SA-2: POST /top-up?ff= takes audio out of the virtual sink WITHOUT an early end (the Connect lead top-up)
+    qr/^ok: connect top-up: ff=500 takes 500 ms out of the virtual sink and answers applied=500 asked=500/m,
+    qr/^ok: connect top-up: the client stays attached \(no EOF\), every byte written afterwards arrives, no early-end state moves/m,
+    qr/^ok: connect top-up: ff is bounded by what the sink holds \(the sink is empty after it, a second top-up answers applied=0\)/m,
+    qr/^ok: connect top-up: an ff above NEAR_END_FF_MS_MAX is asked as the cap \(asked=10000\)/m,
+    qr/^ok: connect top-up: a stream younger than EARLY_END_MIN_STREAM_MS is refused \(refused reason=young_stream\), the sink keeps its audio/m,
+    qr/^ok: connect top-up: without an attached client the request is refused \(refused reason=no_client\)/m,
+    qr/^ok: connect top-up: a missing, empty, non-numeric, zero or negative ff is refused \(refused reason=bad_request\), the sink is untouched/m,
 ) {
     like($out, $want, "regression check present: $want");
 }

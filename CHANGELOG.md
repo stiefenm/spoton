@@ -5,6 +5,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.0-beta.2] - 2026-12-04
+
+**Installing this beta.** This is the second beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta2 as an update over 4.2.0beta1 and over 4.1.0. Restart LMS after the update.
+
+### Fixed
+- **Soloist with Spotify Connect: fewer short silences before the next title after you moved the position** - with Soloist and Spotify Connect, a title that ended on its own after you had moved the position could be followed by a short silence before the next title. SpotOn now hands the player a few seconds of music in reserve before such a title end. The cases where the silence can remain are listed under Known issues. ([#213](https://github.com/stiefenm/spoton/issues/213))
+- **Spotify Connect: the reserve against a short silence now also covers two titles that play into each other without a pause** - when an album plays two titles straight into each other, SpotOn could miss the end of the second one and leave out the reserve it builds up against a short silence at the next title change; it now recognises that title end as well.
+
+### Changed
+- **Spotify Connect: a crossfade or other transition set for the player in LMS is no longer used for Spotify Connect titles** - while the player plays a Spotify Connect session, SpotOn has LMS start each title without the transition, so the reserve SpotOn builds up against a short silence at a title change is not used up. Titles started from SpotOn's menus in LMS (Browse, Search, Library) keep the player's transition.
+
+### Known issues
+- **Soloist with Spotify Connect: a title that ends less than 12 seconds after you moved the position in LMS can still be followed by the short silence.** SpotOn does not hand the player its reserve for such a title end.
+- **Soloist with Spotify Connect: on a player that does not report its buffered audio correctly, the short silence can come back after about 30 titles in a row.** On such a player SpotOn limits the reserve it hands over, and every title end takes some of it away. The silence can then return until the next start, skip or seek in LMS.
+- **Soloist with Spotify Connect: after a real loss of the reserve the next title end can still be followed by the short silence.** When the player loses its reserve right after SpotOn has filled it (a drop-out of the audio output, a reconnect to Spotify), SpotOn cannot tell that from a wrong report of the player. The next title end then gets only a small reserve, so the short silence can occur once, and the full reserve is back as soon as the report of the player shows the reserve again. When the reserve was lost completely, or a part of it is lost at every title end, SpotOn holds the reserve back until the next start, skip or seek in LMS. A seek in the Spotify app may do the same; that was not measured.
+- **Soloist with Spotify Connect: a player that resamples its output gets no reserve.** SpotOn reads the buffer of such a player as fuller than it is, so the short silence can remain there.
+- **Soloist with Spotify Connect: the progress display of the Spotify app runs ahead of the sound.** With the reserve the display runs about 3 seconds ahead of the sound as a rule, and up to about 4.5 seconds ahead after a jump in the title; on a player whose wrong buffer report SpotOn does not detect, it can be ahead by more.
+- **Soloist with Spotify Connect switched off: switching the player off in the middle of a title loses the position.** About a minute after the player is switched off, SpotOn stops its daemon. Switching the player on again then does not continue the paused title where it stopped; it may play the next title or start the title over, and in some cases a title may start on the switched-off player for about a minute. To avoid it for now, stop playback (not just pause it) before switching the player off, or keep Spotify Connect switched on for that player. A fix is planned for the next beta. ([#203](https://github.com/stiefenm/spoton/issues/203))
+- **Soloist with Spotify Connect switched off: a player whose Spotify login has expired cannot be paired again** while Connect is off, because its daemon only runs during playback. Switch Spotify Connect on for that player, pair it in the Spotify app, then switch Connect off again.
+
 ## [4.2.0-beta.1] - 2026-12-02
 
 **Installing this beta.** This is the first beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it after 4.1.0, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta1 as an update over 4.1.0. Restart LMS after the update.
@@ -16,6 +36,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Soloist: the daemon start no longer times out when the LMS data folder is on NFS or another network or FUSE file system** - the check whether the daemon's port file is fresh no longer compares file times with the server clock, which failed when that file system's clock lagged behind; the reporter confirmed the cause. ([#244](https://github.com/stiefenm/spoton/issues/244))
 - **librespot: Next from LMS or Material no longer plays a short piece of the previous track, and the new track starts sooner** ([#236](https://github.com/stiefenm/spoton/issues/236)). Pausing and then pressing play again can still play a short piece of the old position; this is tracked separately.
 - **librespot: stopping or clearing the LMS playlist during a Spotify Connect session now pauses the session in the Spotify app**, so Play in the app continues it in LMS again (before, LMS stayed stopped).
+
+### Known issues
+- **Soloist with Spotify Connect switched off: switching the player off in the middle of a title loses the position.** About a minute after the player is switched off, SpotOn stops its daemon. Switching the player on again then does not continue the paused title where it stopped; it may play the next title or start the title over, and in some cases a title may start on the switched-off player for about a minute. To avoid it for now, stop playback (not just pause it) before switching the player off, or keep Spotify Connect switched on for that player. A fix is planned for the next beta. ([#203](https://github.com/stiefenm/spoton/issues/203))
+- **Soloist with Spotify Connect switched off: a player whose Spotify login has expired cannot be paired again** while Connect is off, because its daemon only runs during playback. Switch Spotify Connect on for that player, pair it in the Spotify app, then switch Connect off again.
 
 ## [4.1.0] - 2026-11-27
 

@@ -2483,6 +2483,93 @@ static void _serve_near_end(pending_conn_t *p, int client_fd) {
     }
 }
 
+/* 95-15 SA-2 (CONN-02): POST /top-up?ff=<ms> -- the Connect lead top-up. Takes up to ff ms of audio out of the
+ * virtual sink WITHOUT ending the stream: the client stays attached and keeps every byte already written, no
+ * title-end mark is set and none of the early-end state (g_near_end_*, g_early_end_*, g_boundary_at_pushed) is read
+ * or written, so there is no early EOF -- in Connect an early end would close LMS's stream before SpotOn has given LMS
+ * its next entry. The effect is the one of the early end's fast-forward (_early_end_check): Soloist sees the sink drain
+ * earlier, changes title that much earlier, and the player -- which still plays every byte -- is that much further
+ * ahead of the daemon when the successor's first bytes arrive.
+ * Same bound as the fast-forward: whole frames (8 bytes), at most what the sink holds, at most NEAR_END_FF_MS_MAX; an
+ * empty or stopped sink answers applied=0. The same young-stream guard (g_early_end_min_stream_ms): a stream that has
+ * not been attached that long is refused, the LMS sync skipAhead reason of EARLY_END_MIN_STREAM_MS holds for any change
+ * of the title timing. Loopback only (403 before any state is touched, like its siblings). Runs on the HTTP thread
+ * like /near-end; the sink is read and changed under g_ring.lock exactly as in _early_end_check.
+ * Reply (one line, also the timed debug-trace line `[fakepulse <ts>] top-up: <body>` that extract-run and LEAD_95_15
+ * read -- keep both word forms): `applied=<ms> asked=<ms>` or `refused reason=<young_stream|no_client|bad_request>
+ * asked=<ms>`. A missing, empty, non-numeric, zero or negative ff is bad_request (asked=0). */
+static void _serve_top_up(pending_conn_t *p, int client_fd) {
+    if (!p->from_loopback) {
+        static const char forbidden_resp[] =
+            "HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        _http_write_all(p->fd, (const unsigned char *)forbidden_resp,
+                         sizeof(forbidden_resp) - 1);
+        close(p->fd);
+        p->fd = -1;
+        p->len = 0;
+        return;
+    }
+    long ff = 0;
+    {
+        const char *eol = strstr(p->buf, "\r\n");
+        const char *hit = strstr(p->buf, "ff=");
+        if (hit != NULL && (eol == NULL || hit < eol)) {
+            char *end = NULL;
+            long v = strtol(hit + 3, &end, 10);
+            if (end != hit + 3 && v > 0) {
+                ff = v;
+                if (ff > NEAR_END_FF_MS_MAX) ff = NEAR_END_FF_MS_MAX;
+            }
+        }
+    }
+    char body[120];
+    const char *reason = NULL;
+    if (ff <= 0) {
+        reason = "bad_request";
+    } else if (client_fd < 0) {
+        reason = "no_client";
+    } else if (_hold_now_ms() - g_client_attach_ms < (int64_t)g_early_end_min_stream_ms) {
+        reason = "young_stream";
+    }
+    if (reason != NULL) {
+        snprintf(body, sizeof(body), "refused reason=%s asked=%ld\n", reason, ff);
+    } else {
+        int64_t applied_ms = 0;
+        pthread_mutex_lock(&g_ring.lock);
+        if (g_vsink.t_ms > 0) {
+            _vsink_settle_locked();
+            if (g_vsink.running && g_vsink.q_out > 0) {
+                /* whole frames (8 bytes), at most what the sink holds */
+                int64_t ffb = ((int64_t)ff * RING_BYTES_PER_SEC / 1000) & ~(int64_t)7;
+                if (ffb >= g_vsink.q_out) {
+                    ffb = g_vsink.q_out;
+                    g_vsink.frac = 0;
+                }
+                g_vsink.q_out -= ffb;
+                applied_ms = (ffb * 1000) / RING_BYTES_PER_SEC;
+            }
+        }
+        pthread_mutex_unlock(&g_ring.lock);
+        snprintf(body, sizeof(body), "applied=%lld asked=%ld\n", (long long)applied_ms, ff);
+    }
+    char reply[240];
+    int reply_len = snprintf(reply, sizeof(reply),
+        "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        (int)strlen(body), body);
+    if (reply_len > 0 && (size_t)reply_len < sizeof(reply)) {
+        _http_write_all(p->fd, (const unsigned char *)reply, (size_t)reply_len);
+    }
+    close(p->fd);
+    p->fd = -1;
+    p->len = 0;
+    BOUNDARY("top_up: %s", body);
+    if (g_debug_trace) {
+        char _ts[32];
+        _trace_ts(_ts, sizeof(_ts));
+        fprintf(stderr, "[fakepulse %s] top-up: %s", _ts, body);
+    }
+}
+
 /* End-gap early EOF: the per-tick decision (HTTP thread, after the drain and
  * the underflow edge of the tick). Plants the bounding marker at the old
  * title's last byte once the end gap is certain; the drain loop then closes
@@ -2634,6 +2721,10 @@ static int _pending_serve_control(pending_conn_t *p, int client_fd, const char *
         _serve_near_end(p, client_fd);
         return 1;
     }
+    if (_pending_is_control(p, "/top-up")) {
+        _serve_top_up(p, client_fd);    /* 95-15 SA-2: the Connect lead top-up, never a stream takeover */
+        return 1;
+    }
     return 0;
 }
 
@@ -2706,7 +2797,8 @@ static int _pending_accept(pending_conn_t *p, int client_fd, const char *via) {
         }
         if (_pending_is_control(&nc, "/boundary") || _pending_is_control(&nc, "/seek-arm")
             || _pending_is_control(&nc, "/hold-release") || _pending_is_control(&nc, "/browse-keep")
-            || _pending_is_control(&nc, "/seek-keep") || _pending_is_control(&nc, "/near-end")) {
+            || _pending_is_control(&nc, "/seek-keep") || _pending_is_control(&nc, "/near-end")
+            || _pending_is_control(&nc, "/top-up")) {
             _pending_try_read(p);
             if (p->fd >= 0 && _pending_serve_control(p, client_fd, via)) {
                 /* the earlier control request is served first */
@@ -2910,6 +3002,8 @@ static int _http_write_client(int client_fd, const unsigned char *data, size_t n
                 _serve_seek_keep(pending, client_fd);    /* 79-50 D-34 R2 */
             } else if (_pending_is_control(pending, "/near-end")) {
                 _serve_near_end(pending, client_fd);    /* end-gap early EOF */
+            } else if (_pending_is_control(pending, "/top-up")) {
+                _serve_top_up(pending, client_fd);      /* 95-15 SA-2: the Connect lead top-up */
             }
         }
         if (pending->fd >= 0 && !_pending_head_complete(pending)
@@ -3160,6 +3254,12 @@ static void *_http_thread_fn(void *arg) {
         if (_pending_is_control(&pending, "/near-end")) {
             /* End-gap early EOF: the title-end mark, never a stream takeover. */
             _serve_near_end(&pending, client_fd);
+            continue;
+        }
+
+        if (_pending_is_control(&pending, "/top-up")) {
+            /* 95-15 SA-2: the Connect lead top-up, never a stream takeover. */
+            _serve_top_up(&pending, client_fd);
             continue;
         }
 
@@ -8008,6 +8108,263 @@ static void _test_ee_env_parse(int *failures) {
     _test_hold_verdict(failures, bad == 0, name, facts);
 }
 
+/* ==================================================================== */
+/* 95-15 SA-2: POST /top-up?ff=<ms> -- lead top-up without an early end */
+/* ==================================================================== */
+
+/* The virtual sink's content in ms (settled to now). */
+static int64_t _test_tu_sink_ms(void) {
+    int64_t q;
+    pthread_mutex_lock(&g_ring.lock);
+    _vsink_settle_locked();
+    q = (g_vsink.q_out * 1000) / RING_BYTES_PER_SEC;
+    pthread_mutex_unlock(&g_ring.lock);
+    return q;
+}
+
+/* One top-up on an attached client that has read title A (about 2 s in the
+ * sink): the sink before and after, the answer, and whether the early-end state
+ * moved. The client is read for 1.5 s afterwards (no early end: no EOF). */
+typedef struct {
+    int gotA, posted, eof, extra_ok;
+    int64_t q_before, q_after;
+    long elapsed_ms;    /* wall time between the two sink reads (the sink drains in real time meanwhile) */
+    char applied[16], asked[16], word[16], reason[24];
+    int state_moved;
+    size_t late;
+} _test_tu_t;
+
+static void _test_tu_run(pa_stream *s, int port, const char *path, int young, _test_tu_t *r) {
+    char body[256];
+    memset(r, 0, sizeof(*r));
+    int fd = _test_ee_open(s, port, &r->gotA);
+    if (young) g_early_end_min_stream_ms = EARLY_END_MIN_STREAM_MS;
+    if (fd >= 0 && r->gotA) {
+        int64_t gen_before = g_near_end_gen;
+        long ff_before = g_near_end_ff_ms;
+        struct timeval tu0;
+        r->q_before = _test_tu_sink_ms();
+        gettimeofday(&tu0, NULL);
+        r->posted = _test_post_control_body(port, path, body, sizeof(body));
+        r->q_after = _test_tu_sink_ms();
+        r->elapsed_ms = _elapsed_ms(&tu0);
+        _test_body_str(body, "applied=", r->applied, sizeof(r->applied));
+        _test_body_str(body, "asked=", r->asked, sizeof(r->asked));
+        _test_body_str(body, "reason=", r->reason, sizeof(r->reason));
+        snprintf(r->word, sizeof(r->word), "%s", strncmp(body, "applied=", 8) == 0 ? "applied"
+                 : (strncmp(body, "refused ", 8) == 0 ? "refused" : "other"));
+        r->state_moved = (g_early_end_at != -1 || g_boundary_at_pushed != -1
+                          || g_near_end_gen != gen_before || g_near_end_ff_ms != ff_before);
+        r->late = _test_hold_read_window(fd, 1500, &r->eof);
+        /* the client is still attached: bytes written afterwards all arrive */
+        _test_hold_push(s, 352800, 0.25f);
+        unsigned char *sink = malloc(352800);
+        r->extra_ok = (sink && !r->eof && _test_read_bytes(fd, sink, 352800, 5000) == 0);
+        free(sink);
+        r->state_moved = r->state_moved || (g_early_end_at != -1 || g_boundary_at_pushed != -1);
+    }
+    if (fd >= 0) close(fd);
+    _test_ee_cleanup(s, port);
+}
+
+static void _test_tu_applied(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: ff=500 takes 500 ms out of the virtual sink and answers applied=500 asked=500";
+    _test_tu_t r;
+    _test_tu_run(s, port, "/top-up?ff=500", 0, &r);
+    /* IN-04: the sink also drains in real time while the request runs; what the top-up took is the fall beyond that */
+    long drop = (long)(r.q_before - r.q_after) - r.elapsed_ms;
+    char facts[300];
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d answer=%s applied='%s' asked='%s' (want 500/500) sink %lld -> %lld ms, drop=%ld (want 450..650)",
+             r.gotA, r.posted, r.word, r.applied, r.asked, (long long)r.q_before, (long long)r.q_after, drop);
+    int ok = r.gotA && r.posted && strcmp(r.word, "applied") == 0 && strcmp(r.applied, "500") == 0
+          && strcmp(r.asked, "500") == 0 && r.q_before > 700 && drop >= 450 && drop <= 650;
+    _test_hold_verdict(failures, ok, name, facts);
+}
+
+static void _test_tu_no_early_end(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: the client stays attached (no EOF), every byte written afterwards arrives, no early-end state moves";
+    _test_tu_t r;
+    _test_tu_run(s, port, "/top-up?ff=500", 0, &r);
+    char facts[240];
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d eof=%d (want 0) late_bytes=%zu (want 0) later write read=%d state_moved=%d (want 0)",
+             r.gotA, r.posted, r.eof, r.late, r.extra_ok, r.state_moved);
+    int ok = r.gotA && r.posted && !r.eof && r.late == 0 && r.extra_ok && !r.state_moved;
+    _test_hold_verdict(failures, ok, name, facts);
+}
+
+static void _test_tu_bounded(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: ff is bounded by what the sink holds (the sink is empty after it, a second top-up answers applied=0)";
+    char body[256], second[24];
+    int gotA = 0;
+    int fd = _test_ee_open(s, port, &gotA);
+    int64_t q0 = -1, q1 = -1;
+    char applied[16], asked[16];
+    applied[0] = asked[0] = second[0] = '\0';
+    int p1 = 0, p2 = 0;
+    if (fd >= 0 && gotA) {
+        q0 = _test_tu_sink_ms();
+        p1 = _test_post_control_body(port, "/top-up?ff=10000", body, sizeof(body));
+        _test_body_str(body, "applied=", applied, sizeof(applied));
+        _test_body_str(body, "asked=", asked, sizeof(asked));
+        q1 = _test_tu_sink_ms();
+        p2 = _test_post_control_body(port, "/top-up?ff=500", body, sizeof(body));
+        _test_body_str(body, "applied=", second, sizeof(second));
+    }
+    if (fd >= 0) close(fd);
+    long ap = atol(applied);
+    char facts[300];
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d/%d sink before %lld ms, applied=%ld asked=%s, sink after %lld ms (want 0), second applied='%s' (want 0)",
+             gotA, p1, p2, (long long)q0, ap, asked, (long long)q1, second);
+    int ok = gotA && p1 && p2 && q0 > 700 && ap > 0 && ap <= q0 + 50 && ap >= q0 - 300
+          && strcmp(asked, "10000") == 0 && q1 == 0 && strcmp(second, "0") == 0;
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
+static void _test_tu_cap(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: an ff above NEAR_END_FF_MS_MAX is asked as the cap (asked=10000)";
+    _test_tu_t r;
+    _test_tu_run(s, port, "/top-up?ff=99999", 0, &r);
+    char facts[200];
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d answer=%s asked='%s' (want 10000)", r.gotA, r.posted, r.word, r.asked);
+    _test_hold_verdict(failures, r.gotA && r.posted && strcmp(r.word, "applied") == 0
+                       && strcmp(r.asked, "10000") == 0, name, facts);
+}
+
+static void _test_tu_young(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: a stream younger than EARLY_END_MIN_STREAM_MS is refused (refused reason=young_stream), the sink keeps its audio";
+    _test_tu_t r;
+    _test_tu_run(s, port, "/top-up?ff=500", 1, &r);
+    long drop = (long)(r.q_before - r.q_after) - r.elapsed_ms;    /* IN-04: beyond the real-time drain */
+    char facts[260];
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d answer=%s reason='%s' (want young_stream) asked='%s' drop=%ld (want < 150) eof=%d (want 0)",
+             r.gotA, r.posted, r.word, r.reason, r.asked, drop, r.eof);
+    int ok = r.gotA && r.posted && strcmp(r.word, "refused") == 0 && strcmp(r.reason, "young_stream") == 0
+          && strcmp(r.asked, "500") == 0 && drop < 150 && !r.eof;
+    _test_hold_verdict(failures, ok, name, facts);
+}
+
+static void _test_tu_no_client(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: without an attached client the request is refused (refused reason=no_client)";
+    char body[256], word[16], reason[24];
+    word[0] = reason[0] = '\0';
+    _test_vsink_env(3000);
+    _test_hold_cleanup(port);   /* no client in the HTTP thread, clean ring */
+    int posted = _test_post_control_body(port, "/top-up?ff=500", body, sizeof(body));
+    snprintf(word, sizeof(word), "%s", strncmp(body, "refused ", 8) == 0 ? "refused" : "other");
+    _test_body_str(body, "reason=", reason, sizeof(reason));
+    char facts[160];
+    snprintf(facts, sizeof(facts), "posted=%d answer=%s reason='%s' (want no_client)", posted, word, reason);
+    _test_hold_verdict(failures, posted && strcmp(word, "refused") == 0 && strcmp(reason, "no_client") == 0, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
+static void _test_tu_bad_request(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: a missing, empty, non-numeric, zero or negative ff is refused (refused reason=bad_request), the sink is untouched";
+    static const char *paths[] = { "/top-up", "/top-up?ff=", "/top-up?ff=abc", "/top-up?ff=0", "/top-up?ff=-5" };
+    int gotA = 0, bad = 0;
+    char body[256], reason[24], facts[240];
+    facts[0] = '\0';
+    int fd = _test_ee_open(s, port, &gotA);
+    int64_t q0 = -1, q1 = -1;
+    struct timeval t0;
+    gettimeofday(&t0, NULL);
+    if (fd >= 0 && gotA) {
+        q0 = _test_tu_sink_ms();
+        gettimeofday(&t0, NULL);
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            int posted = _test_post_control_body(port, paths[i], body, sizeof(body));
+            _test_body_str(body, "reason=", reason, sizeof(reason));
+            if (!posted || strncmp(body, "refused ", 8) != 0 || strcmp(reason, "bad_request") != 0) {
+                bad++;
+                size_t used = strlen(facts);
+                snprintf(facts + used, sizeof(facts) - used, "'%s' -> '%.60s' ", paths[i], body);
+            }
+        }
+        q1 = _test_tu_sink_ms();
+    }
+    /* the sink drains in real time while the five requests run: untouched means it fell by the elapsed time only */
+    long elapsed = _elapsed_ms(&t0);
+    long extra = (long)(q0 - q1) - elapsed;
+    if (fd >= 0) close(fd);
+    if (!bad) snprintf(facts, sizeof(facts), "gotA=%d five bad requests refused, sink %lld -> %lld ms in %ld ms (taken beyond real time: %ld, want < 100)",
+                       gotA, (long long)q0, (long long)q1, elapsed, extra);
+    _test_hold_verdict(failures, gotA && bad == 0 && q0 > 700 && extra < 100, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
+/* Fable WR-06: POST /top-up from a non-loopback address is refused with 403 before any state is touched (the listener
+ * binds INADDR_ANY by design, so this guard is all that stands between a host on the LAN and "take up to 10 s out of
+ * the virtual sink per request"): the sink keeps its audio and the stream stays open. Like its sibling
+ * _test_ee_off_loopback it prints `skip:` on a host without a non-loopback IPv4 address and is not in the must-stay
+ * list of t/soloist/48_fake_libpulse_harness.t. */
+static void _test_tu_off_loopback(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: POST /top-up is refused off-loopback (403, the sink keeps its audio, the stream stays open)";
+    struct ifaddrs *ifa0 = NULL, *ifa;
+    struct in_addr lan;
+    int haveLan = 0;
+    if (getifaddrs(&ifa0) == 0) {
+        for (ifa = ifa0; ifa && !haveLan; ifa = ifa->ifa_next) {
+            if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET && (ifa->ifa_flags & IFF_UP)
+                && !(ifa->ifa_flags & IFF_LOOPBACK)) {
+                lan = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+                haveLan = 1;
+            }
+        }
+        freeifaddrs(ifa0);
+    }
+    if (!haveLan) {
+        printf("skip: %s (no non-loopback IPv4 address on this host; the loopback guard is the first statement of the handler)\n", name);
+        return;
+    }
+    int gotA = 0, eof = 0;
+    char lresp[128];
+    lresp[0] = '\0';
+    size_t llen = 0, got = 0;
+    int64_t q0 = -1, q1 = -1;
+    struct timeval t0;
+    gettimeofday(&t0, NULL);
+    int fd = _test_ee_open(s, port, &gotA);
+    if (fd >= 0 && gotA) {
+        q0 = _test_tu_sink_ms();
+        gettimeofday(&t0, NULL);
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in la;
+        memset(&la, 0, sizeof(la));
+        la.sin_family = AF_INET;
+        la.sin_addr = lan;
+        la.sin_port = htons((uint16_t)port);
+        if (lfd >= 0 && connect(lfd, (struct sockaddr *)&la, sizeof(la)) == 0) {
+            static const char lreq[] = "POST /top-up?ff=2000 HTTP/1.0\r\nConnection: close\r\n\r\n";
+            if (write(lfd, lreq, sizeof(lreq) - 1) > 0) {
+                for (int i = 0; i < 30 && llen < sizeof(lresp) - 1; i++) {
+                    struct pollfd lp;
+                    lp.fd = lfd;
+                    lp.events = POLLIN;
+                    if (poll(&lp, 1, 100) > 0) {
+                        ssize_t n = read(lfd, lresp + llen, sizeof(lresp) - 1 - llen);
+                        if (n <= 0) break;
+                        llen += (size_t)n;
+                    }
+                }
+            }
+        }
+        lresp[llen] = '\0';
+        if (lfd >= 0) close(lfd);
+        q1 = _test_tu_sink_ms();
+        got = _test_hold_read_window(fd, 1500, &eof);
+    }
+    long elapsed = _elapsed_ms(&t0);
+    long extra = (long)(q0 - q1) - elapsed;    /* what left the sink beyond its real-time drain */
+    if (fd >= 0) close(fd);
+    int l403 = (llen >= 12 && strncmp(lresp, "HTTP/1.0 403", 12) == 0);
+    char facts[300];
+    snprintf(facts, sizeof(facts), "gotA=%d answer 403=%d (%.12s) sink %lld -> %lld ms in %ld ms (taken beyond real time: %ld, want < 100) bytes=%zu eof=%d (want 0)",
+             gotA, l403, lresp, (long long)q0, (long long)q1, elapsed, extra, got, eof);
+    _test_hold_verdict(failures, gotA && l403 && q0 > 700 && extra < 100 && got == 0 && !eof, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
 static void _test_early_end_cases(pa_stream *s, int port, int *failures) {
     _test_ee_env_parse(failures);
     pa_sample_format_t saved = s->sample_spec.format;
@@ -8025,6 +8382,14 @@ static void _test_early_end_cases(pa_stream *s, int port, int *failures) {
     _test_ee_not_end_voids(s, port, failures);
     _test_ee_off_loopback(s, port, failures);
     _test_ee_stale(s, port, failures);
+    _test_tu_applied(s, port, failures);
+    _test_tu_no_early_end(s, port, failures);
+    _test_tu_bounded(s, port, failures);
+    _test_tu_cap(s, port, failures);
+    _test_tu_young(s, port, failures);
+    _test_tu_no_client(s, port, failures);
+    _test_tu_bad_request(s, port, failures);
+    _test_tu_off_loopback(s, port, failures);
     s->sample_spec.format = saved;
 }
 

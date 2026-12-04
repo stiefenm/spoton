@@ -1277,6 +1277,79 @@ sub isRepeatingStream {
     return $url =~ m{spoton://connect-} ? 1 : 0;
 }
 
+# 95.1-04 (WR-02, CR-01): LMS hook "Bug 10567" (Slim/Player/Squeezebox.pm,
+# stream_s): once per stream it starts, LMS calls
+#   $handler->transitionType($master, $controller->song(), $transitionType)
+# and replaces the player's transition (crossfade, fade) with a DEFINED
+# return value. The song is the one being STARTED (the SongStreamController
+# of nextTrack), not the one that is ending: the first Connect title after a
+# Browse title starts without transition, and a Browse title after a Connect
+# title gets the player's own transition (the lead top-up runs in Connect
+# mode only, so the budget is not touched by that one change).
+#
+# A Connect title returns 0 (no transition): a crossfade at a Connect title
+# change would take lead away and trip the 95.1 lead budget. Two rules, on
+# the track url of the song being started:
+#  (a) spoton://connect-* is a Connect entry whatever the mode: librespot's
+#      repeating entry and the Soloist entry without an item id. The librespot
+#      role always answers mode undef, so the mode is not asked here.
+#  (b) exactly spoton://(track|episode):<id> is the form Soloist Connect
+#      enqueues per title (Connect.pm _playUrlFor, connectEntry 'pertrack'),
+#      and the form Browse, Search and Library use. The url cannot tell them
+#      apart, so it is a Connect entry only while the backend role reports
+#      mode connect when the stream starts (_inConnectMode): the same Control
+#      mode that gates the lead top-up (Control.pm:7368 and :7384), so the
+#      titles that get 0 are the titles whose lead the budget counts.
+# Boundaries: Browse to Connect, the transfer, takeover or wake sets mode
+# connect before the first Connect title is dispatched (0). Connect to Connect
+# keeps the mode (0). Connect to Browse: a title the daemon does not report
+# turns the mode to browse in requestTrack before successCb, and a request
+# deferred before Control exists sees mode undef (both undef, the player's
+# transition applies).
+#
+# A rule (a) entry that getNextTrack translated to Browse carries streamUrl
+# spoton://track:<id> (the exact form new() accepts); it plays as Browse and
+# keeps the player's transition, so it returns undef. Only the track form is
+# produced today (ProtocolHandler.pm _openDeadConnectUrl, IN-03); the regex
+# follows new() so the two stay identical. Every other title, and anything
+# that is not a song, returns undef. LMS logs the override itself, so nothing
+# is logged here. User decision 2026-12-04: only in Connect mode, before the
+# beta.
+sub transitionType {
+    my ($class, $client, $song, $type) = @_;
+    return unless blessed($song) && $song->can('track');
+    my $track = $song->track;
+    return unless defined $track;
+    my $url = $track->url;
+    return unless defined $url;
+    if ($url =~ m{^spoton://connect-}) {
+        if ($song->can('streamUrl')) {
+            my $stream = $song->streamUrl;
+            return if defined $stream && $stream =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$};
+        }
+        return 0;
+    }
+    return 0 if $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$} && _inConnectMode($client);
+    return;
+}
+
+# 1 while the client's backend role reports mode connect, else 0. One state()
+# read; never dies, logs nothing, reads no pref.
+sub _inConnectMode {
+    my ($client) = @_;
+    my $in = eval {
+        require Plugins::SpotOn::Unified::DaemonManager;
+        my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
+        my $mode;
+        if ($be && $be->can('state')) {
+            my $st = $be->state;
+            $mode = $st->{mode} if ref($st) eq 'HASH';
+        }
+        defined $mode && $mode eq 'connect' ? 1 : 0;
+    };
+    return $in ? 1 : 0;
+}
+
 sub canSeek {
     my ($class, $client) = @_;
     # Both backends (librespot + soloist) support seek. librespot uses

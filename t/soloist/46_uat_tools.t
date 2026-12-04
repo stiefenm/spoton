@@ -6817,4 +6817,116 @@ subtest 'extract-run-95-old-serial-drop' => sub {
     unlink($server_log, $daemon_log);
 };
 
+# 95-15 (CONN-02, SA-2): the two log lines of the Connect lead top-up are printed by extract-run, never only counted
+# (architecture rule 4): the Control line `Control: connect lead top-up <uri>: lead=.. src=.. target=.. ff=.. remaining=.. -- <outcome>`
+# in server.log and the shim's timed answer `[fakepulse <ts>] top-up: applied=.. asked=..` / `refused reason=.. asked=..` in the daemon
+# log. ONE category, two table entries (@SRV_CATS and @DMN_CATS classify one log source each). The literals are read from Control.pm
+# and fake-libpulse.c (drift guard); the line forms are SYNTHETIC, built from the format strings of those two sources.
+my $p95_tu_srv = 'server.log: phase-95 Connect lead top-up (Control line per title end: posted, not posted, post failed; CONN-02 SA-2)';
+my $p95_tu_dmn = 'Daemon-Log: phase-95 Connect lead top-up (shim answer to the top-up request, applied or refused; fake-libpulse, CONN-02 SA-2)';
+
+subtest 'extract-run-95-15-topup' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    my $ctl = _slurp("$project_dir/Plugins/SpotOn/Soloist/Control.pm");
+    my $shim = _slurp("$project_dir/Plugins/SpotOn/Bin/fake-libpulse/fake-libpulse.c");
+    ok(index($ctl, 'Control: connect lead top-up ') >= 0, '95-15 X: Control.pm still carries the literal `Control: connect lead top-up `');
+    ok(index($shim, 'top-up: ') >= 0 && index($shim, 'applied=') >= 0 && index($shim, 'refused reason=') >= 0,
+        '95-15 X: fake-libpulse.c still carries `top-up: `, `applied=` and `refused reason=`');
+    my $u = 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA';
+    my %sl = (
+        posted  => "${pfx}1.0000] Plugins::SpotOn::Soloist::Control::_connectLeadTopUp (6701) Control: connect lead top-up $u: lead=600 src=player_buffer target=3000 ff=2400 remaining=3000 -- posted ($mac)",
+        atgoal  => "${pfx}2.0000] Plugins::SpotOn::Soloist::Control::_connectLeadTopUp (6701) Control: connect lead top-up $u: lead=3195 src=player_buffer target=3000 ff=0 remaining=3000 -- not posted: lead at target ($mac)",
+        unknown => "${pfx}3.0000] Plugins::SpotOn::Soloist::Control::_connectLeadTopUp (6701) Control: connect lead top-up $u: lead=unknown src=none target=3000 ff=0 remaining=3000 -- not posted: lead unknown ($mac)",
+        failed  => "${pfx}4.0000] Plugins::SpotOn::Soloist::Control::_connectLeadTopUp (6701) Control: connect lead top-up $u: lead=1000 src=player_buffer target=3000 ff=2000 remaining=3000 -- post failed ($mac)",
+        notime  => "${pfx}4.5000] Plugins::SpotOn::Soloist::Control::_connectLeadTopUp (6701) Control: connect lead top-up $u: lead=1500 src=player_buffer target=3000 ff=0 remaining=0 -- not posted: no time left ($mac)",
+        nearend => "${pfx}5.0000] Plugins::SpotOn::Soloist::Control::_nearEndLog (6090) Control: near end of $u (2300 ms left, next $u) -- marked for the end gap ($mac)",
+        other   => "${pfx}6.0000] Plugins::SpotOn::Soloist::Control::_dispatch (100) Control: dispatch play armed=0 ($mac)",
+    );
+    my %dl = (
+        applied => '[fakepulse 12:00:01.050] top-up: applied=2400 asked=2400',
+        refused => '[fakepulse 12:00:02.050] top-up: refused reason=young_stream asked=2400',
+        nearend => '[fakepulse 12:00:03.050] near-end: near_end=armed ms=3000 sink_ms=3000',
+        other   => '[fakepulse 12:00:04.050] cork: ignored line of another category',
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(
+        server => [ map { $sl{$_} } qw(posted atgoal unknown failed notime nearend other) ],
+        daemon => [ map { $dl{$_} } qw(applied refused nearend other) ],
+    );
+    is($exit, 0, '95-15 X: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $srv = $p90_section->($stdout, $p95_tu_srv);
+    my $dmn = $p90_section->($stdout, $p95_tu_dmn);
+    ok(index($srv, $sl{$_}) >= 0, "95-15 X: the '$_' Control line is printed in the server.log section") for qw(posted atgoal unknown failed notime);
+    ok(index($srv, $sl{nearend}) < 0, '95-15 X: a `near end of` Control line stays out of the category');
+    ok(index($srv, $sl{other}) < 0, '95-15 X: an ordinary Control line stays out of the category');
+    ok(index($dmn, $dl{$_}) >= 0, "95-15 X: the '$_' shim line is printed in the daemon-log section") for qw(applied refused);
+    ok(index($dmn, 'near-end:') < 0 && index($dmn, 'cork') < 0, '95-15 X: a `near-end:` reply and an ordinary daemon line stay out of the daemon section');
+    like($stdout, qr/^--- \Q$p95_tu_srv\E[^\n]*\(Anzahl: 5 im Fenster/m, '95-15 X: the server.log section counts its five lines (WR-07: `no time left` included)');
+    like($stdout, qr/^--- \Q$p95_tu_dmn\E[^\n]*\(Anzahl: 2 im Fenster/m, '95-15 X: the daemon-log section counts its two lines');
+    my ($e2, $o2) = $p90_run->(server => [], daemon => []);
+    like($o2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p95_tu_srv\E/, '95-15 X: an empty window carries the not-found marker (server.log)');
+    like($o2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p95_tu_dmn\E/, '95-15 X: an empty window carries the not-found marker (daemon log)');
+    unlike($p95_tu_srv, qr/Control: connect lead top-up spotify:/, '95-15 X: the server.log title carries no text its pattern matches');
+    unlike($p95_tu_dmn, qr/\] top-up: (?:applied=|refused )/, '95-15 X: the daemon-log title carries no text its pattern matches');
+    # the two entries: one each, no digit run in parentheses (a line number) in either pattern
+    my $xr = _slurp("$project_dir/tools/uat/extract-run.pl");
+    my @ents = $xr =~ /\{ name => '((?:server\.log|Daemon-Log): phase-95 Connect lead top-up [^']*)',\s*\n\s*pat\s*=>\s*qr\/(.*?)\/,/sg;
+    is(scalar(@ents), 4, '95-15 X: extract-run.pl holds exactly one entry of the category in each of the two tables');
+    my %ent = @ents;
+    my ($sn) = grep { /^server\.log: / } keys %ent;
+    my ($dn) = grep { /^Daemon-Log: / } keys %ent;
+    ok(defined $sn && defined $dn, '95-15 X: one entry under each name prefix');
+    unlike(join(' ', values %ent), qr/\(\d+\)/, '95-15 X: no pattern of the two entries holds a digit run in parentheses (a line number)');
+    # X-last: the 90.1-07 entry is still the last server.log category
+    my ($srv_block) = $xr =~ /my \@SRV_CATS = \((.*?)\n\);/s;
+    my @names = $srv_block =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+    @names = grep { defined } @names;
+    like($names[-1], qr/^server\.log: SpotOn next-title dispatch to Control/, '95-15 X: the 90.1-07 entry is still the last server.log category');
+    unlike($stdout, qr/Restzaehler-Selbsttest[^\n]*FEHLGESCHLAGEN/, '95-15 X: Restzaehler self-test stays silent');
+};
+
+# 95.1-01 (CONN-02, WR-03): the budget mode of the Connect lead top-up adds two outcome words and three state lines to the same
+# Control head. The category pattern is the constant head `Control: connect lead top-up spotify:`, so extract-run prints all five
+# without a change (the tool is not touched). The literals are read from Control.pm (drift guard); the line forms are SYNTHETIC,
+# built from the format strings of Control::_connectLeadTopUp and its state-line subs. The three state lines end with
+# `player=<mac>`, never `(<mac>)`: the registered evaluator (conn02_eval.py _CONTROL_TOPUP) reads only a line ending in the MAC in
+# parentheses as a top-up decision of that player, and must not read these.
+subtest 'extract-run-95-1-budget' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    my $ctl = _slurp("$project_dir/Plugins/SpotOn/Soloist/Control.pm");
+    ok(index($ctl, 'not posted: budget') >= 0 && index($ctl, 'posted: budget') >= 0,
+        '95.1 X: Control.pm carries both budget outcome words (`not posted: budget`, `posted: budget`)');
+    ok(index($ctl, 'budget mode on reason=') >= 0 && index($ctl, 'report mode back reason=') >= 0 && index($ctl, 'lead generation ended reason=') >= 0,
+        '95.1 X: Control.pm carries the three state lines (`budget mode on`, `report mode back`, `lead generation ended`)');
+    ok(index($ctl, 'Control: connect lead top-up ') >= 0, '95.1 X: and still the literal head `Control: connect lead top-up `');
+    my $u = 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA';
+    my $head = "Plugins::SpotOn::Soloist::Control::_connectLeadTopUp (6701) Control: connect lead top-up $u:";
+    my %sl = (
+        pbudget => "${pfx}1.0000] $head lead=1000 src=player_buffer target=3000 ff=1000 remaining=3000 -- posted: budget ($mac)",
+        nbudget => "${pfx}2.0000] $head lead=1000 src=player_buffer target=3000 ff=0 remaining=3000 -- not posted: budget ($mac)",
+        on      => "${pfx}3.0000] $head budget mode on reason=short_read short=1900 open=2000 budget=3000 ends=2 player=$mac",
+        back    => "${pfx}4.0000] $head report mode back reason=shown rise=494 topup=574 ends=3 player=$mac",
+        gone    => "${pfx}5.0000] $head lead generation ended reason=seek mode=budget ends=6 spent=3000 player=$mac",
+        other   => "${pfx}6.0000] Plugins::SpotOn::Soloist::Control::_dispatch (100) Control: dispatch play armed=0 ($mac)",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(
+        server => [ map { $sl{$_} } qw(pbudget nbudget on back gone other) ],
+        daemon => [],
+    );
+    is($exit, 0, '95.1 X: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $srv = $p90_section->($stdout, $p95_tu_srv);
+    ok(index($srv, $sl{$_}) >= 0, "95.1 X: the '$_' line is printed in the phase-95 Connect lead top-up section") for qw(pbudget nbudget on back gone);
+    ok(index($srv, $sl{other}) < 0, '95.1 X: an ordinary Control line stays out of the category');
+    like($stdout, qr/^--- \Q$p95_tu_srv\E[^\n]*\(Anzahl: 5 im Fenster/m, '95.1 X: the section counts the five new lines');
+    unlike($p95_tu_srv, qr/budget mode on|report mode back|lead generation ended|posted: budget/, '95.1 X: the category title carries none of the new literals');
+    unlike($p95_tu_srv, qr/Control: connect lead top-up spotify:/, '95.1 X: nor the literal its pattern matches');
+    # the evaluator's reading of a top-up decision (conn02_eval.py _CONTROL_TOPUP): the MAC in parentheses at the end of the line
+    my $ev = qr/Control: connect lead top-up spotify:\S+:.* \(([0-9a-f]{2}(?::[0-9a-f]{2}){5})\)\s*$/i;
+    like($sl{pbudget}, $ev, '95.1 X: a budget outcome line IS a top-up decision of its player for the evaluator');
+    like($sl{nbudget}, $ev, '95.1 X: and so is `not posted: budget`');
+    unlike($sl{$_}, $ev, "95.1 X: the '$_' state line is not read as a top-up decision") for qw(on back gone);
+    unlike($sl{$_}, qr/ lead=/, "95.1 X: the '$_' state line holds no field `lead=` (an outcome line is told from it by that field)") for qw(on back gone);
+};
+
 done_testing();

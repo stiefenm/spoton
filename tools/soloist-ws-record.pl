@@ -38,7 +38,7 @@
 #
 # --send-Kurzformen: get_auth_state, get_state, get_queue, play[:<uri>],
 #   pause, skip_next, skip_prev, seek:<ms>, set_volume:<0-100>,
-#   add_to_queue:<uri>. Roh-JSON (beginnt mit "{") wird unveraendert gesendet.
+#   set_shuffle:on|off, add_to_queue:<uri>. Roh-JSON (beginnt mit "{") wird unveraendert gesendet.
 #
 # Exit-Codes: 0 = OK (bzw. preflight logged_in), 1 = Fehler/Ablehnung
 #   (ungueltiges Kommando, RMS-aehnliche Validierungsfehler), 2 = Verbindung/
@@ -115,7 +115,7 @@ Flags:
 
 --send-Kurzformen:
   get_auth_state, get_state, get_queue, play, play:<uri>, pause,
-  skip_next, skip_prev, seek:<ms>, set_volume:<0-100>, add_to_queue:<uri>
+  skip_next, skip_prev, seek:<ms>, set_volume:<0-100>, set_shuffle:on|off, add_to_queue:<uri>
   Roh-JSON (beginnt mit "{") wird unveraendert gesendet.
 
 Exit: 0 OK, 1 Fehler/Ablehnung, 2 Verbindung/Port/Loopback, 3 device mismatch.
@@ -247,6 +247,11 @@ sub build_command {
     if ($verb eq 'set_volume') {
         return undef unless defined $arg && $arg =~ /^\d+$/ && $arg >= 0 && $arg <= 100;
         return encode_json({ type => 'command', command => 'set_volume', volume => $arg + 0 });
+    }
+    if ($verb eq 'set_shuffle') {
+        # plan 95-16: `enabled` is a bare JSON boolean (the daemon's WS API); only the words on and off
+        return undef unless defined $arg && ($arg eq 'on' || $arg eq 'off');
+        return encode_json({ type => 'command', command => 'set_shuffle', enabled => ($arg eq 'on' ? JSON::PP::true : JSON::PP::false) });
     }
 
     return undef;

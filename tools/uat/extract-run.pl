@@ -703,6 +703,15 @@ my @SRV_CATS = (
     #     inside the start grace, spurious-stop grace, normal pause path) stay in their own category above.
     { name => 'server.log: phase-92 paused transfer, app pause at the start and resume re-entry (Connect.pm, #230)',
       pat  => qr/GH #230 WR-02: |LMS never started - stopping instead of pausing|paused-start ignored - |paused-start while LMS rebuffers on its own Connect stream|paused-start - LMS is already not playing its own Connect stream|standing on its own Connect entry - re-entering Connect|Ignoring stop event while starting new track/, count => 1 },
+    # 95-15 (CONN-02, SA-2): the Connect lead top-up line of Control, one per title end that reached the lead read:
+    # `Control: connect lead top-up <uri>: lead=<ms|unknown> src=<songtime|player_buffer|none> target=<ms> ff=<ms> remaining=<ms>
+    # -- <posted|post failed|not posted: ..> (<mac>)` (Control::_connectLeadTopUp, INFO). Before this entry the line was only
+    # counted (rule 4). Absence reads 'nicht gefunden im Fenster' (no title end was decided in that window), never 'no top-up
+    # was needed'. The pattern is the constant head of the line and the `spotify:` of its uri (the Browse near-end line of
+    # phase 90 says `near end of`); the title carries none of the literals it matches. The daemon side of the same category
+    # is the @DMN_CATS entry of the same name stem.
+    { name => 'server.log: phase-95 Connect lead top-up (Control line per title end: posted, not posted, post failed; CONN-02 SA-2)',
+      pat  => qr/Control: connect lead top-up spotify:/,                              count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -884,6 +893,14 @@ my @DMN_CATS = (
     # "nicht gefunden im Fenster" (no early end attempted in that window), never "the shim ignored the mark".
     { name => 'Daemon-Log: phase-90 end-gap early EOF (near-end mark / early-end outcome; fake-libpulse PR #212)',
       pat  => qr/\] (?:near-end|early-end): /, count => 1 },
+    # 95-15 (CONN-02, SA-2): the shim's timed answer to Control's POST /top-up?ff=<ms>, written at debug trace as
+    # `[fakepulse <ts>] top-up: applied=<ms> asked=<ms>` (an empty sink answers applied=0) or `[fakepulse <ts>] top-up: refused
+    # reason=<young_stream|no_client|bad_request> asked=<ms>`. The `near-end:` reply of the early end (above) is another
+    # request and stays in its own category. Before this entry the lines were only counted (rule 4). Absence reads 'nicht
+    # gefunden im Fenster' (no top-up was asked in that window, or the shim runs without its debug trace), never 'the shim
+    # refused it'. The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: phase-95 Connect lead top-up (shim answer to the top-up request, applied or refused; fake-libpulse, CONN-02 SA-2)',
+      pat  => qr/\] top-up: (?:applied=|refused )/, count => 1 },
     # 92-11 (helper 4.1.0, plan 92-05): the helper's three session markers. `stop inactive marked lost` (INFO, after a sent notify
     # of a failed or given-up recovery), `paused start: no Playing within <ms> ms after a suppressed Paused - sending stop
     # paused-start` (INFO) and `paused start expiry dropped (..)` (INFO, `[spoton/unified]`). The 92-09 counter of the paused-start
