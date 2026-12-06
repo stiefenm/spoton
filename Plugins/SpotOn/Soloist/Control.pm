@@ -686,6 +686,8 @@ sub leaveBrowse {
     $self->_reloadForget;                      # 79-52
     $self->_dropPendingChange('leaveBrowse');
     delete $self->observed->{hold};
+    # 96 RV-RR1-WR-03: LMS left the title - a seek parked for its late echo must not reach a daemon LMS has left
+    delete $self->observed->{expectEcho}{seekWanted} if $self->observed->{expectEcho};
     $self->_forgetOwnQueue('leaveBrowse');
     delete $self->observed->{prefetchWish};    # 84.2-02: a wish never survives a loss of control
     delete @{ $self->observed }{qw(ctxForeign appQueued queueBaseline)};    # D-34: no takeover evidence outlives the session
@@ -1909,6 +1911,7 @@ sub noteDuration {
         Slim::Utils::Timers::killTimers($self, \&_tMetaFire);
         $self->_awaitMeta(undef);
         $self->_fireCbs($await->{cb}, 'successCb');
+        $self->_endTwinWindow;
     }
 }
 
@@ -1935,6 +1938,7 @@ sub noteMetadataMissing {
         Slim::Utils::Timers::killTimers($self, \&_tMetaFire);
         $self->_awaitMeta(undef);
         $self->_fireCbs($await->{cb}, 'successCb');
+        $self->_endTwinWindow;
     }
 }
 
@@ -1964,14 +1968,73 @@ sub streamGeneration {
 # Seek-Pfad (2) branch (opts->{seek} true) -- because getNextTrack and
 # onStream can each land in either one for the SAME synchronous LMS
 # command and must not both dispatch the same seek (H-v).
+#
+# 96 RV-WR-01 (96-05 review): the lazy resume's seekdata makes LMS call onStream with seek => 1, a
+# twin that is no longer absorbed as the idempotent one. When the seek already on the wire is the
+# echo's own postSeek (viaPostSeek) and the caller is that onStream twin, the successCb that
+# carries it may have waited T_META_MS for the metadata (awaitMeta), so the window is widened by
+# that wait. Any other caller keeps the plain window.
 sub _seekAlreadyIssued {
-    my ($self, $uri, $wantMs) = @_;
+    my ($self, $uri, $wantMs, $opts) = @_;
 
     my $seekIssued = $self->observed->{seekIssued} or return 0;
     return 0 unless defined $seekIssued->{uri} && defined $uri && $seekIssued->{uri} eq $uri;
     return 0 unless abs(($seekIssued->{position_ms} // 0) - $wantMs) <= HIT_POSITION_TOLERANCE_MS;
-    return 0 unless (Time::HiRes::time() - ($seekIssued->{at} // 0)) < SEEK_ISSUED_WINDOW_S;
+    my $window = SEEK_ISSUED_WINDOW_S;
+    $window += T_META_MS / 1000
+        if $seekIssued->{viaPostSeek} && ($opts && ($opts->{source} // q{}) eq q{onStream});
+    return 0 unless (Time::HiRes::time() - ($seekIssued->{at} // 0)) < $window;
     return 1;
+}
+
+# _newDeferral($self, $wanted, $opts) -- the record a deferred requestTrack keeps for its
+# resolution at the login (the logged_in branch of onEvent). 96-05 RR5:
+#  - index: the playlist index of the song that asked (opts.index, set by the backend from
+#    $song->index). The fresh LMS play starts THIS index; without one LMS asks nextsong() and in a
+#    queue of more than one title plays another title (RR5-CR-01).
+#    Callers that defer without one (the onStream twin, Backend/Soloist.pm:372-374, and the
+#    re-runs inside Control) are served by the live index of LMS's streaming song, see
+#    _deferredIndex (RR6-WR-02).
+#  - position_ms: handed on ONLY when the request carries a position LMS asked for: its own
+#    getNextTrack, or an onStream that LMS seeked (seek => 1, Backend/Soloist.pm:334-338), both
+#    outside mode connect. In mode connect wanted.position_ms is Control's observation of the
+#    daemon (requestTrack adopts it), not a wish of LMS, and seeking the session back by the
+#    length of the wait is wrong (RR5-WR-01). Every other source keeps 0. Read here, at the
+#    deferral, so the pair uri/position cannot drift apart.
+sub _newDeferral {
+    my ($self, $wanted, $opts) = @_;
+    $opts ||= {};
+    my $src = $opts->{source} // '';
+    my $lms = (($src eq 'getNextTrack' || ($src eq 'onStream' && $opts->{seek})) && $self->mode ne 'connect') ? 1 : 0;
+    return {
+        uri         => $wanted->{uri},
+        opts        => $opts,
+        index       => ((defined $opts->{index} && $opts->{index} =~ /^\d+$/) ? ($opts->{index} + 0) : undef),
+        position_ms => ($lms ? ($wanted->{position_ms} // 0) : 0),
+    };
+}
+
+# _deferredIndex($self, $client, $deferred) -- the playlist index of the deferred title at the
+# login, else undef. Two candidates, each used ONLY when its playlist entry holds the deferred
+# uri (never a guess from the uri alone: a queue may hold the title twice):
+#  1. the live index of LMS's streaming song, Slim::Player::Source::streamingSongIndex. The
+#     streaming song IS the asking song (StreamingController.pm:686, _Stop keeps it) and LMS keeps
+#     its index current under queue edits (Playlist.pm:407-411 remove, :618-625 move, :559 and
+#     :977 shuffle), so an edit in front of the title during the daemon start is followed
+#     (RR6-WR-01). It also serves the callers that defer without an index (RR6-WR-02).
+#  2. the index stored at the deferral (the asking song's index when the request was made).
+sub _deferredIndex {
+    my ($self, $client, $deferred) = @_;
+    return undef unless defined $deferred->{uri};
+    my $live = eval { Slim::Player::Source::streamingSongIndex($client) };
+    for my $idx ($live, $deferred->{index}) {
+        next unless defined $idx && $idx =~ /^\d+$/;
+        my $entry = eval { Slim::Player::Playlist::track($client, $idx) } or next;
+        my $url   = ref($entry) ? eval { $entry->url } : $entry;
+        my $uri   = _normalizeUri($url);
+        return $idx + 0 if defined $uri && $uri eq $deferred->{uri};
+    }
+    return undef;
 }
 
 # _reconcile($self, $trigger, $opts) / _reconcilePlan($self, $trigger,
@@ -1992,6 +2055,9 @@ sub _seekAlreadyIssued {
 # no timer, no loopback POST, no callback fire, no errors[] write) --
 # only the operations named in that list become intents, performed by
 # `_execute`.
+# 96 RV-RR2-IN-03: the parked seek of the late echo (`observed.expectEcho.seekWanted`) is the one place where this body writes a
+# nested key of `observed` directly (it is parked when a seek twin is absorbed, and withdrawn by the next request for the title);
+# a caller that only plans changes that field without sending anything.
 # Connect ownership invariant (83.1 EIGENTUMSFRAGE TEILENTSCHEID):
 #
 #   EIGENTUMSFRAGE: TEILENTSCHEID connect=Daemon-Eigentuemer (Ist-Zustand,
@@ -2044,7 +2110,7 @@ sub _reconcilePlan {
                 push @intents, { op => 'killtimer', cb => \&_wsRetryTimeout };
                 push @intents, { op => 'fire', cb => $prevDeferred->{opts}, which => 'errorCb', args => [ 'PROBLEM_OPENING', 'superseded' ] };
             }
-            $self->_deferredTrackRequest({ uri => $wanted->{uri}, opts => $opts });
+            $self->_deferredTrackRequest($self->_newDeferral($wanted, $opts));
             require Plugins::SpotOn::Unified::DeferBudget;
             my $deadline = Plugins::SpotOn::Unified::DeferBudget::deadlineFor($opts);
             push @intents, { op => 'timer', cb => \&_wsRetryTimeout, at => $deadline, args => [] };
@@ -2147,7 +2213,7 @@ sub _reconcilePlan {
                 push @intents, { op => 'killtimer', cb => \&_wsRetryTimeout };
                 push @intents, { op => 'fire', cb => $prevDeferred->{opts}, which => 'errorCb', args => [ 'PROBLEM_OPENING', 'superseded' ] };
             }
-            $self->_deferredTrackRequest({ uri => $wanted->{uri}, opts => $opts });
+            $self->_deferredTrackRequest($self->_newDeferral($wanted, $opts));
             require Plugins::SpotOn::Unified::DeferBudget;
             my $deadline = Plugins::SpotOn::Unified::DeferBudget::deadlineFor($opts);
             push @intents, { op => 'timer', cb => \&_wsRetryTimeout, at => $deadline, args => [] };
@@ -2286,7 +2352,7 @@ sub _reconcilePlan {
             . ($observed->{track} // 'undef') . " observed.status="
             . ($observed->{status} // 'undef') . " pending="
             . ($pending ? $pending->{cmd} . (defined $pending->{uri} ? ':' . $pending->{uri} : '') : '-')
-            . " seekIssued=" . ($self->_seekAlreadyIssued($uri, $pos) ? 1 : 0)
+            . " seekIssued=" . ($self->_seekAlreadyIssued($uri, $pos, $opts) ? 1 : 0)
             . " (" . ($self->mac // '?') . ")"
         };
 
@@ -2319,12 +2385,15 @@ sub _reconcilePlan {
         # seekIssued bookkeeping); the bare `play` below still runs either
         # way (Resume-Semantik is independent of the seek).
         if (defined $observed->{track} && defined $uri && $observed->{track} eq $uri) {
+            # 96 RV-RR2-IN-01 (96-05 re-review RR2): this seek decides the position, so a seek parked for the late echo is withdrawn
+            # here as well (a playback_state frame of the uri can put observed.track on it before the echo; see the withdraw below).
+            delete $observed->{expectEcho}{seekWanted} if $observed->{expectEcho};
             # 82-21 (G-4, H-S3 bestaetigt n=3): die Armierung folgt jetzt
             # derselben H-vi-Regel wie Schritt 4 und Schritt 5 -- "arm
             # whenever a track is observed at all, independent of status"
             # (82-16 H-vi) -- statt der alten status-gebundenen Bedingung.
             my $armed = defined $observed->{track} ? 1 : 0;
-            unless ($self->_seekAlreadyIssued($uri, $pos)) {
+            unless ($self->_seekAlreadyIssued($uri, $pos, $opts)) {
                 push @intents, @{ $self->_planCommand('seek', position_ms => $pos, armed => $armed) };
             }
 
@@ -2402,16 +2471,31 @@ sub _reconcilePlan {
     # (_t1Fire arms observed.expectEcho). The play is on the wire already:
     # absorb the twin instead of sending a second one. A seek, another uri or
     # another position is a genuine new request and is not absorbed.
+    # 96 RV-WR-01 (96-05 review): the lazy resume's seekdata makes this twin a SEEK twin
+    # (opts->{seek}) to the very position the released play was asked for. It is absorbed
+    # too - a second play of the uri is what it would send - and the seek T1 dropped
+    # (postSeek) is not lost: the late echo sends it (expectEcho.seekWanted, onEvent).
+    # 96 RV-RR1-IN-01: only a seek the echo would send itself (above the tolerance, the rule of the echo's own postSeek) is parked - a
+    # rewind to 0 inside the window of an ordinary start is a new request, not the twin (an armed seek 0 on a title at 0 is the S1 shape).
+    my $twinSeekAbsorbable = $observed->{expectEcho} && defined $observed->{expectEcho}{postSeek}
+        && $observed->{expectEcho}{postSeek} > HIT_POSITION_TOLERANCE_MS
+        && defined $wanted->{position_ms}
+        && abs($observed->{expectEcho}{postSeek} - $wanted->{position_ms}) <= HIT_POSITION_TOLERANCE_MS;
     if (!($pending && $pending->{cmd} eq q{play})
-        && ($opts->{source} // q{}) eq q{onStream} && !$opts->{seek}
+        && ($opts->{source} // q{}) eq q{onStream} && (!$opts->{seek} || $twinSeekAbsorbable)
         && defined $wanted->{uri} && $observed->{expectEcho}
         && ($observed->{expectEcho}{uri} // q{}) eq $wanted->{uri}
         && ($observed->{expectEcho}{until} // 0) > $now
         && ($observed->{expectEcho}{position_ms} // 0) == ($wanted->{position_ms} // 0))
     {
+        $observed->{expectEcho}{seekWanted} = $observed->{expectEcho}{postSeek} if $opts->{seek};
         push @intents, { op => q{fire}, cb => { successCb => [ $successCb ] }, which => q{successCb}, args => [] } if $successCb;
         return \@intents;
     }
+    # 96 RV-RR1-WR-03 (96-05 re-review RR1): a parked seek belongs to the request that parked it. Any other request for the
+    # title (a newer seek, another position, the entry clicked again) decides the position itself - the seek of yesterday must
+    # not follow it to the wire from a later echo (a stop withdraws it in leaveBrowse, a pending play's own echo in onEvent).
+    delete $observed->{expectEcho}{seekWanted} if $trigger eq q{requestTrack} && $observed->{expectEcho};
 
     # 4. Treffer: the daemon already reports the wanted track. 82-08 CR-01:
     # a BARE `play` here used to be sent unconditionally on paused/stopped,
@@ -3599,6 +3683,9 @@ sub _t1Fire {
             # 79-33 (D-28 F2): the released play's position, so _reconcilePlan
             # absorbs only an onStream twin for the SAME position.
             position_ms => $pending->{position_ms} // 0,
+            # 96 RV-WR-01: the postSeek this release drops, for a seek twin that is absorbed
+            # (_reconcilePlan) - the late echo then sends it.
+            postSeek    => $pending->{postSeek},
         };
     }
 
@@ -3803,6 +3890,14 @@ sub _tMetaFire {
     $self->_awaitMeta(undef);
 
     $self->_fireCbs($await->{cb}, 'successCb');
+    $self->_endTwinWindow;
+}
+
+# _endTwinWindow($self) -- 96 RV-RR1-IN-02: the onStream twin that waited in awaitMeta has been released (its successCb returned,
+# or the wait was dropped): the widened duplicate window of _seekAlreadyIssued ends with it, a later seek gets the plain window.
+sub _endTwinWindow {
+    my $self = shift;
+    delete $self->observed->{seekIssued}{viaPostSeek} if $self->observed->{seekIssued};
 }
 
 # _resolvePostSeekCheck($self, $frameUri, $posMs) -- S1 (debug
@@ -3930,6 +4025,7 @@ sub _releaseAwaitMeta {
     if (my $await = $self->_awaitMeta) {
         $self->_fireCbs($await->{cb}, 'errorCb', 'PROBLEM_OPENING', $reason);
         $self->_awaitMeta(undef);
+        $self->_endTwinWindow;
     }
 }
 
@@ -5688,6 +5784,9 @@ sub _onFrameTrackChanged {
             my $cb              = $pending->{cb};
             my $fromTrack       = $pending->{fromTrack};
             $self->pending(undef);
+            # 96 RV-RR1-WR-03: a play of this uri that is answered NOW decides the position (its own postSeek is taken above); a seek that
+            # T1 parked for an older play of the same uri must not be sent by a later echo
+            delete $self->observed->{expectEcho}{seekWanted} if $self->observed->{expectEcho};
 
             # S1 (debug silent-browse-start-headers-closed): every Browse start
             # sent seek 0 twice to a daemon that starts a fresh title at 0 -- the
@@ -5739,7 +5838,11 @@ sub _onFrameTrackChanged {
                 $self->_fireCbs($cb, 'successCb');
             }
 
-            if (defined $postSeek && !$deferPostSeek) {
+            # 96 RV-WR-01 (96-05 review): the successCb above runs LMS's synchronous chain, and with the
+            # lazy resume's seekdata its onStream twin is a seek to this very position - it has just
+            # gone out. A second seek here is the two armed seeks of S1 (the shim withholds the audio
+            # for its arm TTL). The dedupe of 82-16 only worked in the other order.
+            if (defined $postSeek && !$deferPostSeek && !$self->_seekAlreadyIssued($uri, $postSeek)) {
                 # S1: a postSeek above the tolerance moves a fresh title, so the
                 # daemon flushes -- it still goes out here, unchanged.
                 # RESEARCH Kante 3: the echo IS the confirmation that the
@@ -5750,6 +5853,11 @@ sub _onFrameTrackChanged {
                 # like playing (see Schritt 4's comment, same rationale).
                 my $armed = (defined $self->observed->{track} ? 1 : 0);
                 $self->_dispatch('seek', position_ms => $postSeek, armed => $armed);
+                # 96 RV-WR-01: mark it as the echo's own, so the onStream twin that a metadata wait
+                # (awaitMeta) releases later is recognised (_seekAlreadyIssued).
+                # 96 RV-RR1-IN-02: the widened duplicate window is for the twin that waits in awaitMeta, so it lives while that wait does
+                # (_endTwinWindow closes it when the successCb returned or the wait was released) - not for 2.5 s of any later user seek
+                $self->observed->{seekIssued}{viaPostSeek} = 1 if $awaitMeta && $self->observed->{seekIssued};
             }
 
             # WR-02 (82-REVIEW.md): prefetch BEFORE the volume replay --
@@ -5841,6 +5949,13 @@ sub _onFrameTrackChanged {
             # guard paused it and the first title change gapped ~4 s. Through
             # the wish: the onEvent tail consumes it at its settle point.
             $self->observed->{prefetchWish} = 1 if $self->mode eq 'browse';
+            # 96 RV-WR-01: the seek T1 dropped, carried by the seek twin that was absorbed while
+            # the late-echo window was open. The echo confirms the daemon is on this uri now, so
+            # the seek can no longer hit the old title (T1's own reason for dropping it).
+            if (defined $expectEcho->{seekWanted}) {
+                # one send per parked seek: the delete of the expectEcho above takes it out of observed
+                $self->_dispatch('seek', position_ms => $expectEcho->{seekWanted}, armed => 1);
+            }
             return;
         }
 
@@ -7833,8 +7948,41 @@ sub _onFrameAuthState {
                 # $index=0 instead of the silent give-up that starved
                 # _NextIfMore's own internal attempt. Both callers converge
                 # on _eventAction('Play',...) independently of each other.
+                #
+                # 96-05 RCA (CONN-01, GH #203): this fresh play must carry the
+                # deferred position as seekdata. LMS builds a NEW Song for it
+                # and asks getNextTrack a second time; a lazy resume's record
+                # was consumed by the first ask, so without seekdata the
+                # second ask requests position 0 and the daemon (restored at
+                # the resume point) is seeked back to 0:00.
+                # 96-05 RR5-CR-01: and it must name the deferred title's own
+                # index. playmode() cannot (Source.pm:78-80 passes undef, then
+                # nextsong() picks the entry AFTER the streaming song), so in a
+                # queue of more than one title the position landed on another
+                # title. The controller's play($index, $seekdata)
+                # (StreamingController.pm:2168-2173) is what LMS's own jump
+                # calls (Commands.pm:1021). Position 0 takes the same index:
+                # it is the same choice. Index and position apply only while
+                # wanted still names the deferred title and a playlist entry
+                # still holds it (the live index of the streaming song first, the
+                # stored one second, RR6-WR-01/-02); otherwise the old
+                # two-argument playmode.
                 if (my $client = Slim::Player::Client::getClient($self->mac)) {
-                    Slim::Player::Source::playmode($client, 'play');
+                    my $w    = $self->wanted || {};
+                    my $same = (defined $w->{uri} && defined $deferred->{uri} && $w->{uri} eq $deferred->{uri}) ? 1 : 0;
+                    my $idx  = $same ? $self->_deferredIndex($client, $deferred) : undef;
+                    if (defined $idx) {
+                        my $posMs = $deferred->{position_ms} // 0;
+                        # RR6-IN-01: power on the way LMS's own jump does (Commands.pm:943-944), the
+                        # no-play form. playmode's bare $client->power(1) (Source.pm:79) runs
+                        # resumeOnPower (Player.pm:297), which can issue its own play and jump in
+                        # front of this one; the command also does the Jive refresh (Commands.pm:2620).
+                        $client->execute([ 'power', 1, 1 ]) if $client->can('power') && !$client->power;
+                        $client->controller->play($idx, ($posMs > 0 ? { timeOffset => $posMs / 1000 } : undef));
+                    }
+                    else {
+                        Slim::Player::Source::playmode($client, 'play');
+                    }
                 }
                 $self->_reconcile('requestTrack', $deferred->{opts});
             }

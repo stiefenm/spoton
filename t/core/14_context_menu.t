@@ -2211,6 +2211,18 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
     ok($rq eq '0+100 100+100 200+100' && $in_order->($names->($r && $r->{items}), 250),
         '#238-P12: Liked Songs touch-to-play asks the whole list and delivers 250 tracks in order (requests "' . $rq . '")');
 
+    # P13 (96-09 CAND-02, GH #238): the playlist play-all fetch pages by SpClient->trackBatchSize like the Liked
+    # Songs twin, so one page is one extended-metadata batch. Only this block overrides the stub (100 elsewhere);
+    # the playlist id is used nowhere else, so the play-all cache cannot answer.
+    {
+        no warnings 'redefine';
+        local *Plugins::SpotOn::API::SpClient::trackBatchSize = sub { 120 };
+        $setlimit->(150, 50);
+        ($r, $before, $rq) = $run->('playlist', $ctl->('play'), 'pcap238p13');
+        is($rq, '0+120 120+120 240+120', '#238-P13: a playlist PLAY asks pages of trackBatchSize (120): 0+120 120+120 240+120 (requests "' . $rq . '")');
+        ok($in_order->($names->($r && $r->{items}), 250), '#238-P13: ... and delivers all 250 tracks in order (uncapped play)');
+    }
+
     # --- 92-14 (GH #238): the cap in the request shape LMS really sends (cells #238-R1..R6)
     # What Slim/Control/XMLBrowser.pm (LMS 8.0 to 9.1.1) hands to the feeds of a `spoton` request:
     #   root feed (handleFeed):  sub cliQuery        params => the request's params copy, isControl => 1;

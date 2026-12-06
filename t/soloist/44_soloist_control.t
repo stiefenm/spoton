@@ -146,6 +146,7 @@ write_stub($stub_dir, 'Slim::Player::Client', <<'END');
 package Slim::Player::Client;
 our @EXECUTED;
 our @ORDER;
+our @POWERED;
 my %clients;
 sub getClient {
     my ($mac) = @_;
@@ -182,6 +183,12 @@ sub showBriefly {
     push @Slim::Player::Client::ORDER, 'hint:' . ($t ? $t->[0] : '');
 }
 sub id     { return $_[0]->{mac}; }
+# 96-05 RR5-CR-01: playmode() powers the player on before it plays; the deferral's own play does the same.
+sub power {
+    my $self = shift;
+    if (@_) { $self->{power} = shift; push @Slim::Player::Client::POWERED, $self->{power}; }
+    return $self->{power} // 1;
+}
 # 95-15 SA-2: the player's own report of its decoded, not yet played audio (bytes; STAT packet of LMS).
 sub outputBufferFullness { return $_[0]->{outputBufferFullness}; }
 sub volume {
@@ -225,6 +232,17 @@ sub jumpToTime {
     $ON_JUMP->(@args) if $ON_JUMP;
     return;
 }
+# 96-05 RR5-CR-01: the fresh play of a resolved deferral goes to the controller with the deferred
+# title's own index (StreamingController.pm:2168-2173 play($index, $seekdata)). @PLAYS records
+# [ index, seekdata ]; $ON_PLAY lets a cell answer the play the way LMS does.
+our @PLAYS;
+our $ON_PLAY;
+sub play {
+    my ($self, $index, $seekdata) = @_;
+    push @PLAYS, [ $index, $seekdata ];
+    $ON_PLAY->($index, $seekdata) if $ON_PLAY;
+    return;
+}
 package Slim::Player::Client::_StubSong;
 sub new   { my ($class, $url) = @_; return bless { url => $url }, $class; }
 sub track { return bless { url => $_[0]->{url} }, 'Slim::Player::Client::_StubTrack'; }
@@ -246,7 +264,10 @@ END
 # (`Slim::Player::Source::playmode($client)` in Control::requestPause).
 # @PLAYMODE_CALLS records only the two-arg form so Fall-4 can assert this
 # fresh LMS-side call happened without disturbing $PLAYMODE reads any
-# existing test already depends on.
+# existing test already depends on. 96-05: the SET call records every argument it
+# got (client, mode, seekdata when given); since RR5 the deferral's own play goes to
+# the controller stub's play() when the index is known, and only a request without an
+# index still arrives here.
 write_stub($stub_dir, 'Slim::Player::Source', <<'END');
 package Slim::Player::Source;
 our $PLAYMODE = 'play';
@@ -9806,6 +9827,259 @@ my $authProbeTimers = sub {
         "82-42 Fall-4: the forced LMS-side command is 'play' (Source.pm:66-96)");
     is_deeply($ws->sent, [ [ 'seek', { position_ms => 0 } ], [ 'play', {} ], [ 'get_state', {} ] ],
         "82-42 Fall-4: the WS replay still runs too -- both channels fire (Task A's Fall (b) finding: Control retries AND forces the LMS command); trailing get_state is the pre-existing 73-02 D-05 resync");
+}
+
+# --- 96 RV-DF-01 (96-05 RCA, CONN-01, GH #203; RR5 rework): the fresh LMS play of a resolved
+# deferral starts the deferred title's OWN index and carries the deferred position as seekdata.
+# A lazy resume always runs through the deferral (the daemon is not running); the first
+# getNextTrack consumed the resume record, so without seekdata the second getNextTrack asks for
+# position 0 and the daemon (restored at the resume point) is seeked back to 0:00. Without the
+# index LMS asks nextsong() and, in a queue of more than one title, plays ANOTHER title
+# (RR5-CR-01: the paused title's position lands on the next one).
+# The play goes to the controller (StreamingController.pm:2168-2173, play($index, $seekdata)) --
+# Source::playmode cannot carry an index (Source.pm:78-80). A request without an index keeps the
+# old playmode($client,'play') two-argument route, unchanged. ---
+{
+    my $URI_T0 = 'spoton://track:11dFghVXANMlKmJXsNCbNl';    # $TID
+    my $URI_T1 = 'spoton://track:96otherTitle00000000001';
+    local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T0), Test::MockTrack->new($URI_T1) );
+    my $defer = sub {
+        my ($mac, $pos, %o) = @_;
+        my ($ctl, $daemon, $ws) = fresh_control(
+            mac => $mac,
+            %{ $o{fc} || {} },
+            observed => { wsConnected => 0, paired => undef, meta => {}, track => $TID, status => 'paused', %{ $o{obs} || {} } },
+        );
+        $ctl->requestTrack($TID, $pos, { source => 'getNextTrack', successCb => sub {}, errorCb => sub {},
+            (exists $o{index} ? (index => $o{index}) : (index => 0)), %{ $o{opts} || {} } });
+        return ($ctl, $ws);
+    };
+    my $login = sub {
+        my ($ctl) = @_;
+        @Slim::Player::Source::PLAYMODE_CALLS = ();
+        @Slim::Player::Client::_StubController::PLAYS = ();
+        $ctl->onEvent({ type => '_transport', state => 'open' });
+        $ctl->onEvent({ type => 'auth_state', logged_in => 1 });
+    };
+    my @P = \@Slim::Player::Client::_StubController::PLAYS;
+
+    # (1) position + index: the controller gets the deferred title's index (0 of 2 - NOT the
+    # next title nextsong() would pick) and the position as seekdata; no playmode call.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:05', 25837);
+        is($ctl->wanted->{position_ms}, 25837, "96 RV-DF-01: the deferred request keeps its position in wanted");
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01: one fresh controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 0, "96 RV-DF-01 (RR5-CR-01): the play names the deferred title's own index");
+        is_deeply($Slim::Player::Client::_StubController::PLAYS[0][1], { timeOffset => 25.837 },
+            "96 RV-DF-01: the fresh LMS play carries the deferred position as seekdata");
+        is(scalar(@Slim::Player::Source::PLAYMODE_CALLS), 0, "96 RV-DF-01: playmode is not used when the index is known");
+    }
+
+    # (2) the index is the title's own, not 0 by default: the deferred title is entry 1 of 2.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:11', 12000, index => 1);
+        # the queue entry 1 must hold the deferred title for the index to be handed on
+        local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T1), Test::MockTrack->new($URI_T0) );
+        $login->($ctl);
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 1, "96 RV-DF-01 index 1: the play names index 1 (not a constant 0)");
+        is_deeply($Slim::Player::Client::_StubController::PLAYS[0][1], { timeOffset => 12 }, "96 RV-DF-01 index 1: position as seekdata");
+    }
+
+    # (3) position 0: the same index, no seekdata (an ordinary cold start now starts its own title too).
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:06', 0);
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 pos 0: one fresh controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 0, "96 RV-DF-01 pos 0: the play names the deferred title's index (same defect, same fix)");
+        is($Slim::Player::Client::_StubController::PLAYS[0][1], undef, "96 RV-DF-01 pos 0: no seekdata");
+    }
+
+    # (4) no index known (a caller that does not name one) AND no candidate holds the title: the
+    # live index of LMS's streaming song (RR6-WR-02) points at ANOTHER entry (live index 1 of
+    # [T0, T1] holds T1), so nothing is guessed and the old two-argument playmode route runs, no
+    # position. (Before RR6 the stub's live index was never read; an index-less caller always
+    # landed here. Now only a caller whose title is nowhere on the queue does.)
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:12', 25837, opts => { index => undef });
+        local $Slim::Player::Source::INDEX = 1;
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 0, "96 RV-DF-01 no index, live index on another entry: no controller play");
+        is(scalar(@Slim::Player::Source::PLAYMODE_CALLS), 1, "96 RV-DF-01 no index, live index on another entry: one playmode('play')");
+        is(scalar(@{ $Slim::Player::Source::PLAYMODE_CALLS[0] }), 2, "96 RV-DF-01 no index, live index on another entry: the call stays two-argument, no seekdata");
+    }
+
+    # (5) RR6-WR-01: the queue was edited IN FRONT of the deferred title while the daemon started.
+    # The stored index (0) now holds another title; LMS keeps the asking song's index current
+    # (Playlist.pm:407-411 remove, :618-625 move) and streamingSongIndex reads it (live index 1).
+    # The play names the NEW index of the deferred title, with the position. ASSERTION CHANGED by
+    # RR6: RR5 pinned "no controller play, two-argument playmode" here, and in LMS that call plays
+    # the entry AFTER the open song (another title from 0:00, nextsong() at Source.pm:78-80).
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:13', 25837);
+        local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T1), Test::MockTrack->new($URI_T0) );
+        local $Slim::Player::Source::INDEX = 1;
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 moved queue: one controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 1, "96 RV-DF-01 moved queue (RR6-WR-01): the play names the deferred title's LIVE index, not the stale stored one");
+        is_deeply($Slim::Player::Client::_StubController::PLAYS[0][1], { timeOffset => 25.837 }, "96 RV-DF-01 moved queue: the position goes with the title");
+        is(scalar(@Slim::Player::Source::PLAYMODE_CALLS), 0, "96 RV-DF-01 moved queue: no playmode");
+    }
+
+    # (5b) the queue changed and NEITHER the stored nor the live index holds the deferred title
+    # (it was removed): no index, no position, the old two-argument playmode. Kills a candidate
+    # test that hands any entry on.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:17', 25837);
+        local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T1), Test::MockTrack->new($URI_T1) );
+        local $Slim::Player::Source::INDEX = 1;
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 0, "96 RV-DF-01 title gone: no controller play at a foreign index");
+        is(scalar(@{ $Slim::Player::Source::PLAYMODE_CALLS[0] || [] }), 2, "96 RV-DF-01 title gone: two-argument playmode, no seekdata");
+    }
+
+    # (6) RR5-WR-02 (b): wanted names another title at the login (Connect took the session): the
+    # deferral's own position and index do not apply. Without the uri comparison this cell sees a play.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:14', 25837);
+        $ctl->wanted({ uri => 'spotify:track:96otherTitle00000000001', position_ms => 5000, playing => 1 });
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 0, "96 RV-DF-01 other title wanted: no controller play for the old deferral");
+        is(scalar(@{ $Slim::Player::Source::PLAYMODE_CALLS[0] || [] }), 2, "96 RV-DF-01 other title wanted: two-argument playmode, no seekdata");
+    }
+
+    # (7) RR5-WR-01: in mode connect wanted.position_ms is Control's own observation of the daemon,
+    # not a wish of LMS. A deferral made there hands on no position.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:15', 0,
+            fc  => { mode => 'connect' },
+            obs => { status => 'playing', anchor => { position_ms => 40000, seen_at => Time::HiRes::time() } });
+        cmp_ok($ctl->wanted->{position_ms}, '>=', 40000, "96 RV-DF-01 connect: wanted.position_ms is the OBSERVED position (setup of the case)");
+        is($ctl->mode, 'connect', "96 RV-DF-01 connect: setup, still mode connect");
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 connect: one fresh controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][1], undef, "96 RV-DF-01 connect: no seekdata from an observed position");
+    }
+
+    # (8) RR6-WR-02: the callers that defer WITHOUT an index - the onStream twin
+    # (Backend/Soloist.pm:372-374 sends no index), the earlyEndFallback re-runs (Control.pm:1388,
+    # :7361) and the connect-off one (:10233). The old cell (8) sent an onStream WITH index 0 (the
+    # helper's default), a shape nobody sends, and its disposition said "no production caller
+    # without an index". These cells send the production shape. LMS has the song open on the live
+    # index (1 of [T1, T0]); the login names that index. An LMS seek (onStream with seek => 1) keeps
+    # its target - it is LMS's own wish, as the getNextTrack position is; every other index-less
+    # source keeps no position.
+    {
+        local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T1), Test::MockTrack->new($URI_T0) );
+        local $Slim::Player::Source::INDEX = 1;
+
+        # (8a) an LMS seek on the open song, arriving before the daemon can take it.
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:16', 120000, opts => { source => 'onStream', seek => 1, index => undef });
+        is($ctl->_deferredTrackRequest->{index}, undef, "96 RV-DF-01 onStream: setup, the deferral carries no index");
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 onStream seek: one controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 1, "96 RV-DF-01 onStream seek (RR6-WR-02): the play names the live index of the open song");
+        is_deeply($Slim::Player::Client::_StubController::PLAYS[0][1], { timeOffset => 120 }, "96 RV-DF-01 onStream seek: LMS's own seek target is kept");
+        is(scalar(@Slim::Player::Source::PLAYMODE_CALLS), 0, "96 RV-DF-01 onStream seek: no playmode");
+
+        # (8b) an onStream without a seek asks for no position.
+        my ($ctl2) = $defer->('aa:bb:cc:dd:96:18', 25837, opts => { source => 'onStream', seek => 0, index => undef });
+        $login->($ctl2);
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 1, "96 RV-DF-01 onStream no seek: the live index");
+        is($Slim::Player::Client::_StubController::PLAYS[0][1], undef, "96 RV-DF-01 onStream no seek: no seekdata");
+
+        # (8c) a re-run inside Control (connect-off) names no position either.
+        my ($ctl3) = $defer->('aa:bb:cc:dd:96:19', 25837, opts => { source => 'connect-off', index => undef });
+        $login->($ctl3);
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 1, "96 RV-DF-01 connect-off: the live index");
+        is($Slim::Player::Client::_StubController::PLAYS[0][1], undef, "96 RV-DF-01 connect-off: no seekdata");
+    }
+
+    # (8d) the same index-less LMS seek in mode connect: wanted.position_ms is Control's observation
+    # there, not LMS's wish - no seekdata from it (the onStream clause shares the connect test).
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:21', 0,
+            fc   => { mode => 'connect' },
+            obs  => { status => 'playing', anchor => { position_ms => 40000, seen_at => Time::HiRes::time() } },
+            opts => { source => 'onStream', seek => 1, index => undef });
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 onStream seek in connect: one controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][1], undef, "96 RV-DF-01 onStream seek in connect: no seekdata from an observed position");
+    }
+
+    # (8e) RR6-IN-01: the player is OFF at the login (the user switched it off while the daemon
+    # started). The direct play powers it on the way LMS's own jump does (Commands.pm:943-944):
+    # `power 1 1`, the no-play form - a bare $client->power(1) runs resumeOnPower (Player.pm:297),
+    # which can issue its own play and jump in front of this one. A player that is on gets no
+    # power command.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:22', 25837);
+        Slim::Player::Client::getClient('aa:bb:cc:dd:96:22')->{power} = 0;
+        @Slim::Player::Client::EXECUTED = ();
+        @Slim::Player::Client::POWERED  = ();
+        $login->($ctl);
+        my @pw = grep { ref $_ eq 'ARRAY' && $_->[0] eq 'power' } @Slim::Player::Client::EXECUTED;
+        is_deeply(\@pw, [ [ 'power', 1, 1 ] ], "96 RV-DF-01 player off: powered on with LMS's own 'power 1 1' (no resumeOnPower)");
+        is_deeply(\@Slim::Player::Client::POWERED, [], "96 RV-DF-01 player off: no bare power(1) call");
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 player off: still one controller play");
+
+        my ($ctl2) = $defer->('aa:bb:cc:dd:96:23', 25837);
+        @Slim::Player::Client::EXECUTED = ();
+        $login->($ctl2);
+        my @pw2 = grep { ref $_ eq 'ARRAY' && $_->[0] eq 'power' } @Slim::Player::Client::EXECUTED;
+        is(scalar(@pw2), 0, "96 RV-DF-01 player on: no power command");
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 player on: one controller play");
+    }
+
+    # (9) RR5-WR-02 wire level: LMS answers the play. The model of LMS: the play picks the index
+    # (the given one, else nextsong() = the entry after the streaming song, wrapping), asks
+    # getNextTrack of THAT entry with int(timeOffset*1000), and its successCb runs the onStream twin.
+    # The cold daemon frames are those of the failed run (server.log 4197892-4197914). With the
+    # index dropped LMS asks for the OTHER title; with the seekdata dropped the daemon is seeked to 0.
+    {
+        # a cold daemon: no track, no status yet (the Control of the failed run's shape)
+        my ($ctl, $daemon0, $ws) = fresh_control(mac => 'aa:bb:cc:dd:96:20', observed => { wsConnected => 0, meta => { $TID => { duration => 200 } } });
+        $ctl->requestTrack($TID, 25837, { source => 'getNextTrack', duration => 200, index => 0, successCb => sub {}, errorCb => sub {} });
+        my @asked;
+        local $Slim::Player::Client::_StubController::ON_PLAY = sub {
+            my ($index, $seekdata) = @_;
+            my $n   = scalar @Slim::Player::Playlist::ENTRIES;
+            my $idx = defined $index ? $index : (0 + 1) % $n;    # nextsong(): the streaming song is entry 0
+            my $uri = Plugins::SpotOn::Soloist::Control::_normalizeUri(Slim::Player::Playlist::track(undef, $idx)->url);
+            my $pos = ($seekdata && defined $seekdata->{timeOffset}) ? int($seekdata->{timeOffset} * 1000) : 0;
+            push @asked, [ $idx, $uri, $pos ];
+            $ctl->requestTrack($uri, $pos, { source => 'getNextTrack', duration => 200, index => $idx,
+                successCb => sub {
+                    if ($seekdata) {
+                        $ctl->noteSeekIntent($uri, $pos);
+                        $ctl->requestTrack($uri, $pos, { source => 'onStream', seek => 1, duration => 200 });
+                        $ctl->consumeSeekIntent($uri);
+                    }
+                    else {
+                        my $mk = $ctl->consumeSeekIntent($uri);
+                        $ctl->requestTrack($uri, $mk // 0, { source => 'onStream', seek => (defined $mk ? 1 : 0), duration => 200 });
+                    }
+                },
+                errorCb => sub {} });
+        };
+        @Slim::Player::Source::PLAYMODE_CALLS = ();
+        @Slim::Player::Client::_StubController::PLAYS = ();
+        $ctl->onEvent({ type => '_transport', state => 'open' });
+        $ctl->onEvent({ type => 'auth_state', logged_in => 1, is_active => 0, device_name => 'x' });
+        $ctl->onEvent(decode_frame(load_fixture('track_changed.json')));
+        $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+        $ctl->onEvent({ type => 'position_sync', position => { position_ms => 25000, timestamp_ms => int(Time::HiRes::time() * 1000), speed => 0 } });
+        $ctl->onEvent({ type => 'device_changed', is_active => 1, device_name => 'x' });
+        $ctl->onEvent({ type => 'command_result', command => 'seek' });
+        $ctl->onEvent({ type => 'command_result', command => 'play' });
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 0.6);
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 2.5);
+        is(scalar(@asked), 1, "96 RV-DF-01 wire: LMS was asked once");
+        is_deeply($asked[0], [ 0, $TID, 25837 ], "96 RV-DF-01 wire: LMS's second getNextTrack is for the DEFERRED title at the deferred position (index 0 of 2, not the next title)");
+        my @seeks = grep { $_->[0] eq 'seek' } @{ $ws->sent };
+        is(scalar(@seeks), 1, "96 RV-DF-01 wire: exactly one seek reaches the daemon");
+        is($seeks[0][1]{position_ms}, 25837, "96 RV-DF-01 wire: the seek goes to the resume position, not 0");
+    }
 }
 
 # --- 82-42 Task C, Fall-5 (Verdraengung/superseded, IMMER zu
@@ -20275,5 +20549,211 @@ sub rw_run {
 
 }
 
+
+# ============================================================
+# 96 RV-WR-01 (96-05 review): the lazy resume's seekdata makes LMS call onStream with
+# seek => 1, so the twin of getNextTrack's play carries a seek and is not absorbed as the
+# idempotent twin. The cells replay the REAL LMS order: getNextTrack's successCb re-enters
+# requestTrack(onStream, seek => 1) INSIDE the echo (or the T1 release, or the T_meta
+# release), after noteSeekIntent. Exactly one seek to the position and exactly one play of
+# the uri may reach the daemon, whatever the order.
+# ============================================================
+{
+    my $RV_URL = 'spoton://track:11dFghVXANMlKmJXsNCbNl';
+
+    my $rv_wire = sub {
+        my ($ws) = @_;
+        return join ' ', map { $_->[0] . (defined $_->[1]{position_ms} ? ":$_->[1]{position_ms}" : '') . (defined $_->[1]{uri} ? '(uri)' : '') } @{ $ws->sent };
+    };
+    my $rv_uri_plays = sub {
+        my ($ws) = @_;
+        return scalar grep { $_->[0] eq 'play' && defined $_->[1]{uri} } @{ $ws->sent };
+    };
+    my $rv_twin = sub {
+        my ($ctl, $pos, $count) = @_;
+        return sub {
+            $$count++;
+            $ctl->noteSeekIntent($RV_URL, $pos);
+            $ctl->requestTrack($RV_URL, $pos, { source => 'onStream', seek => 1, duration => 200 });
+            $ctl->consumeSeekIntent($RV_URL);
+        };
+    };
+
+    # a / b: the echo inside T1, duration known - the twin's seek goes out first (inside the echo's
+    # successCb), the echo's own postSeek must not repeat it.
+    # (the play of a daemon known to be on another title is armed itself: b reads 2 arms = that play + ONE seek)
+    for my $c (['a cold daemon', 1, 1], ['b daemon known on another title', 0, 2]) {
+        my ($name, $cold, $wantArms) = @$c;
+        my ($ctl, $daemon, $ws) = $cold
+            ? do { @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+                   fresh_control(observed => { wsConnected => 1, meta => { $TID => { duration => 200 } } }) }
+            : s1_control(meta_known => 1);
+        my $twins = 0;
+        $ctl->requestTrack($RV_URL, 42500, { source => 'getNextTrack', duration => 200, successCb => $rv_twin->($ctl, 42500, \$twins) });
+        $ctl->onEvent(decode_frame(load_fixture('track_changed.json')));
+        $ctl->onEvent(s1_state_frame($TID, 'buffering', 42500, 0));
+        $ctl->onEvent(s1_sync_frame(42500, 0));
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        my $wire = $rv_wire->($ws);
+        is($twins, 1, "96 RV-WR-01 $name: the successCb ran once");
+        is_deeply(s1_seeks($ws), [42500], "96 RV-WR-01 $name: exactly one seek to the position (wire: $wire)");
+        is(s1_arms(), $wantArms, "96 RV-WR-01 $name: exactly one seek arm ($wantArms arms in all)");
+        is($rv_uri_plays->($ws), 1, "96 RV-WR-01 $name: the uri is played once");
+    }
+
+    # c: duration unknown - the successCb waits T_META_MS, the twin arrives 1.5 s after the echo's
+    # postSeek (longer than SEEK_ISSUED_WINDOW_S). Modelled as the probe did: the clock of seekIssued is aged.
+    {
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+        my ($ctl, $daemon, $ws) = fresh_control(observed => { wsConnected => 1 });
+        my $twins = 0;
+        $ctl->requestTrack($RV_URL, 42500, { source => 'getNextTrack', successCb => $rv_twin->($ctl, 42500, \$twins) });
+        $ctl->onEvent(decode_frame(load_fixture('track_changed.json')));
+        my $si = $ctl->observed->{seekIssued};
+        $si->{at} -= 1.5 if $si;
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        my $wire = $rv_wire->($ws);
+        is($twins, 1, "96 RV-WR-01 c metadata wait: the successCb ran once");
+        ok($si, "96 RV-WR-01 c metadata wait: the echo's postSeek was recorded as issued");
+        is_deeply(s1_seeks($ws), [42500], "96 RV-WR-01 c metadata wait: exactly one seek to the position (wire: $wire)");
+        is($rv_uri_plays->($ws), 1, "96 RV-WR-01 c metadata wait: the uri is played once");
+    }
+
+    # d / e: the echo is later than T1 - T1 drops the postSeek and releases the successCb, the twin
+    # (seek => 1) arrives with the late-echo window open. It must be absorbed (one play of the uri), and
+    # the late echo must then carry the seek, otherwise the title would start at 0.
+    for my $c (['d cold daemon', 1], ['e daemon known on another title', 0]) {
+        my ($name, $cold) = @$c;
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = (); @Slim::Utils::Log::WARNINGS = ();
+        my ($ctl, $daemon, $ws) = $cold
+            ? fresh_control(observed => { wsConnected => 1, meta => { $TID => { duration => 200 } } })
+            : s1_control(meta_known => 1);
+        my $twins = 0;
+        $ctl->requestTrack($RV_URL, 42500, { source => 'getNextTrack', duration => 200, successCb => $rv_twin->($ctl, 42500, \$twins) });
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 0.6);    # T1 fires, the twin runs inside it
+        my $afterT1 = $rv_wire->($ws);
+        $ctl->onEvent(decode_frame(load_fixture('track_changed.json')));    # the late echo
+        $ctl->onEvent(s1_state_frame($TID, 'buffering', 0, 0));
+        $ctl->onEvent(s1_sync_frame(0, 0));
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        my $wire = $rv_wire->($ws);
+        is($twins, 1, "96 RV-WR-01 $name late echo: the successCb ran once");
+        is($rv_uri_plays->($ws), 1, "96 RV-WR-01 $name late echo: the uri is played once (after T1: $afterT1)");
+        is_deeply(s1_seeks($ws), [42500], "96 RV-WR-01 $name late echo: the late echo carries exactly one seek to the position (wire: $wire)");
+    }
+
+    # f: control - the daemon already reports the SAME title (the hit path): seek then play, one of each.
+    {
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+        my ($ctl, $daemon, $ws) = fresh_control(mode => 'browse', observed => {
+            wsConnected => 1, volume => 100, meta => { $TID => { duration => 200 } }, track => $TID, status => 'paused',
+            anchor => { position_ms => 10000, seen_at => Time::HiRes::time(), uri => $TID } });
+        my $twins = 0;
+        $ctl->requestTrack($RV_URL, 42500, { source => 'getNextTrack', duration => 200, successCb => $rv_twin->($ctl, 42500, \$twins) });
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        is_deeply(s1_seeks($ws), [42500], "96 RV-WR-01 f hit path: exactly one seek (wire: " . $rv_wire->($ws) . ")");
+        is($rv_uri_plays->($ws), 0, "96 RV-WR-01 f hit path: no play of the uri");
+    }
+}
+
+# ============================================================
+# 96 RV-RR1 (96-05 re-review RR1): WR-03 the seek parked in expectEcho.seekWanted is withdrawn by anything newer (a
+# newer seek or play of the uri, a stop), IN-01 a rewind in the late-echo window is not parked, IN-02 the widened
+# duplicate window ends with the metadata wait. Same real order as the RV-WR-01 cells above.
+# ============================================================
+{
+    my $RR_URL = 'spoton://track:11dFghVXANMlKmJXsNCbNl';
+    my $rr_wire = sub { my ($ws) = @_; return join ' ', map { $_->[0] . (defined $_->[1]{position_ms} ? ":$_->[1]{position_ms}" : '') . (defined $_->[1]{uri} ? '(uri)' : '') } @{ $ws->sent }; };
+    my $rr_echo = sub { my ($ctl) = @_; $ctl->onEvent(decode_frame(load_fixture('track_changed.json'))); };
+    # the lazy resume after the T1 release: the twin (seek => 1) is absorbed, its seek parked for the late echo
+    my $rr_parked = sub {
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+        my ($ctl, $daemon, $ws) = fresh_control(observed => { wsConnected => 1, meta => { $TID => { duration => 200 } } });
+        my $twin = sub { $ctl->noteSeekIntent($RR_URL, 42500); $ctl->requestTrack($RR_URL, 42500, { source => 'onStream', seek => 1, duration => 200 }); $ctl->consumeSeekIntent($RR_URL); };
+        $ctl->requestTrack($RR_URL, 42500, { source => 'getNextTrack', duration => 200, successCb => $twin });
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 0.6);    # T1 releases, the twin is absorbed and parks its seek
+        return ($ctl, $daemon, $ws);
+    };
+    my $rr_seeks = sub { my ($ws) = @_; return join ',', @{ s1_seeks($ws) }; };
+
+    # P2: the user seeks while the echo is late - the parked seek of yesterday must not follow the new one
+    {
+        my ($ctl, $daemon, $ws) = $rr_parked->();
+        $ctl->requestTrack($RR_URL, 100000, { source => 'onStream', seek => 1 });
+        $rr_echo->($ctl); $rr_echo->($ctl);
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        unlike($rr_seeks->($ws), qr/42500/, '96 RV-RR1-WR-03 P2: a newer seek withdraws the parked one (seeks: ' . $rr_seeks->($ws) . ')');
+    }
+    # P1: the entry is clicked again during the cold start
+    {
+        my ($ctl, $daemon, $ws) = $rr_parked->();
+        $ctl->requestTrack($RR_URL, 0, { source => 'getNextTrack', duration => 200 });
+        $rr_echo->($ctl); $rr_echo->($ctl);
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        unlike($rr_seeks->($ws), qr/42500/, '96 RV-RR1-WR-03 P1: a newer play of the uri withdraws the parked seek (seeks: ' . $rr_seeks->($ws) . ')');
+    }
+    # R: LMS stops during the cold start, the one late echo arrives afterwards
+    {
+        my ($ctl, $daemon, $ws) = $rr_parked->();
+        $ctl->leaveBrowse;
+        $rr_echo->($ctl);
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        unlike($rr_seeks->($ws), qr/42500/, '96 RV-RR1-WR-03 R: a stop withdraws the parked seek (seeks: ' . $rr_seeks->($ws) . ')');
+    }
+    # control: nothing newer happened - the late echo still carries the seek (the RV-WR-01 d contract)
+    {
+        my ($ctl, $daemon, $ws) = $rr_parked->();
+        $rr_echo->($ctl);
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        is($rr_seeks->($ws), '42500', '96 RV-RR1-WR-03 control: with nothing newer the late echo carries the parked seek');
+    }
+
+    # IN-01: a rewind (seek twin to 0) in the late-echo window of an ordinary start is not parked as a seek for the late echo (which would send it
+    # ARMED on a title that just started at 0: the S1 shape). It is a new request again, as before the RV-WR-01 fix.
+    {
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+        my ($ctl, $daemon, $ws) = fresh_control(observed => { wsConnected => 1, meta => { $TID => { duration => 200 } } });
+        $ctl->requestTrack($RR_URL, 0, { source => 'getNextTrack', duration => 200 });
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 0.6);
+        $ctl->requestTrack($RR_URL, 0, { source => 'onStream', seek => 1 });
+        my $ee = $ctl->observed->{expectEcho};
+        ok(!defined(($ee || {})->{seekWanted}), '96 RV-RR1-IN-01: a rewind to 0 inside the late-echo window parks no seek for the late echo');
+    }
+
+    # IN-02: the widened duplicate window belongs to the metadata wait, not to the clock - a user seek close to the resume position
+    # after the wait is a seek
+    {
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+        my ($ctl, $daemon, $ws) = fresh_control(observed => { wsConnected => 1 });
+        my $twin = sub { $ctl->noteSeekIntent($RR_URL, 42500); $ctl->requestTrack($RR_URL, 42500, { source => 'onStream', seek => 1 }); $ctl->consumeSeekIntent($RR_URL); };
+        $ctl->requestTrack($RR_URL, 42500, { source => 'getNextTrack', successCb => $twin });
+        $rr_echo->($ctl);
+        $ctl->observed->{seekIssued}{at} -= 1.5 if $ctl->observed->{seekIssued};
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);    # the metadata wait ends, the twin is recognised
+        $ctl->observed->{seekIssued}{at} -= 0.5 if $ctl->observed->{seekIssued};    # 2.0 s after the postSeek in all: past the plain window (1 s), inside the widened one (2.5 s)
+        $ctl->requestTrack($RR_URL, 41100, { source => 'onStream', seek => 1 });
+        like($rr_seeks->($ws), qr/(^|,)41100$/, '96 RV-RR1-IN-02: a user seek within 1.5 s of the resume position after the wait is sent (seeks: ' . $rr_seeks->($ws) . ')');
+    }
+
+    # RR2-IN-01: the withdraw also holds on the seek path's "daemon already reports the uri" branch. A playback_state frame of the uri
+    # (the reply of the cold start's get_state) moves observed.track before the late track_changed; the user's seek in that gap takes
+    # branch (2) and returns early - the parked seek of yesterday must not follow it to the wire from the late echo.
+    for my $c (['cold daemon', 1], ['daemon known on another title', 0]) {
+        my ($name, $cold) = @$c;
+        @IO::Socket::INET::REQUESTS = (); @Slim::Utils::Timers::TIMERS = ();
+        my ($ctl, $daemon, $ws) = $cold
+            ? fresh_control(observed => { wsConnected => 1, meta => { $TID => { duration => 200 } } })
+            : s1_control(meta_known => 1);
+        my $twin = sub { $ctl->noteSeekIntent($RR_URL, 42500); $ctl->requestTrack($RR_URL, 42500, { source => 'onStream', seek => 1, duration => 200 }); $ctl->consumeSeekIntent($RR_URL); };
+        $ctl->requestTrack($RR_URL, 42500, { source => 'getNextTrack', duration => 200, successCb => $twin });
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 0.6);    # T1 releases, the twin parks 42500
+        $ctl->onEvent(s1_state_frame($TID, 'buffering', 0, 0));    # observed.track is the uri, expectEcho stays open
+        $ctl->requestTrack($RR_URL, 100000, { source => 'onStream', seek => 1 });    # seek path branch (2)
+        $rr_echo->($ctl);
+        Slim::Utils::Timers::fire_due(Time::HiRes::time() + 5);
+        unlike($rr_seeks->($ws), qr/42500/, "96 RV-RR2-IN-01 N1 $name: a user seek on the same-title branch withdraws the parked seek (seeks: " . $rr_seeks->($ws) . ')');
+        is($rr_seeks->($ws), '100000', "96 RV-RR2-IN-01 N1 $name: the user's seek is the only one");
+    }
+}
 
 done_testing();

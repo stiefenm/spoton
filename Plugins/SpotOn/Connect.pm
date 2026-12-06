@@ -3952,8 +3952,13 @@ sub _fetchTrackMetadata {
         }
 
         # Update playlist timestamp so polling clients (WiiM, web UI) detect the change
-        $client->currentPlaylistUpdateTime(Time::HiRes::time())
-            if $client->can('currentPlaylistUpdateTime');
+        # (96 RV-RR1-WR-02: through DaemonManager, which also carries a lazy resume record along; a test world without it keeps the plain write)
+        if (Plugins::SpotOn::Unified::DaemonManager->can('bumpPlaylistUpdateTime')) {
+            Plugins::SpotOn::Unified::DaemonManager->bumpPlaylistUpdateTime($client);
+        }
+        elsif ($client->can('currentPlaylistUpdateTime')) {
+            $client->currentPlaylistUpdateTime(Time::HiRes::time());
+        }
 
         # Fire newmetadata notification so LMS refreshes Now Playing
         Slim::Control::Request::notifyFromArray($client, ['newmetadata']);

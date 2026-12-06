@@ -39,6 +39,17 @@ use constant STREAM_WATCHDOG_INTERVAL => 5;
 # measured cold start of a daemon is ~1.3 s, so 60 s never races a Browse start.
 use constant LAZY_IDLE_GRACE_S => 60;
 
+# 96-01 (CONN-01, GH #203 CR-01, D-04): how long the position remembered by the lazy idle stop of a
+# switched-off player stays valid. The record lives in memory only (gone at an LMS restart, as is the
+# daemon) and the owner's first getNextTrack consumes it, so the TTL only bounds a player that plays
+# nothing for days; a short one would lose the position of a player switched off over a weekend.
+use constant LAZY_RESUME_TTL_S => 7 * 86400;
+# 96 RV-IN-05 (96-05 review): a remembered position up to and including this (seconds) is no resume (RR2-IN-02: Control parks a seek only ABOVE its tolerance). It is the
+# seek tolerance of Control (HIT_POSITION_TOLERANCE_MS 1500): a seek twin to a position that close to
+# 0 is the S1 defect (two armed seeks, the shim withholds the audio for its arm TTL), and 1.5 s
+# of a title is not worth continuing.
+use constant LAZY_RESUME_MIN_S => 1.5;
+
 # 74b D-16/D-22: staging for the D-05 gate. While 0, Auto behaves exactly as
 # before 74b: on flc players the stream goes through the LMS proxy path and
 # is delivered as PCM through the soc pcm rule. Flipping it to 1 changes
@@ -506,7 +517,17 @@ sub _lazyApplies {
     my $connectOn = eval { _isConnectEnabled($owner) ? 1 : 0 };
     return 0 unless defined $connectOn && !$connectOn;    # a failed pref read stays eager
     my $paired = eval { $role->pairedForMac($owner->id) };
-    return (defined $paired && $paired == 1) ? 1 : 0;
+    return 0 unless defined $paired && $paired == 1;
+    # 96-01 (CONN-01, #203 WR-02, D-06): a player the health tick stopped for no_login is paired on disk
+    # but has no login. While that streak is above 0 it is not lazy: its dead daemon takes the counted
+    # restart path (the Spotify app can pair it again) instead of the uncounted lazy drop that left the
+    # player without any daemon. 96 RV-WR-03 (96-05 review): the term reads its OWN mark, not the
+    # restart streak: networkRecovered re-arms the streak (the restart budget) for every MAC, and a
+    # player that still has no login must not become lazy through that. Only a login clears the mark
+    # (_soloistHealthTick).
+    my $hs = $soloistHealth{ $owner->id };
+    return 0 if $hs && $hs->{no_login_seen};
+    return 1;
 }
 
 # _lazyBusy($class, $client) -> 1 | 0. The daemon is needed right now: a track request
@@ -544,6 +565,80 @@ sub _lazyBusy {
         return 0;
     };
     return defined $busy ? $busy : 1;
+}
+
+# takeLazyResume($class, $client, $song, $url) -> the remembered position in seconds, or undef.
+# 96-01 (D-04): called from ProtocolHandler::getNextTrack's Browse block. The record written by
+# the lazy idle stop in _streamAlivePoll is consumed on the owner's FIRST read whether it matches or not
+# (a stale offset must never shift a later unrelated play). It applies only to the same url, the same
+# queue index (0 is a valid index), the same queue content and an age below LAZY_RESUME_TTL_S (an age
+# equal to the TTL is expired); a record without a position, or at most LAZY_RESUME_MIN_S, gives nothing.
+# 96 RV-WR-02 (96-05 review): "same queue content" is LMS's currentPlaylistUpdateTime (Client.pm:1197),
+# written by every change of the queue's content (play, load, add, delete, move, shuffle, clear) and NOT
+# by `playlist jump`, so LMS's own resume (a jump to the same index) keeps it and a fresh `playlist
+# play` of the same title does not. Known and accepted: `playlist jump +0` / `-1` on the stopped player
+# is the same index and resumes at the remembered position; a queue edit before the title shifts the
+# index and drops the record - both start the title at 0, the 4.1.0 behaviour. The plugin's own writes of
+# the update time (a metadata refetch that notifies LMS) are NOT a change of the queue and carry the
+# record along (bumpPlaylistUpdateTime, 96 RV-RR1-WR-02).
+sub takeLazyResume {
+    my ($class, $client, $song, $url) = @_;
+    my $result = eval {
+        my $owner = $class->_lazyOwner($client) or return undef;
+        return undef unless $owner->can('pluginData');
+        my $rec = $owner->pluginData('lazyResume');
+        return undef unless $rec;
+        $owner->pluginData(lazyResume => 0);    # consumed, whatever follows
+        my $mac = $owner->id;
+
+        my ($ok, $why) = (0, 'url');
+        if (ref $rec eq 'HASH') {
+            my $idx    = eval { $song->index };
+            my $nowUpd = eval { $owner->currentPlaylistUpdateTime };
+            if (!defined $url || ($rec->{url} // '') ne $url)                         { $why = 'url' }
+            elsif (!defined $idx || !defined $rec->{index} || $idx != $rec->{index})  { $why = 'index' }
+            elsif (time() - ($rec->{at} // 0) >= LAZY_RESUME_TTL_S)                   { $why = 'ttl' }
+            elsif (defined $rec->{upd} && !(defined $nowUpd && $nowUpd == $rec->{upd})) { $why = 'playlist' }
+            elsif (!defined $rec->{pos})                                              { $why = 'no_position' }
+            elsif (int($rec->{pos} * 1000) <= LAZY_RESUME_MIN_S * 1000)               { $why = 'short' }
+            else                                                                      { $ok = 1 }
+        }
+        if ($ok) {
+            main::INFOLOG && $log->is_info && $log->info(
+                "SpotOn Soloist lazy resume: $mac applied index $rec->{index} position $rec->{pos}s");
+            return $rec->{pos};
+        }
+        main::INFOLOG && $log->is_info && $log->info("SpotOn Soloist lazy resume: $mac dropped ($why)");
+        return undef;
+    };
+    return $result;
+}
+
+# bumpPlaylistUpdateTime($class, $client) -- the plugin's own write of LMS's playlist stamp (ProtocolHandler
+# _storeRefetchedMeta and Connect::_fetchTrackMetadata tell the pollers - WiiM, the web UI - that the metadata of a
+# title changed). 96 RV-RR1-WR-02 (96-05 re-review RR1): the stamp is also the content test of the lazy resume record
+# (takeLazyResume), and a metadata refetch is no change of the queue - yet LMS lists every queue entry on any status
+# query, also of a switched-off player, and a refetch starts for each entry whose record is missing or expired (one
+# hour for the entries of an album, playlist or show url). Writing the stamp from there silently dropped the record of
+# a favourites-started queue overnight. So the write stays (the pollers need it) and the record follows it: when the
+# owner's record carries exactly the stamp that was current before this write, it takes the new one. A record that
+# was already stale (a rebuilt queue) differs from the old value and stays stale. Fail-safe in every branch: the
+# stamp write comes first and unconditionally, a dying record update leaves the record as it was (the 4.1.0 start at 0).
+sub bumpPlaylistUpdateTime {
+    my ($class, $client) = @_;
+    return unless $client && $client->can('currentPlaylistUpdateTime');
+    my $owner = $class->_lazyOwner($client);
+    my $old   = eval { $owner->currentPlaylistUpdateTime };
+    $client->currentPlaylistUpdateTime(Time::HiRes::time());
+    eval {
+        return unless $owner && $owner->can('pluginData');
+        my $rec = $owner->pluginData('lazyResume');
+        return unless ref $rec eq 'HASH' && defined $rec->{upd} && defined $old && $rec->{upd} == $old;
+        my $new = $owner->currentPlaylistUpdateTime;
+        return unless defined $new;
+        $owner->pluginData(lazyResume => { %$rec, upd => $new });
+    };
+    return;
 }
 
 # _helperLazyCapable($class, $helper) -> 1 | 0. 94 review IN-01: does the HELPER'S OWN role allow a
@@ -1885,6 +1980,14 @@ sub _soloistHealthTick {
     # daemon that logs in after a partial streak gets a clean slate.
     if ($loggedIn && $soloistHealth{$mac}) {
         $soloistHealth{$mac}{no_login_streak} = 0;
+        # 96 RV-WR-03 (96-05 review): the daemon of a no_login player was alive and idle the whole time,
+        # so its idle stamp is old. The login makes the player lazy again; without a fresh stamp the
+        # next poll would stop it within seconds - the device the user just selected in the Spotify
+        # app would vanish (the 94 review WR-03 reason, here on the login edge).
+        if ($soloistHealth{$mac}{no_login_seen}) {
+            delete $soloistHealth{$mac}{no_login_seen};
+            delete $idleSince{$mac};
+        }
     }
 
     # (iii) Answer deadline and WS reachability (84.1-08 WR-03, D-04): only
@@ -2027,7 +2130,10 @@ sub _soloistHealthTick {
     # region-scoped negative gates read exactly this sub's text).
     $class->_soloistHealthNotify($mac, $reason, $wasDeferred ? ' after LMS time stopped rising' : '');
 
-    $soloistHealth{$mac}{no_login_streak}++ if $reason eq 'no_login';
+    if ($reason eq 'no_login') {
+        $soloistHealth{$mac}{no_login_streak}++;
+        $soloistHealth{$mac}{no_login_seen} = 1;    # 96 RV-WR-03: read by _lazyApplies, cleared only by a login
+    }
 
     # Marker for the dead branch (_streamAlivePoll, below): SET here, READ
     # and CLEARED there -- a classification input like the exit code, never
@@ -2172,10 +2278,20 @@ sub _streamAlivePoll {
                 # no trace at any level (stopHelper logs only for an alive helper), and a
                 # report "the first title after a pause did not start" cannot be tied to a
                 # process death. The exit code is best effort (undef when unknown).
+                # 96-01 (D-06, WR-02): the health reason a health stop left on the helper is named in the
+                # line and cleared here (the counted path below reads and clears it the same way).
+                my $dropReason = ($isSoloist && $helper->can('_healthStopReason'))
+                    ? $helper->_healthStopReason
+                    : undef;
+                # 96 RV-IN-08 (96-05 review): kept for symmetry with the counted path below (it clears the
+                # same field before it restarts the SAME object); stopHelper unregisters this one right
+                # after, so no later reader exists on this path. Cell 96 WR-02 c pins it.
+                $helper->_healthStopReason(undef) if defined $dropReason;
                 $log->warn("SpotOn Soloist daemon for " . $helper->mac
                     . " exited while its player was idle (exit code "
                     . (eval { $helper->exitCode } // '?')
-                    . ") - not restarted (lazy, starts again on playback), not counted");
+                    . ") - not restarted (lazy, starts again on playback), not counted"
+                    . (defined $dropReason ? " (health stop: $dropReason)" : ''));
                 $class->stopHelper($helper->mac);
             } else {
                 # GH #147 D-05: exponential backoff for non-credential crash
@@ -2317,6 +2433,52 @@ sub _streamAlivePoll {
                             . "s with Spotify Connect off - stopping it (starts again on playback)"
                         );
                         delete $idleSince{$lazyMac};
+                        # 96-01 (CONN-01, GH #203 CR-01, D-04): a SWITCHED-OFF owner is left PAUSED on its
+                        # SpotOn title by LMS. Without a stop here its next play after power-on is LMS's
+                        # own resume, a getNextTrack that demand-starts a daemon and replays the title from
+                        # zero. So: remember {index, pos, url, at} (read BEFORE the stop, the stop resets
+                        # the elapsed time), stop the owner through Slim::Player::Source::playmode and
+                        # only then stop the daemon. NOT the LMS stop command: it reads the play mode
+                        # through playmode, which answers 'stop' for every switched-off player, so nothing
+                        # runs (Commands.pm:718/757, Source.pm:59). A switched-on player, a stopped one and
+                        # one paused on a non-SpotOn title are left alone. One eval: a dying client call
+                        # still reaches stopHelper below.
+                        eval {
+                            # every early `return 1` is "nothing to do", not a failure
+                            my $owner = $class->_lazyOwner($lazyClient) or return 1;
+                            return 1 unless $owner->can('power') && !$owner->power;
+                            return 1 if $owner->isStopped;
+                            my $song = $owner->playingSong or return 1;
+                            my $url  = $song->track->url // '';
+                            return 1 unless $url =~ /^spoton/;
+
+                            my $index = Slim::Player::Source::playingSongIndex($owner);
+                            my $pos   = Slim::Player::Source::songTime($owner);
+                            my $upd   = $owner->can('currentPlaylistUpdateTime') ? $owner->currentPlaylistUpdateTime : undef;
+                            Slim::Player::Source::playmode($owner, 'stop');
+                            # 96 RV-IN-03 (96-05 review): the record is written AFTER the stop, from
+                            # values read before it; a stop that dies leaves the owner paused and
+                            # no record behind. 96 RV-WR-02: only a Browse title can resume (the
+                            # consumer is ProtocolHandler's track|episode branch), a Connect history
+                            # title is stopped all the same (a stopped controller asks for nothing)
+                            # but leaves no record, and clears an older unconsumed one.
+                            if ($owner->can('pluginData')) {
+                                $owner->pluginData(lazyResume =>
+                                    ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$})
+                                        ? { index => $index, pos => $pos, url => $url, upd => $upd, at => time() }
+                                        : 0);
+                            }
+
+                            main::INFOLOG && $log->is_info && $log->info(
+                                "SpotOn Soloist lazy idle stop: LMS stop for $lazyMac index "
+                                . $index . " position " . (defined $pos ? $pos : '?') . "s"
+                            );
+                            1;
+                        } or do {
+                            my $err = $@ || 'unknown error';
+                            chomp $err;
+                            $log->warn("SpotOn Soloist lazy idle stop: LMS stop for $lazyMac failed ($err) - the daemon is stopped anyway");
+                        };
                         $class->stopHelper($lazyMac);
                         next;    # no health tick on a helper that was just removed
                     }

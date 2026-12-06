@@ -310,9 +310,12 @@ my $SR = 'Plugins::SpotOn::Backend::Soloist';
     sub pid   { return 12345; }
 
     package Test::Song;
-    sub new   { return bless { url => $_[1] }, $_[0]; }
+    sub new   { return bless { url => $_[1], index => $_[2] // 0 }, $_[0]; }
     sub track { return $_[0]; }
     sub url   { return $_[0]->{url}; }
+    # 96-01 Wave 0: the LMS song carries its queue index and the seekdata the demand start reads
+    sub index    { return $_[0]->{index}; }
+    sub seekdata { my $s = shift; $s->{seekdata} = shift if @_; return $s->{seekdata}; }
 
     package Slim::Player::Client;
     our %BY_MAC;
@@ -338,17 +341,43 @@ my $SR = 'Plugins::SpotOn::Backend::Soloist';
     sub isStopped   { return $_[0]->{stopped} ? 1 : 0; }
     sub isPaused    { return $_[0]->{paused} ? 1 : 0; }
     sub isPlaying   { return (!$_[0]->{stopped} && !$_[0]->{paused}) ? 1 : 0; }
-    sub playingSong { return $_[0]->{url} ? Test::Song->new($_[0]->{url}) : undef; }
+    sub playingSong { return $_[0]->{url} ? Test::Song->new($_[0]->{url}, $_[0]->{index}) : undef; }
     # LMS gapless: streamingSong is the NEXT title already being requested/streamed (songqueue->[0])
     sub streamingSong { return $_[0]->{surl} ? Test::Song->new($_[0]->{surl}) : undef; }
     # 94 review WR-02: the power state; default on (existing cells never set it)
     sub power       { my $s = shift; $s->{power} = shift if @_; return defined $s->{power} ? $s->{power} : 1; }
     # LMS keeps playingSong after a stop; these three set the state a case needs.
+    # 96-01 Wave 0: pluginData with the LMS semantics of Client.pm:1237-1260 (a DEFINED value sets, a
+    # read returns it; 0 is defined and so overwrites). The namespace by caller package is not modelled:
+    # one plugin, one key space.
+    sub pluginData  { my ($s, $k, $v) = @_; $s->{pd}{$k} = $v if defined $v; return $s->{pd}{$k}; }
+    # 96 RV-WR-02: LMS's currentPlaylistUpdateTime (Client.pm:1197-1210) - written only by changes of the
+    # queue's CONTENT, not by `playlist jump`. A cell sets {upd} the way a `playlist play` would.
+    sub currentPlaylistUpdateTime { my $s = shift; $s->{upd} = shift if @_; return $s->{upd}; }
+    # 96-01 Wave 0: the LMS playcontrol model. `stop` as an LMS COMMAND reads the play mode through
+    # Slim::Player::Source::playmode first and does nothing when it reads 'stop', which it does for every
+    # switched-off player (Commands.pm:718/757, Source.pm:59). Every command is recorded.
+    sub execute     {
+        my ($s, $cmd) = @_;
+        push @main::EXEC_CALLS, [ $s->{id}, @$cmd ];
+        if ($cmd->[0] eq 'stop') {
+            return if Slim::Player::Source::playmode($s) eq 'stop';
+            Slim::Player::Source::playmode($s, 'stop');
+        }
+        return;
+    }
     sub playBrowse  { my $s = shift; $s->{url} = shift // 'spoton://track:0000000000000000000000'; $s->{stopped} = 0; $s->{paused} = 0; }
     sub pauseIt     { $_[0]->{stopped} = 0; $_[0]->{paused} = 1; }
     sub stopIt      { $_[0]->{stopped} = 1; $_[0]->{paused} = 0; }
 }
 
+# 96-01 Wave 0: the call-order log shared by the Slim::Player::Source::playmode recorder and the
+# stopHelper wrapper; the playmode model switch/die flags; the LMS commands sent through a client.
+our (@CALL_ORDER, @EXEC_CALLS, $PM_MODEL, $PM_DIE) = ();
+$PM_MODEL = 0;
+$PM_DIE   = 0;
+# the REAL Soloist health tick, captured before the stub below (96 WR-02 drives it)
+our $REAL_HEALTH_TICK = \&Plugins::SpotOn::Unified::DaemonManager::_soloistHealthTick;
 our $STREAM_ACTIVE = 0;
 our ($NEW_CALLS, @NEW_MACS, @START_CALLS, @STOP_MACS, @DEFER_CALLS) = (0);
 {
@@ -392,6 +421,7 @@ our ($NEW_CALLS, @NEW_MACS, @START_CALLS, @STOP_MACS, @DEFER_CALLS) = (0);
     *Plugins::SpotOn::Unified::DaemonManager::stopHelper = sub {
         my ($class, $id) = @_;
         push @STOP_MACS, (ref $id ? $id->id : $id);
+        push @CALL_ORDER, 'stopHelper:' . (ref $id ? $id->id : $id);
         goto &$origStop;
     };
 }
@@ -408,6 +438,8 @@ sub clear_world {
     ($NEW_CALLS, @NEW_MACS, @START_CALLS, @STOP_MACS, @DEFER_CALLS) = (0);
     @ROLLBACK_CALLS = ();
     @RENEW_CALLS    = ();
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    ($PM_MODEL, $PM_DIE) = (0, 0);
     $FAKE_NOW = 1_800_000_000;
 }
 sub connect_on  { $Slim::Utils::Prefs::CLIENT{ $_[0] }{enableSpotifyConnect} = 1; }
@@ -994,7 +1026,26 @@ for my $f (qw(Slim/Player/Client.pm Slim/Player/Sync.pm Slim/Player/Source.pm Sl
 }
 {
     no strict 'refs'; no warnings 'redefine';
-    *{"Slim::Player::Source::playmode"} = sub { 'stop' };
+    # 96-01 Wave 0: playmode answers the legacy 'stop' (the Control cells above read it) until a cell
+    # switches the model on ($PM_MODEL). The model is Source.pm:59/:75: a read says 'stop' for a
+    # switched-off player, a set of 'stop' acts at any power. playingSongIndex and songTime read what
+    # the cell put on the client.
+    *{"Slim::Player::Source::playmode"} = sub {
+        my ($c, $new) = @_;
+        return 'stop' unless $main::PM_MODEL;
+        if (defined $new) {
+            push @main::CALL_ORDER, 'playmode:' . $c->id . ':' . $new;
+            die "playmode died\n" if $main::PM_DIE;
+            if ($new eq 'stop') { $c->{stopped} = 1; $c->{paused} = 0; }
+            return;
+        }
+        return 'stop' if !$c->power;
+        return $c->{stopped} ? 'stop' : $c->{paused} ? 'pause' : 'play';
+    };
+    *{"Slim::Player::Source::playingSongIndex"} = sub { return $_[0]->{index} // 0; };
+    # 96 RV-IN-03: real LMS answers startOffset + elapsed once stopped, not the paused position - the double
+    # answers 0 for a stopped client, so a read AFTER the stop turns the record's position into 0.
+    *{"Slim::Player::Source::songTime"}         = sub { return $_[0]->{stopped} ? 0 : $_[0]->{songtime}; };
     *{"Slim::Player::Playlist::song"}   = sub { undef };
     *{"Slim::Player::Playlist::count"}  = sub { 0 };
     *{"Test::Client::volume"}           = sub { 50 };
@@ -1153,6 +1204,392 @@ SKIP: {
     # an off client without a power accessor keeps the old behaviour (guarded by can)
     my $np = bless { id => 'aa:94:92:00:00:03', stopped => 0, paused => 1, url => 'spoton://track:1' }, 'Test::ClientNoPower';
     is($DM->_lazyBusy($np), 1, 'WR-02: a client without a power accessor is judged by the play state only (paused SpotOn = busy)');
+}
+
+# ============================================================
+# 96-01 (CONN-01, GH #203 CR-01, D-04): the idle stop of a SWITCHED-OFF owner paused on a SpotOn title
+# first remembers {index, pos, url, at} as the owner's pluginData lazyResume and stops the owner in LMS
+# through Slim::Player::Source::playmode (the LMS stop COMMAND is a no-op at power 0: the double models
+# Commands.pm:718/757), and only then stops the daemon. The next getNextTrack of the owner reads the
+# record through takeLazyResume. Mutants M1 (stop sent as an LMS command) and M2 (no stop) must fail.
+# ============================================================
+my $CR_URL = 'spoton://track:5555555555555555555555';
+sub cr01_world {
+    my ($mac, %o) = @_;
+    clear_world();
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    $DM->startHelper($mac, { demand => 1 });
+    $c->{index}    = 3;
+    $c->{songtime} = 42.5;
+    $c->playBrowse($o{url} // $CR_URL);
+    $c->pauseIt;
+    $c->power($o{power} // 0);
+    $c->stopIt if $o{stopped};
+    $PM_MODEL = 1;
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    @Slim::Utils::Log::WARNS = ();
+    return $c;
+}
+sub cr01_idle_stop { poll_at($T0); poll_at($T0 + $GRACE - 5); poll_at($T0 + $GRACE); }
+sub cr01_order     { my ($mac) = @_; return [ grep { /:\Q$mac\E/ } @CALL_ORDER ]; }
+sub take           { my @r = eval { $DM->takeLazyResume(@_) }; return $r[0]; }
+my $TTL = eval { $DM->LAZY_RESUME_TTL_S };
+{
+    # a
+    my $mac = 'aa:96:01:00:00:01';
+    my $c = cr01_world($mac);
+    is($c->power, 0, '96 CR-01 a setup: the owner is switched off');
+    ok($c->isPaused && !$c->isStopped, '96 CR-01 a setup: ... and paused on a spoton title (what LMS leaves behind)');
+    cr01_idle_stop();
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopHelper:$mac" ],
+        '96 CR-01 a: the call-order log reads playmode(stop) BEFORE stopHelper');
+    is(registered($mac), 0, '96 CR-01 a: the daemon is stopped');
+    ok($c->isStopped, '96 CR-01 a: the owner is stopped in LMS afterwards');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96 CR-01 a: pluginData lazyResume holds a record');
+    is($rec->{index}, 3, '96 CR-01 a: ... with the queue index');
+    is($rec->{pos}, 42.5, '96 CR-01 a: ... with the paused position (songTime)');
+    is($rec->{url}, $CR_URL, '96 CR-01 a: ... with the url');
+    is($rec->{at}, $T0 + $GRACE, '96 CR-01 a: ... with the stop time');
+
+    # b: the LMS stop COMMAND is a no-op at power 0 - the model, and the poll sends none
+    is(scalar(@EXEC_CALLS), 0, '96 CR-01 b: the idle stop sends no LMS stop command through the client');
+    my $m = Test::Client->new('aa:96:01:00:00:02');
+    $m->playBrowse; $m->pauseIt; $m->power(0); $PM_MODEL = 1;
+    $m->execute(['stop']);
+    ok($m->isPaused && !$m->isStopped, '96 CR-01 b model: an LMS stop command leaves a switched-off paused player paused');
+    $m->power(1);
+    $m->execute(['stop']);
+    ok($m->isStopped, '96 CR-01 b model: ... but stops a switched-on one');
+}
+{
+    # c: a switched-ON player on a non-SpotOn title, idle: the daemon stops, no LMS stop
+    my $mac = 'aa:96:01:00:00:03';
+    my $c = cr01_world($mac, url => 'file:///music/x.flac', power => 1);
+    cr01_idle_stop();
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96 CR-01 c: a switched-on player on a non-SpotOn title gets no LMS stop');
+    is(registered($mac), 0, '96 CR-01 c: ... its idle daemon still stops');
+    ok(!$c->isStopped, '96 CR-01 c: ... and the player is left as it was');
+    ok(!defined $c->pluginData('lazyResume'), '96 CR-01 c: ... nothing is remembered');
+    is(scalar(grep { /lazy idle stop/ } @Slim::Utils::Log::WARNS), 0, '96 CR-01 c: ... and "nothing to do" logs no WARN');
+}
+for my $pw (0, 1) {
+    # d: a STOPPED player (spoton title kept by LMS), switched off or on
+    my $mac = 'aa:96:01:00:00:0' . (4 + $pw);
+    my $c = cr01_world($mac, power => $pw, stopped => 1);
+    cr01_idle_stop();
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, "96 CR-01 d: a stopped player (power $pw) gets no LMS stop");
+    is(registered($mac), 0, "96 CR-01 d: ... its idle daemon stops (power $pw)");
+    ok(!defined $c->pluginData('lazyResume'), "96 CR-01 d: ... nothing is remembered (power $pw)");
+    is(scalar(grep { /lazy idle stop/ } @Slim::Utils::Log::WARNS), 0, "96 CR-01 d: ... and logs no WARN (power $pw)");
+}
+{
+    # e: a switched-OFF player paused on a NON-SpotOn title is left alone
+    my $mac = 'aa:96:01:00:00:06';
+    my $c = cr01_world($mac, url => 'file:///music/y.flac', power => 0);
+    cr01_idle_stop();
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96 CR-01 e: a switched-off player paused on a non-SpotOn title gets no LMS stop');
+    ok($c->isPaused && !$c->isStopped, '96 CR-01 e: ... its non-SpotOn title stays paused');
+    is(registered($mac), 0, '96 CR-01 e: ... its idle daemon still stops');
+    is(scalar(grep { /lazy idle stop/ } @Slim::Utils::Log::WARNS), 0, '96 CR-01 e: ... and logs no WARN');
+}
+{
+    # f: playmode dies - the daemon still stops, exactly one WARN
+    my $mac = 'aa:96:01:00:00:07';
+    my $c = cr01_world($mac);
+    $PM_DIE = 1;
+    cr01_idle_stop();
+    is(registered($mac), 0, '96 CR-01 f: a dying client call does not keep the daemon');
+    is(scalar(grep { $_ eq "stopHelper:$mac" } @CALL_ORDER), 1, '96 CR-01 f: stopHelper still ran, once');
+    is(scalar(grep { /lazy idle stop/ } @Slim::Utils::Log::WARNS), 1, '96 CR-01 f: exactly one WARN names the lazy idle stop');
+}
+{
+    # g: same url and index returns the position, once
+    my $mac = 'aa:96:01:00:00:08';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    $c->pluginData(lazyResume => { index => 3, pos => 42.5, url => $CR_URL, at => $FAKE_NOW - 10 });
+    my $song = Test::Song->new($CR_URL, 3);
+    is(take($c, $song, $CR_URL), 42.5, '96 CR-01 g: the same url and index return the remembered position');
+    is(take($c, $song, $CR_URL), undef, '96 CR-01 g: a second read returns nothing (consumed)');
+}
+{
+    # h: url, index and TTL boundary each return nothing and consume
+    my $mac = 'aa:96:01:00:00:09';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    ok(defined $TTL && $TTL == 7 * 86400, '96 CR-01 h setup: LAZY_RESUME_TTL_S is 7 days');
+    $TTL //= 7 * 86400;
+    my $mk = sub { return { index => 3, pos => 42.5, url => $CR_URL, at => $FAKE_NOW - 10, @_ } };
+    $c->pluginData(lazyResume => $mk->());
+    is(take($c, Test::Song->new($CR_URL, 3), 'spoton://track:6666666666666666666666'), undef, '96 CR-01 h: another url returns nothing');
+    ok(!$c->pluginData('lazyResume'), '96 CR-01 h: ... and the record is consumed');
+    $c->pluginData(lazyResume => $mk->());
+    is(take($c, Test::Song->new($CR_URL, 4), $CR_URL), undef, '96 CR-01 h: another index returns nothing');
+    ok(!$c->pluginData('lazyResume'), '96 CR-01 h: ... and the record is consumed');
+    $c->pluginData(lazyResume => $mk->(at => $FAKE_NOW - $TTL));
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), undef, '96 CR-01 h: an age equal to the TTL is expired');
+    ok(!$c->pluginData('lazyResume'), '96 CR-01 h: ... and the record is consumed');
+    $c->pluginData(lazyResume => $mk->(at => $FAKE_NOW - $TTL + 1));
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96 CR-01 h: an age one second below the TTL is valid');
+}
+{
+    # i: index 0 is an index; a record without a position returns nothing
+    my $mac = 'aa:96:01:00:00:0a';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    $c->pluginData(lazyResume => { index => 0, pos => 7, url => $CR_URL, at => $FAKE_NOW });
+    is(take($c, Test::Song->new($CR_URL, 0), $CR_URL), 7, '96 CR-01 i: a record at index 0 matches a song at index 0');
+    $c->pluginData(lazyResume => { index => 0, pos => undef, url => $CR_URL, at => $FAKE_NOW });
+    is(take($c, Test::Song->new($CR_URL, 0), $CR_URL), undef, '96 CR-01 i: a record without a position returns nothing');
+    ok(!$c->pluginData('lazyResume'), '96 CR-01 i: ... and is consumed');
+    is(take($c, Test::Song->new($CR_URL, 0), $CR_URL), undef, '96 CR-01 i: no record, no answer');
+}
+
+# ============================================================
+# 96-01 (CONN-01, #203 WR-01, D-06): after the idle stop of a switched-off owner no demand start follows.
+# The test models LMS's reaction to a stream end: a STOPPED controller gets no next-track request, a
+# paused one does (role_get_next_track = getNextTrack -> queuePendingTrackRequest). Mutant M2 (no LMS
+# stop) leaves the owner paused: the modelled request demand-starts a daemon for a switched-off player.
+# 96 RV-IN-07 (96-05 review): the LMS half of this cell is a MODEL - the loop itself decides that a stopped
+# controller asks for nothing (`unless $c->isStopped`), so the cell proves the stop is sent and the daemon
+# stays away, not LMS's reaction. The chain record -> seekdata -> Control -> onStream twin is covered by the
+# 96 RV-WR-01 cells in t/soloist/44 (real Control, the real LMS call order); a master change between stop and
+# read (a sync group) is covered nowhere, see todo 2026-12-05-96-wr06-sync-group-lazy-resume.md.
+# ============================================================
+{
+    my $mac = 'aa:96:01:00:00:0b';
+    my $c = cr01_world($mac);
+    cr01_idle_stop();
+    is(registered($mac), 0, '96 WR-01 a setup: the idle stop removed the daemon');
+    @START_CALLS = ();
+    for my $t (1 .. 6) {
+        role_get_next_track($mac, $CR_URL) unless $c->isStopped;
+        poll_at($T0 + $GRACE + 5 * $t);
+    }
+    is(scalar(grep { $_->[1]{demand} } @START_CALLS), 0, '96 WR-01 a (model: a stopped controller asks for nothing): no demand start for the switched-off owner over further polls');
+    is(registered($mac), 0, '96 WR-01 a: ... and no daemon is registered for it');
+    is($c->power, 0, '96 WR-01 a: ... the owner is still switched off');
+}
+
+# ============================================================
+# 96-01 (CONN-01, #203 WR-02, D-06): a paired player WITHOUT login is not dropped lazily. The real
+# _soloistHealthTick stops its no_login daemon and counts the streak; _lazyApplies reads the streak, so
+# the dead helper takes the COUNTED path (restart, the user can pair again) instead of the lazy drop. A
+# lazy drop for another reason names the health reason in its WARN and clears it.
+# ============================================================
+{
+    package Test::FakeCtl;
+    sub new      { return bless { obs => $_[1] }, $_[0]; }
+    sub observed { return $_[0]->{obs}; }
+}
+{
+    my $mac = 'aa:96:02:00:00:01';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_startTimes([ Time::HiRes::time() - 100 ]);        # up for 100 s, never logged in (no Control)
+    is($DM->_lazyApplies($c), 1, '96 WR-02 a setup: a paired Connect-off player is lazy');
+    $REAL_HEALTH_TICK->($DM, $h, $FAKE_NOW);
+    my $hs = $DM->soloistHealthFor($mac);
+    is($hs ? $hs->{no_login_streak} : undef, 1, '96 WR-02 a: the real health tick stopped the daemon for no_login and counted the streak');
+    is($h->_healthStopReason, 'no_login', '96 WR-02 a setup: ... and marked the reason on the helper');
+    is($DM->_lazyApplies($c), 0, '96 WR-02 a: _lazyApplies answers 0 while the no_login streak is above 0');
+
+    # b: the dead helper takes the counted path
+    @Slim::Utils::Log::WARNS = ();
+    @START_CALLS = ();
+    poll_at($T0);
+    is(scalar(grep { /exited while its player was idle/ } @Slim::Utils::Log::WARNS), 0, '96 WR-02 b: the dead helper is NOT dropped by the lazy branch');
+    my $cs = $DM->crashStateSnapshot($mac);
+    is($cs ? $cs->{count} : undef, 1, '96 WR-02 b: it takes the counted path (crash state count 1)');
+    is(scalar(grep { $_->[1]{crash_restart} } @START_CALLS), 1, '96 WR-02 b: ... and is restarted so the player can be paired again');
+
+    # the login resets the streak and the player is lazy again
+    my $h2 = helper_of($mac);
+    ok($h2, '96 WR-02 a setup: the restarted helper is registered');
+    if ($h2) {
+        $h2->_control(Test::FakeCtl->new({ logged_in => 1 }));
+        $REAL_HEALTH_TICK->($DM, $h2, $FAKE_NOW);
+    }
+    is(($DM->soloistHealthFor($mac) || {})->{no_login_streak}, 0, '96 WR-02 a: a login resets the streak');
+    is($DM->_lazyApplies($c), 1, '96 WR-02 a: _lazyApplies answers 1 again after the login reset');
+}
+{
+    # c: a lazy drop names the health reason and clears it
+    my $mac = 'aa:96:02:00:00:02';
+    clear_world();
+    Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_healthStopReason('no_answer');
+    $h->_proc->die;
+    @Slim::Utils::Log::WARNS = ();
+    poll_at($T0);
+    my @w = grep { /\Q$mac\E/ && /exited while its player was idle/ } @Slim::Utils::Log::WARNS;
+    is(scalar(@w), 1, '96 WR-02 c: the lazy drop logs its WARN');
+    like($w[0] // '', qr/\(health stop: no_answer\)/, '96 WR-02 c: ... which carries the health reason');
+    is($h->_healthStopReason, undef, '96 WR-02 c: ... and the reason is cleared afterwards');
+
+    my $mac2 = 'aa:96:02:00:00:03';
+    Test::Client->new($mac2);
+    connect_off($mac2);
+    my $h3 = $DM->startHelper($mac2, { demand => 1 });
+    $h3->_proc->die;
+    @Slim::Utils::Log::WARNS = ();
+    poll_at($T0);
+    my @w2 = grep { /\Q$mac2\E/ && /exited while its player was idle/ } @Slim::Utils::Log::WARNS;
+    is(scalar(@w2), 1, '96 WR-02 c: a drop without a reason logs its WARN');
+    unlike($w2[0] // '', qr/health stop/, '96 WR-02 c: ... without a health reason text (today\'s wording)');
+}
+
+# ============================================================
+# 96 RV (96-05 review): WR-02 the record carries LMS's playlist content stamp, WR-03 the no_login mark has
+# a fresh grace at the login and survives networkRecovered, IN-03 no record without the stop, IN-05 no
+# resume below the position tolerance. The LMS half of every cell is the model of the doubles above.
+# ============================================================
+{
+    # WR-02 a-c: the stamp
+    my $mac = 'aa:96:05:00:00:01';
+    my $c = cr01_world($mac);
+    $c->{upd} = 1000.25;
+    cr01_idle_stop();
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec ? $rec->{upd} : undef, 1000.25, '96 RV-WR-02 a: the record carries the owner\'s playlist update time');
+    $c->{upd} = 2000.5;    # `playlist play` / `loadtracks` of the same title at the same index
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), undef, '96 RV-WR-02 b: a rebuilt queue (new update time) takes no offset');
+    ok(!$c->pluginData('lazyResume'), '96 RV-WR-02 b: ... and the record is consumed');
+
+    my $mac2 = 'aa:96:05:00:00:02';
+    my $c2 = cr01_world($mac2);
+    $c2->{upd} = 1000.25;
+    cr01_idle_stop();
+    is(take($c2, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96 RV-WR-02 c: the stopped queue (same update time, `playlist jump` does not change it) resumes');
+}
+{
+    # 96 RV-RR1-WR-02 (96-05 re-review RR1): the plugin writes LMS's playlist stamp itself after every metadata refetch (ProtocolHandler
+    # _storeRefetchedMeta, Connect.pm) - a refetch for ANY queue entry that a status query lists. The stamp is the content test of the record, so
+    # the plugin's own write must not read as a content change: the record follows the stamp when it carried exactly the old value.
+    my $can = $DM->can('bumpPlaylistUpdateTime') ? 1 : 0;
+    ok($can, '96 RV-RR1-WR-02 a: DaemonManager owns the plugin-side stamp write (bumpPlaylistUpdateTime)');
+    my $bump = sub { my ($cl) = @_; return $can ? eval { $DM->bumpPlaylistUpdateTime($cl); 1 } : 0; };
+    my $mac = 'aa:96:05:00:00:21';
+    my $c = cr01_world($mac);
+    $c->{upd} = 1000.25;
+    cr01_idle_stop();
+    $bump->($c);
+    ok(defined $c->{upd} && $c->{upd} != 1000.25, '96 RV-RR1-WR-02 b: the refetch moved the stamp (LMS pollers still see the change)');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96 RV-RR1-WR-02 c: ... and the record still resumes (a refetch is no queue change)');
+
+    my $mac2 = 'aa:96:05:00:00:22';
+    my $c2 = cr01_world($mac2);
+    $c2->{upd} = 1000.25;
+    cr01_idle_stop();
+    $bump->($c2);
+    $c2->{upd} = 3000.5;    # a real change of the queue after the refetch
+    is(take($c2, Test::Song->new($CR_URL, 3), $CR_URL), undef, '96 RV-RR1-WR-02 d: a queue change after the refetch still drops the record');
+
+    my $mac3 = 'aa:96:05:00:00:23';
+    my $c3 = cr01_world($mac3);
+    $c3->{upd} = 1000.25;
+    cr01_idle_stop();
+    $c3->{upd} = 2000.5;    # the queue was rebuilt BEFORE the refetch: the record is stale and must not be revived by the bump
+    $bump->($c3);
+    is(take($c3, Test::Song->new($CR_URL, 3), $CR_URL), undef, '96 RV-RR1-WR-02 e: a record that was already stale is not revived by a later refetch');
+
+    my $mac4 = 'aa:96:05:00:00:24';
+    my $c4 = cr01_world($mac4);
+    $c4->{upd} = 1000.25;
+    ok($bump->($c4) || !$can, '96 RV-RR1-WR-02 f: without a record the stamp is just written');
+    ok(!$c4->pluginData('lazyResume'), '96 RV-RR1-WR-02 f: ... and no record appears');
+}
+{
+    # RV-RR1-WR-02 g: the two plugin-side writers call the one method (a direct write would move the stamp past the record again)
+    my %src;
+    for my $f (qw(ProtocolHandler.pm Connect.pm)) {
+        local $/;
+        open(my $fh, '<', "$project_dir/Plugins/SpotOn/$f") or die "open $f: $!";
+        $src{$f} = <$fh>;
+    }
+    my ($ph) = $src{'ProtocolHandler.pm'} =~ /(^sub _storeRefetchedMeta\b.*?^\})/ms;
+    my ($cn) = $src{'Connect.pm'} =~ /(^sub _fetchTrackMetadata\b.*?\n\}\n)/ms;
+    like($ph // '', qr/DaemonManager->bumpPlaylistUpdateTime\(\$client\)/, '96 RV-RR1-WR-02 g: _storeRefetchedMeta writes the stamp through DaemonManager->bumpPlaylistUpdateTime');
+    like($cn // '', qr/DaemonManager->bumpPlaylistUpdateTime\(\$client\)/, '96 RV-RR1-WR-02 g: Connect::_fetchTrackMetadata writes the stamp through DaemonManager->bumpPlaylistUpdateTime');
+}
+{
+    # WR-02 d: a Connect history title is stopped, but no record is left behind for it
+    my $mac = 'aa:96:05:00:00:03';
+    my $c = cr01_world($mac, url => 'spoton://connect-abcdef');
+    $c->pluginData(lazyResume => { index => 3, pos => 9, url => 'spoton://track:7777777777777777777777', at => $FAKE_NOW, upd => 1 });
+    cr01_idle_stop();
+    ok($c->isStopped, '96 RV-WR-02 d: the switched-off owner paused on a Connect title is stopped (it asks for nothing)');
+    ok(!$c->pluginData('lazyResume'), '96 RV-WR-02 d: ... and no record (neither new nor an older one) survives for a title that cannot resume');
+}
+{
+    # IN-03: no record without the stop
+    my $mac = 'aa:96:05:00:00:04';
+    my $c = cr01_world($mac);
+    $PM_DIE = 1;
+    cr01_idle_stop();
+    ok(!$c->pluginData('lazyResume'), '96 RV-IN-03 a: a stop that dies leaves no record (the owner is still paused)');
+}
+{
+    # IN-05 a: up to the tolerance a remembered position gives nothing (a seek twin to 0 is the S1 defect). RR2-IN-02: the bound is
+    # Control's (a seek parks only ABOVE HIT_POSITION_TOLERANCE_MS, 1500 ms), so exactly 1.5 s is no resume either - the record
+    # would be taken and its twin not absorbed (a second play of the uri). RR3-IN-01: Control sees the position in whole ms
+    # (both senders truncate with int(pos * 1000)), so 1.5004 s reaches it as 1500 and parks nothing; the record tests that
+    # same value, and the first position that resumes is 1.501 s.
+
+    my $mac = 'aa:96:05:00:00:05';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    for my $pos (0, 0.4, 1.49, 1.5, 1.5004, 1.50099) {
+        $c->pluginData(lazyResume => { index => 3, pos => $pos, url => $CR_URL, at => $FAKE_NOW });
+        is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), undef, "96 RV-IN-05 a: a position of $pos s resumes nothing");
+        ok(!$c->pluginData('lazyResume'), "96 RV-IN-05 a: ... and the record ($pos s) is consumed");
+    }
+    $c->pluginData(lazyResume => { index => 3, pos => 1.501, url => $CR_URL, at => $FAKE_NOW });
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 1.501, '96 RV-IN-05 a: 1.501 s (1501 ms at Control) resumes');
+}
+{
+    # WR-03 a: the login after a no_login stop gets a fresh grace
+    my $mac = 'aa:96:05:00:00:06';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_startTimes([ Time::HiRes::time() - 100 ]);
+    $REAL_HEALTH_TICK->($DM, $h, $FAKE_NOW);
+    poll_at($T0);                       # the dead helper takes the counted restart
+    my $h2 = helper_of($mac);
+    ok($h2, '96 RV-WR-03 a setup: the restarted helper is registered');
+    poll_at($T0 + 1);                   # alive and idle: the idle stamp is set
+    $h2->_control(Test::FakeCtl->new({ logged_in => 1 }));
+    $REAL_HEALTH_TICK->($DM, $h2, $FAKE_NOW);    # the user paired again: login
+    is($DM->_lazyApplies($c), 1, '96 RV-WR-03 a setup: the player is lazy again after the login');
+    poll_at($T0 + 1 + $GRACE + 1);      # the stamp predates the login by more than the grace
+    is(registered($mac), 1, '96 RV-WR-03 a: the daemon is NOT stopped as idle right after the login (fresh grace)');
+    poll_at($T0 + 1 + $GRACE + 1 + $GRACE + 1);
+    is(registered($mac), 0, '96 RV-WR-03 a: ... it is stopped one full grace after the login');
+}
+{
+    # WR-03 b: networkRecovered re-arms the restart budget but the player stays "no login"
+    my $mac = 'aa:96:05:00:00:07';
+    clear_world();
+    my $c = Test::Client->new($mac);
+    connect_off($mac);
+    my $h = $DM->startHelper($mac, { demand => 1 });
+    $h->_startTimes([ Time::HiRes::time() - 100 ]);
+    $REAL_HEALTH_TICK->($DM, $h, $FAKE_NOW);
+    is($DM->_lazyApplies($c), 0, '96 RV-WR-03 b setup: after the no_login stop the player is not lazy');
+    $DM->networkRecovered;
+    is($DM->_lazyApplies($c), 0, '96 RV-WR-03 b: networkRecovered does not make a player without login lazy again');
+    @START_CALLS = ();
+    poll_at($T0);
+    is(scalar(grep { /exited while its player was idle/ } @Slim::Utils::Log::WARNS), 0, '96 RV-WR-03 b: ... so its dead daemon is not dropped as idle');
+    is(scalar(grep { $_->[1]{crash_restart} } @START_CALLS), 1, '96 RV-WR-03 b: ... it is restarted so the app can pair it again');
 }
 
 # ============================================================

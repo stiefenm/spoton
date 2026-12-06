@@ -3485,6 +3485,19 @@ for my $case ([404, 'a 404'], [429, 'a 429']) {
     is(scalar(batch_posts()) . '/' . scalar(track_gets()) . '/' . scalar(@{ $result->{items} || [] }), '1/0/30',
         '79-27 D-21: getPlaylistItems over 30 uncached ids issues one extended-metadata POST and no metadata/4/track GET');
 }
+# 96-09 review IN-02: the page the playlist play-all asks for (trackBatchSize) is ONE POST of that many ids - no clamp in
+# getPlaylistItems, no split in the chunking. #238-P13 (t/core/14) runs against a stub SpClient and cannot see this.
+{
+    reset_all(); @BATCH_LOG = ();
+    Slim::Networking::SimpleAsyncHTTP::set_response_for(qr{/playlist/v2/playlist/}, playlist_envelope_fixture(450));
+    set_batch();
+    my ($result, $err);
+    $SP->getPlaylistItems('acct7990', 'testplaylist0000000450', { offset => 0, limit => $SP->trackBatchSize }, sub { ($result, $err) = @_ });
+    is(scalar(batch_posts()) . '/' . scalar(@{ $BATCH_LOG[0] || [] }) . '/' . scalar(track_gets()), '1/200/0',
+        '96-09 review IN-02: getPlaylistItems with limit trackBatchSize over 450 uncached ids issues ONE POST carrying 200 ids and no metadata/4/track GET');
+    is(scalar(@{ $result->{items} || [] }) . '/' . ($result->{total} // '?') . '/' . ($result->{limit} // '?'), '200/450/200',
+        '96-09 review IN-02: ... the page holds 200 items of a total of 450 and keeps limit 200 (no clamp to 100)');
+}
 {
     reset_all(); @BATCH_LOG = ();
     my $album = JSON::PP->new->encode({

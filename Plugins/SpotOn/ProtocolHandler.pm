@@ -949,6 +949,18 @@ sub getNextTrack {
 
         _applySampleHints($song, $be->capabilities);
 
+        # 96-01 (CONN-01, GH #203 CR-01, D-04): a title left paused on a switched-off player is
+        # continued where it stopped. The lazy idle stop remembered the position; the owner's first
+        # getNextTrack takes it (DaemonManager owns the record, url + index + age checks, consumed
+        # on this read). It travels as seekdata, the one carrier onStream agrees with (a bare
+        # position_ms is reset to 0 there). Seekdata the song already has is kept.
+        if ($song->can('seekdata')) {
+            my $resumePos = eval {
+                Plugins::SpotOn::Unified::DaemonManager->takeLazyResume($client, $song, $url);
+            };
+            $song->seekdata({ timeOffset => $resumePos }) if defined $resumePos && !$song->seekdata;
+        }
+
         my $posMs = ($song->can('seekdata') && $song->seekdata && defined $song->seekdata->{timeOffset})
             ? int($song->seekdata->{timeOffset} * 1000)
             : 0;
@@ -1959,8 +1971,14 @@ sub _storeRefetchedMeta {
     # Notify LMS to refresh NowPlaying display
     if ($client) {
         require Slim::Control::Request;
-        $client->currentPlaylistUpdateTime(Time::HiRes::time())
-            if $client->can('currentPlaylistUpdateTime');
+        # 96 RV-RR1-WR-02: through DaemonManager, which also carries a lazy resume record along - a refetch is no change of the queue.
+        # (DaemonManager is always loaded in the plugin; a test world without it keeps the plain stamp write.)
+        if (Plugins::SpotOn::Unified::DaemonManager->can('bumpPlaylistUpdateTime')) {
+            Plugins::SpotOn::Unified::DaemonManager->bumpPlaylistUpdateTime($client);
+        }
+        elsif ($client->can('currentPlaylistUpdateTime')) {
+            $client->currentPlaylistUpdateTime(Time::HiRes::time());
+        }
         Slim::Control::Request::notifyFromArray($client, ['newmetadata']);
     }
 }

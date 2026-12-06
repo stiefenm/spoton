@@ -212,6 +212,11 @@ our $PASSTHROUGH    = 0;
 # this gate) keep passing unchanged.
 our $PREREQ_STATE   = 'soloist_ready';
 our @PENDING_QUEUE_CALLS;
+# 96-01 (CONN-01, #203 CR-01): the lazy-resume read getNextTrack asks for. $TAKE_RESULT is what the
+# cell wants it to answer (undef = no record); every call is counted and keeps its arguments.
+our $TAKE_RESULT;
+our @TAKE_CALLS;
+sub takeLazyResume              { shift; push @TAKE_CALLS, [@_]; return $TAKE_RESULT; }
 sub helperForClient             { return $HELPER; }
 sub resolveSoloistFormat        { return $RESOLVED; }
 sub resolvePassthroughForClient { return $PASSTHROUGH; }
@@ -743,6 +748,7 @@ our $protocol_src_84_08 = do {
     sub seekdata { my $self = shift; $self->{_seekdata} = shift if @_; return $self->{_seekdata}; }
     sub streamUrl { my $self = shift; $self->{_streamUrl} = shift if @_; return $self->{_streamUrl}; }
     sub currentTrack { return $_[0]->{track}; }
+    sub index    { return $_[0]->{index}; }    # 96-05 RR5: LMS's Song::index (the playlist index), undef when a cell sets none
 }
 
 # --- soloist browse: resolved pcm -> direct URL, resolved flac/mp3 -> 0 ---
@@ -1004,6 +1010,46 @@ for my $case (
     ok($success_called, "getNextTrack: successCb runs through Control's requestTrack (with seekdata)");
 }
 
+# 96-01 (CONN-01, #203 CR-01, D-04): the remembered position of a lazy idle stop reaches the demand start
+# as the song's seekdata, the one carrier that LMS's later onStream agrees with (a bare position_ms is reset
+# to 0 there and reconciled as a seek). takeLazyResume is asked once per Browse getNextTrack.
+for my $c (
+    [ a => 42.5,  undef,                 42.5,  42500, 'a remembered position becomes seekdata and position_ms 42500' ],
+    [ b => 42.5,  { timeOffset => 5 },   5,     5000,  'a song that already carries seekdata keeps it (the record is still consumed)' ],
+    [ c => undef, undef,                 undef, 0,     'no record: position_ms 0 and seekdata stays unset' ],
+) {
+    my ($tag, $answer, $pre, undef, $wantMs, $name) = @$c;
+    reset_backend('soloist');
+    @Test::FakeControl::CALLS = ();
+    @Plugins::SpotOn::Unified::DaemonManager::TAKE_CALLS = ();
+    $Plugins::SpotOn::Unified::DaemonManager::TAKE_RESULT = $answer;
+    $Plugins::SpotOn::Soloist::Control::CTL = Test::FakeControl->new(auto => 'ok');
+    local $Plugins::SpotOn::Connect::_IS_CONNECT = 0;
+
+    my $client = MockClient->new(synced => 0);
+    my $track  = MockTrack->new('spoton://track:abc123');
+    my $song   = MockSong->new(master => $client, track => $track);
+    $song->seekdata($pre) if $pre;
+
+    my $ok;
+    $pkg->getNextTrack($song, sub { $ok = 1 }, sub { });
+    $Plugins::SpotOn::Unified::DaemonManager::TAKE_RESULT = undef;
+
+    is($Test::FakeControl::CALLS[0][1], $wantMs, "96 CR-01 PH $tag: $name");
+    is(scalar(@Plugins::SpotOn::Unified::DaemonManager::TAKE_CALLS), 1, "96 CR-01 PH $tag: takeLazyResume is asked exactly once");
+    is($Plugins::SpotOn::Unified::DaemonManager::TAKE_CALLS[0][2], 'spoton://track:abc123', "96 CR-01 PH $tag: ... with the song's url");
+    ok($ok, "96 CR-01 PH $tag: successCb runs through");
+    if ($tag eq 'a') {
+        is_deeply($song->seekdata, { timeOffset => 42.5 }, "96 CR-01 PH a: the song carries seekdata timeOffset 42.5");
+    }
+    elsif ($tag eq 'b') {
+        is_deeply($song->seekdata, { timeOffset => 5 }, "96 CR-01 PH b: seekdata is unchanged");
+    }
+    else {
+        is($song->seekdata, undef, "96 CR-01 PH c: seekdata stays unset");
+    }
+}
+
 # 84.2-05 P1..P4: getNextTrack derives `origin` from Connect.pm's one-shot
 # dispatch marker (client pluginData connectOwnPlayUri): 'connect' only when
 # the marker names the requested url, 'lms' otherwise; the marker is consumed
@@ -1043,6 +1089,27 @@ for my $case (
     is($Test::FakeControl::CALLS[0][2]{origin}, 'lms', "84.2-05 P4: seekdata without a marker -> origin 'lms'");
     ok(!exists $Test::FakeControl::CALLS[0][2]{seekReopen}, "84.2-05 P4: no seekReopen key (seekdata is no signal)");
     is($Test::FakeControl::CALLS[0][1], 5000, "84.2-05 P4: position_ms 5000 as pin (2)");
+}
+
+# 96-05 RR5-CR-01 P5: the asking song's playlist index travels to Control in opts.index (the deferral's
+# fresh LMS play starts exactly that index); no index on the song -> undef, never a guess.
+{
+    my $ask = sub {
+        my (%o) = @_;
+        reset_backend('soloist');
+        @Test::FakeControl::CALLS = ();
+        $Plugins::SpotOn::Soloist::Control::CTL = Test::FakeControl->new(auto => 'ok');
+        local $Plugins::SpotOn::Connect::_IS_CONNECT = 0;
+        my $client = MockClient->new(synced => 0);
+        my $song = MockSong->new(master => $client, track => MockTrack->new('spoton://track:abc123'), %o);
+        $pkg->getNextTrack($song, sub { }, sub { });
+    };
+    $ask->(index => 3);
+    is($Test::FakeControl::CALLS[0][2]{index}, 3, "96 RR5 P5: the song's playlist index 3 is passed to Control in opts.index");
+    $ask->(index => 0);
+    is($Test::FakeControl::CALLS[0][2]{index}, 0, "96 RR5 P5: index 0 is passed as 0, not dropped as false");
+    $ask->();
+    is($Test::FakeControl::CALLS[0][2]{index}, undef, "96 RR5 P5: a song without an index passes undef");
 }
 
 # (3) Control->for_client returns undef -- three explicit Faelle (260914-qn1

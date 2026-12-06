@@ -242,6 +242,9 @@ sub _trackFromGetNextTrack {
     my %opts = (
         successCb => $onceOk, errorCb => $onceEr, source => 'getNextTrack',
         duration  => $args{duration}, origin => $origin,
+        # 96-05 RR5-CR-01: the asking song's playlist index; a deferral resolves into a fresh LMS play of
+        # exactly this index (Control::_newDeferral).
+        index     => (($song && $song->can('index')) ? $song->index : undef),
     );
 
     my $ctl = $self->_ctl;
