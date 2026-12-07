@@ -1308,6 +1308,95 @@ subtest 'extract-run-nextifmore' => sub {
 };
 
 # ============================================================
+# subtest 'extract-run-stretch-96-1' -- plan 96.1-07 Task 3 (D-01, D-02). The stretch split of the
+# Pi pause run (plan 96.1-08) reads four boundary lines of server.log that exist only at the two
+# raised log levels (formats.xml, player.playlist). Before the 96.1 stretch categories they were
+# only counted (architecture rule 4), so plan 96.1-08 could not cite them through extract-run.
+# Every fixture line is the layout of Slim::Utils::Log (Log.pm:1080: `[%d{yy-MM-dd HH:mm:ss.SSSS}]
+# %M (%L) %m%n`) plus the message exactly as LMS 9.1.1 formats it at the cited source line:
+#   XMLBrowser.pm:731  main::INFOLOG && $log->info("$method $url");              (per item of a play-all)
+#   XMLBrowser.pm:763  $log->info(sprintf("Playing/adding all items:\n%s", ...)); (hand-over to playlist)
+#   Playlist.pm:1116   $log->info("Checking if persistPlaylists is set..");       (every playlist notification)
+#   Playlist.pm:1143   $log->info("saveCurrentSong is: [$saveCurrentSong]");      (not a category)
+#   Playlist.pm:1158   $log->info("Saving client playlist for: ", $eachclient->id); (queue write start)
+# The queue-file write itself logs no end line in any category (M3U.pm:260 logs `Writing out:` at its
+# START), so the write end is read as the first persist check (:1116) after the write start.
+# ============================================================
+subtest 'extract-run-stretch-96-1' => sub {
+    my ($fh, $file) = tempfile();
+    my $mac = 'aa:bb:cc:dd:ee:01';
+    my @ids = map { sprintf('0hKq%018d', $_) } 1 .. 50;    # 22 letters or digits each
+    # XMLBrowser.pm:731 -- 50 items
+    for my $i (1 .. 50) {
+        printf $fh "[26-12-06 14:00:05.%04d] Slim::Control::XMLBrowser::_cliQuery_done (731) play spoton://track:%s\n", $i * 10, $ids[$i - 1];
+    }
+    # XMLBrowser.pm:763 -- the message carries the url list on following lines without a prefix
+    print $fh "[26-12-06 14:00:05.6000] Slim::Control::XMLBrowser::_cliQuery_done (763) Playing/adding all items:\n";
+    print $fh "spoton://track:$_\n" for @ids[0 .. 2];
+    # Playlist.pm:1116 -- the notification of the loadtracks command
+    print $fh "[26-12-06 14:00:06.0000] Slim::Player::Playlist::modifyPlaylistCallback (1116) Checking if persistPlaylists is set..\n";
+    # Playlist.pm:1143 -- not a category of its own
+    print $fh "[26-12-06 14:00:06.0100] Slim::Player::Playlist::modifyPlaylistCallback (1143) saveCurrentSong is: [1]\n";
+    # Playlist.pm:1158 -- the queue write starts
+    print $fh "[26-12-06 14:00:06.0200] Slim::Player::Playlist::modifyPlaylistCallback (1158) Saving client playlist for: $mac\n";
+    # near miss from another package: the same text must not match
+    print $fh "[26-12-06 14:00:06.0300] Plugins::Other::Saver::save (12) Saving client playlist for: $mac\n";
+    print $fh "[26-12-06 14:00:06.0400] Slim::Utils::Timers::checkTimers (77) nothing to see here UNRELATED-96-1\n";
+    # Playlist.pm:1116 -- the next notification, 0.8 s later: the write has ended before it
+    print $fh "[26-12-06 14:00:06.8200] Slim::Player::Playlist::modifyPlaylistCallback (1116) Checking if persistPlaylists is set..\n";
+    close($fh);
+
+    my ($exit, $stdout, $stderr) = run_perl_tool($extract_run_script,
+        [ $mac, '14:00:00', '14:00:10', '--server-log', $file, '--date', '2026-12-06' ],
+        SUDO_BIN => '/bin/true');
+    is($exit, 0, 'extract-run-stretch-96-1: SUDO_BIN-Stub laesst das Werkzeug normal durchlaufen (Exit 0)')
+        or diag("stderr: $stderr");
+
+    my $section_body = sub {
+        my ($hdr_re) = @_;
+        return ($stdout =~ /---\s*\Q$hdr_re\E.*?---\n(.*?)(?=\n---|\z)/s) ? $1 : '';
+    };
+    my $section_hdr = sub {
+        my ($hdr_re) = @_;
+        return ($stdout =~ /(---\s*\Q$hdr_re\E[^\n]*)/) ? $1 : '';
+    };
+
+    my $item_body  = $section_body->('server.log: 96.1 stretch item loop');
+    my $item_hdr   = $section_hdr->('server.log: 96.1 stretch item loop');
+    my $hand_body  = $section_body->('server.log: 96.1 stretch hand-over');
+    my $start_body = $section_body->('server.log: 96.1 stretch queue write start');
+    my $pers_body  = $section_body->('server.log: 96.1 stretch persist check');
+
+    # the item loop: count plus first and last record, not the 48 between
+    like($item_hdr, qr/50/, 'extract-run-stretch-96-1: item loop header carries the count 50');
+    like($item_body, qr{\Qplay spoton://track:$ids[0]\E\n}, 'extract-run-stretch-96-1: item loop shows the first record');
+    like($item_body, qr{\Qplay spoton://track:$ids[49]\E\n}, 'extract-run-stretch-96-1: item loop shows the last record');
+    unlike($item_body, qr/\Q$ids[1]\E|\Q$ids[24]\E|\Q$ids[48]\E/, 'extract-run-stretch-96-1: item loop does not show the records between');
+    is(scalar(() = $item_body =~ /\(731\)/g), 2, 'extract-run-stretch-96-1: item loop shows exactly two records');
+
+    # the hand-over line
+    like($hand_body, qr/\(763\) Playing\/adding all items:/, 'extract-run-stretch-96-1: hand-over line is its own section');
+    unlike($hand_body, qr/\(731\)|\(1116\)|\(1158\)/, 'extract-run-stretch-96-1: hand-over section holds no other boundary line');
+
+    # the queue write start: the one Playlist.pm:1158 record, not the near miss
+    like($start_body, qr/Slim::Player::Playlist::modifyPlaylistCallback \(1158\) Saving client playlist for: \Q$mac\E/,
+        'extract-run-stretch-96-1: queue write start shows the Playlist.pm:1158 record');
+    unlike($start_body, qr/Plugins::Other::Saver/, 'extract-run-stretch-96-1: the same text from another package stays out');
+    is(scalar(() = $start_body =~ /Saving client playlist for:/g), 1, 'extract-run-stretch-96-1: exactly one write start');
+
+    # the persist checks: both records in time order, the second after the write start
+    my @pt = $pers_body =~ /^\[26-12-06 (14:00:\d\d\.\d{4})\] Slim::Player::Playlist::modifyPlaylistCallback \(1116\)/mg;
+    is_deeply(\@pt, [ '14:00:06.0000', '14:00:06.8200' ], 'extract-run-stretch-96-1: both persist checks in time order');
+    ok(@pt == 2 && $pt[1] gt '14:00:06.0200', 'extract-run-stretch-96-1: the second persist check is later than the write start');
+    unlike($pers_body, qr/\(1143\)|\(1158\)/, 'extract-run-stretch-96-1: the persist section holds no other Playlist.pm line');
+
+    # rule 4: lines in no category are counted only
+    unlike($stdout, qr/UNRELATED-96-1/, 'extract-run-stretch-96-1: an unrelated line stays counted-only');
+
+    unlink($file);
+};
+
+# ============================================================
 # subtest 'extract-run-connect-off' -- 84-21 Task 1 (D-31). The refusal line
 # Control.pm's _refuseTransferConnectOff writes ("Control: transfer-in
 # refused -- Spotify Connect is off for this player (entry=..., mode=...,
@@ -6273,6 +6362,78 @@ subtest 'extract-run-90-shim-startup' => sub {
     my ($e3, $o3) = $p90_run->(daemon => [ '2026-11-20 12:00:01.000: soloist start', '[fakepulse] vsink: T_ms=3000 source=default' ]);
     like($p90_section->($o3, $hdr), qr/^L2 \[fakepulse\] vsink: T_ms=3000 source=default \[ABGELEITET: keine Zeile mit Zeitstempel danach\]$/m,
         'a startup line with no timed line after it is listed and flagged');
+};
+
+# 96.2-02 (GH #245): the shim's repeat-request trace. `client-request:` (one line per stream request with verdict and reason) and
+# `client-dup:` (follower kept / promoted / closed / dropped) join the EXISTING client-attach category (its name is read by
+# t/46 and by gate readers and stays as it is); the untimed `[fakepulse] dup: window_ms=` line joins the startup section after
+# the vsink line. Without a category a line is only counted, never printed (rule 4). SYNTHETIC, line FORMS from fake-libpulse.c
+# (client-request, client-dup, dup startup line); the addresses are documentation addresses.
+subtest 'extract-run-client-dup' => sub {
+    my $t_a = 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA';
+    my $t_b = 'spotify:track:BBBBBBBBBBBBBBBBBBBBBB';
+    my $req = sub {
+        my ($ts, $tgt, $verdict, $reason, $age, $alive) = @_;
+        return "[fakepulse $ts] client-request: method=GET target=/stream?uri=$tgt&g=1 peer=192.0.2.7 verdict=$verdict reason=$reason age_ms=$age old_alive=$alive";
+    };
+    my @dmn = (
+        '2026-11-20 12:00:01.000: playing "Anchor" by "Test"',   # a ticker line: dated AND categorised, so the day anchor adds no uncategorised leftover
+        '[fakepulse] early-end: gap_ms=400 min_stream_ms=12000 source=default',
+        '[fakepulse] vsink: T_ms=3000 source=default',
+        '[fakepulse] dup: window_ms=3000 source=default',
+        $req->('12:00:02.000', $t_a, 'attach', 'no_client', 0, 0),
+        '[fakepulse 12:00:02.001] client-attach: new /stream client fd=36',
+        $req->('12:00:02.058', $t_a, 'dup', 'same_peer_same_target', 57, 1),
+        '[fakepulse 12:00:02.058] client-dup: kept fd=36, follower fd=37 (same peer, same target, 57 ms after attach)',
+        $req->('12:00:05.000', $t_b, 'takeover', 'other_target', 2900, 1),
+        '[fakepulse 12:00:05.001] client-close: superseded by new connection (takeover)',
+        '[fakepulse 12:00:05.002] client-attach: new /stream client fd=42',
+        '[fakepulse 12:00:06.000] client-dup: follower fd=43 closed with the client (flush-disconnect)',
+        '[fakepulse 12:00:06.100] client-dup: follower fd=44 promoted, client fd=42 gone (write error)',
+        '[fakepulse 12:00:06.200] client-dup: follower fd=45 dropped (short write)',
+        '[fakepulse 12:00:06.300] client-dup: client fd=42 stalled 2150 ms, follower fd=46 waiting',   # 96.2-03 IN-01
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(daemon => \@dmn, t0 => '12:00:00', t1 => '12:00:10');
+    is($exit, 0, 'extract-run-client-dup: Exit 0') or diag("stderr: $stderr");
+
+    my $cat = 'Daemon-Log: client-attach / client-close / flush-disconnect';
+    my $body = $p90_section->($stdout, $cat);
+    like($stdout, qr/^--- \Q$cat\E[^\n]*---$/m, 'extract-run-client-dup: the category keeps its name');
+    my $n_req = () = $body =~ /\] client-request: method=GET /g;
+    is($n_req, 3, 'extract-run-client-dup: all three client-request lines are in the client-attach category body');
+    like($body, qr/verdict=dup reason=same_peer_same_target age_ms=57 old_alive=1/, 'extract-run-client-dup: the dup verdict line is verbatim');
+    like($body, qr/verdict=takeover reason=other_target/, 'extract-run-client-dup: the takeover verdict line is there');
+    like($body, qr/\] client-dup: kept fd=36, follower fd=37 \(same peer, same target, 57 ms after attach\)/, 'extract-run-client-dup: client-dup kept');
+    like($body, qr/\] client-dup: follower fd=43 closed with the client \(flush-disconnect\)/, 'extract-run-client-dup: client-dup closed with the client');
+    like($body, qr/\] client-dup: follower fd=44 promoted, client fd=42 gone \(write error\)/, 'extract-run-client-dup: client-dup promoted');
+    like($body, qr/\] client-dup: follower fd=45 dropped \(short write\)/, 'extract-run-client-dup: client-dup dropped');
+    like($body, qr/\] client-dup: client fd=42 stalled 2150 ms, follower fd=46 waiting$/m, 'extract-run-client-dup: client-dup stalled (96.2-03 IN-01)');
+    like($body, qr/^\[fakepulse 12:00:02\.001\] client-attach: new \/stream client fd=36$/m, 'extract-run-client-dup: the pinned client-attach line stays byte-identical');
+    like($body, qr/client-close: superseded by new connection \(takeover\)/, 'extract-run-client-dup: the superseded close stays in the category');
+
+    my $hdr   = 'Daemon-Log: shim startup lines (untimed; [fakepulse] early-end: / vsink:)';
+    my $start = $p90_section->($stdout, $hdr);
+    my @l = grep { /^L\d+ / } split /\n/, $start;
+    is(scalar @l, 3, 'extract-run-client-dup: the startup section lists early-end, vsink and dup');
+    like($l[2] // '', qr/^L4 \[fakepulse\] dup: window_ms=3000 source=default \[ABGELEITET: naechste Zeile mit Zeitstempel \@/,
+        'extract-run-client-dup: the dup line follows the vsink line in the untimed startup section');
+
+    like($stdout, qr/^Daemon-Log: [^\n]*von den Fensterzeilen 0 in keiner Kategorie/m,
+        'extract-run-client-dup: the Restzaehler counts 0 uncategorised window lines for the daemon log');
+
+    # negative case: a line without the exact prefix (no trailing space after the colon form) stays out of the category and
+    # is only counted, never printed (rule 4)
+    my ($e2, $o2) = $p90_run->(daemon => [
+        '2026-11-20 12:00:01.000: playing "Anchor" by "Test"',
+        '[fakepulse 12:00:06.300] client-dupe: x',
+        '[fakepulse 12:00:06.400] client-requests: x',
+    ], t0 => '12:00:00', t1 => '12:00:10');
+    is($e2, 0, 'extract-run-client-dup: negative case Exit 0');
+    my $b2 = $p90_section->($o2, $cat);
+    unlike($b2, qr/client-dupe:/, 'extract-run-client-dup: client-dupe (no exact prefix) stays out');
+    unlike($b2, qr/client-requests:/, 'extract-run-client-dup: client-requests (no exact prefix) stays out');
+    like($o2, qr/^Daemon-Log: [^\n]*von den Fensterzeilen 2 in keiner Kategorie/m,
+        'extract-run-client-dup: the two near-miss lines are only counted (2 uncategorised)');
 };
 
 # Plan-check round 3 W2: the Connect take-over skip (6be35fbe) and the swallowed frames of the skipped leftover, through the REAL

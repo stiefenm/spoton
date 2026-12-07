@@ -1013,8 +1013,13 @@ for my $cls ($S) {
     $Plugins::SpotOn::Unified::DaemonManager::RESOLVED = 'pcm';
     $Slim::Utils::Prefs::CLIENT{streamFormat} = 'flac';
     %Slim::Utils::Prefs::CLIENT = ();
-    is($S->new($MAC)->streamUrl($cl, 'spoton://connect-5', 'connect_direct'), 'http://192.0.2.9:4711/stream',
-        'soloist connect_direct: http://<serverAddr>:<port>/stream (resolved pcm)');
+    # 96.2-03 WR-01 (GH #245): the Connect direct URL carries the same per-start g=<gen> decoration as Browse,
+    # so the shim's "same request target" means "same strm command" and a real restart is never a repeat.
+    $Plugins::SpotOn::Soloist::Control::CTL->{gen} = 6;
+    is($S->new($MAC)->streamUrl($cl, 'spoton://connect-5', 'connect_direct'), 'http://192.0.2.9:4711/stream?g=7',
+        'soloist connect_direct: http://<serverAddr>:<port>/stream?g=<gen> (resolved pcm)');
+    is($S->new($MAC)->streamUrl($cl, 'spoton://connect-5', 'connect_direct'), 'http://192.0.2.9:4711/stream?g=8',
+        'soloist connect_direct: the next start gets the next g (two starts never share a target)');
     $Plugins::SpotOn::Unified::DaemonManager::RESOLVED = 'flac';
     is($S->new($MAC)->streamUrl($cl, 'spoton://connect-5', 'connect_direct'), undef, 'soloist connect_direct: undef when resolved=flac');
     $Plugins::SpotOn::Unified::DaemonManager::RESOLVED = 'pcm';

@@ -10080,6 +10080,35 @@ my $authProbeTimers = sub {
         is(scalar(@seeks), 1, "96 RV-DF-01 wire: exactly one seek reaches the daemon");
         is($seeks[0][1]{position_ms}, 25837, "96 RV-DF-01 wire: the seek goes to the resume position, not 0");
     }
+
+    # --- 96.1 RV-DF-02 (96.1-04, 96-REVIEW IN-02 and RR7-IN-01): which candidate decides.
+    # a) the ORDER live first, stored second. The queue holds the title twice at 0 and 1, the
+    # asking song (streaming) sits at live index 0, the stored index says 1. The entry test cannot
+    # tell the two copies apart, so only the order picks: live wins -> play(0). The swapped-order
+    # mutant (stored first) plays 1.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:31', 25837, index => 1);
+        local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T0), Test::MockTrack->new($URI_T0), Test::MockTrack->new($URI_T1) );
+        local $Slim::Player::Source::INDEX = 0;
+        ok(Slim::Player::Client::getClient('aa:bb:cc:dd:96:31')->streamingSong, "96.1 RV-DF-02 a: setup, the client has a streaming song");
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96.1 RV-DF-02 a: one controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 0, "96.1 RV-DF-02 a: the live index of the streaming song beats the stored index (order live, stored)");
+    }
+
+    # b) IN-02: the client has NO streaming song, so LMS's streamingSongIndex answers its default 0 -
+    # a real entry index, not an observation. The queue is [T0, T1, T0], the title sits at 0 AND at
+    # the stored index 2: without the streaming-song guard the 0 wins and the play names slot 0; with
+    # it the stored index 2 decides.
+    {
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:32', 25837, index => 2);
+        local @Slim::Player::Playlist::ENTRIES = ( Test::MockTrack->new($URI_T0), Test::MockTrack->new($URI_T1), Test::MockTrack->new($URI_T0) );
+        local $Slim::Player::Source::INDEX = 0;
+        Slim::Player::Client::getClient('aa:bb:cc:dd:96:32')->streamingSong(undef);
+        $login->($ctl);
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96.1 RV-DF-02 b: one controller play");
+        is($Slim::Player::Client::_StubController::PLAYS[0][0], 2, "96.1 RV-DF-02 b (IN-02): without a streaming song the stored index decides, LMS's default 0 is no candidate");
+    }
 }
 
 # --- 82-42 Task C, Fall-5 (Verdraengung/superseded, IMMER zu

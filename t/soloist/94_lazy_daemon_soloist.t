@@ -1348,6 +1348,459 @@ for my $pw (0, 1) {
 }
 
 # ============================================================
+# 96.1-03 (96-05 IN-01, todo in01-lazy-stop-three-places): the LMS stop of a switched-off owner paused on a
+# SpotOn title belongs to EVERY path that takes its daemon away, not only the 60 s idle stop. LAZYSTOP a: the
+# lazy drop of a daemon that died while its owner was idle. LAZYSTOP b, c: the name change whose rebuild the
+# lazy gate refuses (startHelper). One sub (_lazyIdleLmsStop) with the guards, three callers.
+# ============================================================
+{
+    # a: the dead-daemon lazy drop stops the switched-off paused owner first, and keeps its place
+    my $mac = 'aa:96:10:00:00:01';
+    my $c = cr01_world($mac);
+    helper_of($mac)->_proc->die;                  # dies on its own while the switched-off owner is paused and idle
+    poll_at($T0);
+    is(registered($mac), 0, '96.1 LAZYSTOP a setup: the dead lazy-idle helper is dropped by the poll');
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopHelper:$mac" ],
+        '96.1 LAZYSTOP a: the call-order log reads the LMS stop BEFORE stopHelper on the lazy drop path');
+    ok($c->isStopped, '96.1 LAZYSTOP a: the owner is stopped in LMS afterwards');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96.1 LAZYSTOP a: pluginData lazyResume holds a record');
+    is($rec->{index}, 3,      '96.1 LAZYSTOP a: ... with the queue index read before the stop');
+    is($rec->{pos}, 42.5,     '96.1 LAZYSTOP a: ... with the paused position read before the stop');
+    is($rec->{url}, $CR_URL,  '96.1 LAZYSTOP a: ... with the url');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1 LAZYSTOP a: ... and the next play resumes there');
+
+    # a (switched on): the guards of the sub hold on this path too - the drop happens, no LMS stop
+    my $mac2 = 'aa:96:10:00:00:02';
+    my $c2 = cr01_world($mac2, url => 'file:///music/z.flac', power => 1);
+    helper_of($mac2)->_proc->die;
+    poll_at($T0);
+    is(registered($mac2), 0, '96.1 LAZYSTOP a (switched on): the dead idle helper is dropped');
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1 LAZYSTOP a (switched on): a switched-on player gets no LMS stop');
+    ok(!$c2->isStopped, '96.1 LAZYSTOP a (switched on): ... and is left as it was');
+    ok(!defined $c2->pluginData('lazyResume'), '96.1 LAZYSTOP a (switched on): ... nothing is remembered');
+}
+{
+    # b: a name change on an alive daemon of a switched-off paused lazy owner: startHelper stops the daemon for
+    # the new name and the lazy gate refuses the rebuild - the LMS stop and the record belong to that path too
+    my $mac = 'aa:96:10:00:00:03';
+    my $c = cr01_world($mac);
+    helper_of($mac)->name('a stale name');
+    ($NEW_CALLS) = (0);
+    my $r = $DM->startHelper($mac);
+    is(registered($mac), 0, '96.1 LAZYSTOP b setup: the name change stopped the daemon and the lazy gate refused the rebuild');
+    is($NEW_CALLS, 0, '96.1 LAZYSTOP b setup: ... no new daemon was constructed');
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopHelper:$mac" ],
+        '96.1 LAZYSTOP b: the call-order log reads the LMS stop BEFORE stopHelper on the name-change path');
+    ok($c->isStopped, '96.1 LAZYSTOP b: the owner is stopped in LMS afterwards');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96.1 LAZYSTOP b: pluginData lazyResume holds a record');
+    is($rec->{index}, 3,     '96.1 LAZYSTOP b: ... with the queue index');
+    is($rec->{pos}, 42.5,    '96.1 LAZYSTOP b: ... with the paused position');
+    is($rec->{url}, $CR_URL, '96.1 LAZYSTOP b: ... with the url');
+}
+{
+    # c: the same name change for a switched-ON player (busy: paused on a spoton title) is no lazy case: no LMS
+    # stop, the daemon is rebuilt as today. An EAGER player (Connect on) never reaches the stop either.
+    my $mac = 'aa:96:10:00:00:04';
+    my $c = cr01_world($mac, power => 1);
+    helper_of($mac)->name('a stale name');
+    ($NEW_CALLS) = (0);
+    $DM->startHelper($mac);
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1 LAZYSTOP c: a switched-on player gets no LMS stop on a name change');
+    is($NEW_CALLS, 1, '96.1 LAZYSTOP c: ... and its daemon is rebuilt as today');
+    is(registered($mac), 1, '96.1 LAZYSTOP c: ... which is registered');
+    ok($c->isPaused && !$c->isStopped, '96.1 LAZYSTOP c: ... and the player is left as it was');
+    ok(!defined $c->pluginData('lazyResume'), '96.1 LAZYSTOP c: ... nothing is remembered');
+
+    my $mac2 = 'aa:96:10:00:00:05';
+    my $c2 = cr01_world($mac2);
+    connect_on($mac2);                                  # an eager player: Connect on, never lazy
+    helper_of($mac2)->name('a stale name');
+    ($NEW_CALLS) = (0);
+    $DM->startHelper($mac2);
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1 LAZYSTOP c: an eager (Connect on) player gets no LMS stop on a name change');
+    is($NEW_CALLS, 1, '96.1 LAZYSTOP c: ... and its daemon is rebuilt');
+    ok($c2->isPaused && !$c2->isStopped, '96.1 LAZYSTOP c: ... the eager player is left as it was');
+}
+{
+    # 96.1-08 WR-03 (Fable review): the LMS stop belongs to every path that takes the daemon of a switched-off paused
+    # owner away - also the ones that end in the lazy gate of startHelper with a registered, NOT alive helper.
+    # a: the sync rename shape - the sync subscription stopped the alive daemon (stopForSync marks it deliberately
+    # stopped, the 5 s poll skips it), initHelpers then runs startHelper, which has no name-change block left to run
+    my $mac = 'aa:96:12:00:00:01';
+    my $c = cr01_world($mac);
+    my $h = helper_of($mac);
+    $h->_stoppedDeliberately(1);
+    $h->_proc->die;
+    ($NEW_CALLS) = (0);
+    $DM->startHelper($mac);
+    is(registered($mac), 0, '96.1-08 WR-03 a setup: the lazy gate dropped the stopped daemon and built no new one');
+    is($NEW_CALLS, 0, '96.1-08 WR-03 a setup: ... no new daemon was constructed');
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopHelper:$mac" ],
+        '96.1-08 WR-03 a: the call-order log reads the LMS stop BEFORE stopHelper in the lazy gate (sync rename shape)');
+    ok($c->isStopped, '96.1-08 WR-03 a: the owner is stopped in LMS afterwards');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96.1-08 WR-03 a: pluginData lazyResume holds a record');
+    is(ref $rec ? $rec->{pos} : undef, 42.5, '96.1-08 WR-03 a: ... with the paused position');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1-08 WR-03 a: ... and the next play resumes there');
+}
+{
+    # b: a crashed helper that a staggered start or the 60 s watchdog reaches before the 5 s poll does
+    my $mac = 'aa:96:12:00:00:02';
+    my $c = cr01_world($mac);
+    helper_of($mac)->_proc->die;
+    $DM->startHelper($mac);
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopHelper:$mac" ],
+        '96.1-08 WR-03 b: the LMS stop comes BEFORE stopHelper when startHelper reaches a crashed helper first');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1-08 WR-03 b: ... and the next play resumes at the remembered position');
+}
+{
+    # c: the binary switch of an idle lazy owner: stopHelper, then the rebuild the gate refuses
+    my $mac = 'aa:96:12:00:00:03';
+    my $c = cr01_world($mac);
+    $DM->onSoloistBinaryReplaced({ version => '1.3.8.70' });
+    $STREAM_ACTIVE = 0;
+    $DM->_processPendingSwitches;
+    is(registered($mac), 0, '96.1-08 WR-03 c setup: the binary switch stopped the idle daemon and the gate refused the rebuild');
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopHelper:$mac" ],
+        '96.1-08 WR-03 c: the LMS stop comes BEFORE the daemon stop on the binary switch');
+    ok($c->isStopped, '96.1-08 WR-03 c: the owner is stopped in LMS afterwards');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1-08 WR-03 c: ... and the next play resumes at the remembered position');
+}
+{
+    # d: the guards hold on the new paths - a switched-on paused player is busy, the gate is not reached, nothing is stopped
+    my $mac = 'aa:96:12:00:00:04';
+    my $c = cr01_world($mac, power => 1);
+    helper_of($mac)->_proc->die;
+    $DM->startHelper($mac);
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1-08 WR-03 d: a switched-on player gets no LMS stop');
+    ok($c->isPaused && !$c->isStopped, '96.1-08 WR-03 d: ... and is left as it was');
+    ok(!defined $c->pluginData('lazyResume'), '96.1-08 WR-03 d: ... nothing is remembered');
+
+    # e: a switched-off owner with no SpotOn title (nothing to remember) is dropped as before, no stop
+    my $mac2 = 'aa:96:12:00:00:05';
+    my $c2 = cr01_world($mac2, url => 'file:///music/z.flac');
+    helper_of($mac2)->_proc->die;
+    $DM->startHelper($mac2);
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1-08 WR-03 e: a non-SpotOn title gets no LMS stop in the lazy gate');
+    is(registered($mac2), 0, '96.1-08 WR-03 e: ... the dead helper is dropped as before');
+    ok(!defined $c2->pluginData('lazyResume'), '96.1-08 WR-03 e: ... nothing is remembered');
+}
+
+# ============================================================
+# 96.1-08 RR1-WR-01 (Fable re-review 1): the sync rename takes the daemon away in the sync subscription itself
+# (stopForSync); the lazy gate behind it only runs later, after initHelpers. A next-track request that LMS sends
+# for the lost stream inside that window is parked on the dead helper, the helper counts as busy and the gate (with
+# its LMS stop) is never reached. So the LMS stop has to come BEFORE stopForSync, in the subscription. The cells run
+# the REAL subscription handler (DaemonManager->init subscribes it; the Request double below only records it).
+# ============================================================
+{
+    package Slim::Control::Request;
+    our @SUBSCRIPTIONS = ();
+    sub subscribe   { push @SUBSCRIPTIONS, [ $_[0], $_[1] ]; }
+    sub unsubscribe { }
+}
+{
+    package Test::SyncRequest;
+    sub new          { return bless { client => $_[1] }, $_[0]; }
+    sub isNotCommand { return 0; }    # pretend it IS a ['sync'] command
+    sub client       { return $_[0]->{client}; }
+}
+{
+    no warnings 'redefine';
+    my $origSfs = \&Plugins::SpotOn::Unified::SoloistDaemon::stopForSync;
+    *Plugins::SpotOn::Unified::SoloistDaemon::stopForSync = sub { push @CALL_ORDER, 'stopForSync:' . $_[0]->mac; goto &$origSfs; };
+}
+sub sync_handler {
+    $DM->init();
+    my ($e) = grep { ref($_->[1]) eq 'ARRAY' && ($_->[1][0][0] // '') eq 'sync' } @Slim::Control::Request::SUBSCRIPTIONS;
+    die "no sync subscription\n" unless $e;
+    return $e->[0];
+}
+{
+    # a: the subscription alone (nothing else between the daemon stop and the gate)
+    my $mac = 'aa:96:13:00:00:01';
+    my $c = cr01_world($mac);
+    my $h = helper_of($mac);
+    $h->name('a stale name');                     # the rename the sync change causes
+    my $sub = sync_handler();
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    $sub->(Test::SyncRequest->new($c));
+    is_deeply(cr01_order($mac), [ "playmode:$mac:stop", "stopForSync:$mac" ],
+        '96.1-08 RR1-WR-01 a: the sync subscription stops the owner in LMS BEFORE stopForSync');
+    ok($c->isStopped, '96.1-08 RR1-WR-01 a: the owner is stopped in LMS');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96.1-08 RR1-WR-01 a: pluginData lazyResume holds a record');
+    is(ref $rec ? $rec->{pos} : undef, 42.5, '96.1-08 RR1-WR-01 a: ... with the paused position');
+}
+{
+    # b: the PROBE-B shape - a next-track request parks on the stopped, dead helper before the gate runs
+    my $mac = 'aa:96:13:00:00:02';
+    my $c = cr01_world($mac);
+    helper_of($mac)->name('a stale name');
+    my $sub = sync_handler();
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    $sub->(Test::SyncRequest->new($c));
+    helper_of($mac)->_proc->die;                  # the stopped process is gone
+    my ($out, $oks, $errs) = role_get_next_track($mac, $CR_URL);
+    is($out, 'ok', '96.1-08 RR1-WR-01 b setup: LMS asks for the next title and the role accepts it');
+    $DM->startHelper($mac);                       # initHelpers 0.1 s later: busy helper, the gate is not reached
+    my @o = @{ cr01_order($mac) };
+    is($o[0], "playmode:$mac:stop", '96.1-08 RR1-WR-01 b: the LMS stop is the first thing that happened to the owner');
+    is(scalar(grep { /^playmode:/ } @o), 1, '96.1-08 RR1-WR-01 b: ... and happened once');
+    # RR2-IN-01: role_get_next_track calls the role directly and skips the take ProtocolHandler runs first, so this
+    # only shows that the record the stop wrote is intact after the restart branch ran - not that a resume happens.
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec eq 'HASH' ? $rec->{pos} : undef, 42.5, '96.1-08 RR1-WR-01 b: ... and the record written by the stop is intact after the restart branch ran');
+}
+{
+    # c: guards - a switched-on owner and an eager player are left alone by the subscription
+    my $mac = 'aa:96:13:00:00:03';
+    my $c = cr01_world($mac, power => 1);
+    helper_of($mac)->name('a stale name');
+    my $sub = sync_handler();
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    $sub->(Test::SyncRequest->new($c));
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1-08 RR1-WR-01 c: a switched-on owner gets no LMS stop from the subscription');
+    ok($c->isPaused && !$c->isStopped, '96.1-08 RR1-WR-01 c: ... and is left as it was');
+    my $mac2 = 'aa:96:13:00:00:04';
+    my $c2 = cr01_world($mac2);
+    connect_on($mac2);
+    helper_of($mac2)->name('a stale name');
+    $sub->(Test::SyncRequest->new($c2));
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1-08 RR1-WR-01 c: an eager (Connect on) player gets no LMS stop either');
+}
+
+# ============================================================
+# 96.1-08 RR2-WR-01 (Fable re-review 2): the subscription walks the request's client, its master and every slave.
+# For a slave _lazyOwner/_lazyApplies resolve to the MASTER, so an LMS stop called for the slave's pass would stop the
+# master (the whole group), while the daemon taken away two lines later is the slave's. The LMS stop belongs to the
+# pass of the player that owns the renamed helper.
+# ============================================================
+sub rr2_group {
+    my ($mac, $macA) = @_;
+    my $c = cr01_world($mac);                     # lazy master M, paused on a SpotOn title, switched off, helper alive
+    $c->{synced} = 1;
+    my $a = Test::Client->new($macA, synced => 1, slave => 1, mstr => $c);
+    connect_on($macA);                            # an eager slave: its own pref is on, the master's is off
+    $DM->startHelper($macA, { demand => 1 });
+    return ($c, $a);
+}
+{
+    # a: the slave's helper is renamed through the sync change, the master keeps its name
+    my ($mac, $macA) = ('aa:96:14:00:00:01', 'aa:96:14:00:00:02');
+    my ($c, $a) = rr2_group($mac, $macA);
+    is(registered($macA), 1, '96.1-08 RR2-WR-01 a setup: the slave has a daemon');
+    helper_of($mac)->name($DM->deviceNameForClient($c));    # the master keeps its name
+    helper_of($macA)->name('a stale name');                 # the slave is renamed
+    my $sub = sync_handler();
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    $sub->(Test::SyncRequest->new($a));
+    is(scalar(grep { /^playmode:/ } @CALL_ORDER), 0, '96.1-08 RR2-WR-01 a: no LMS stop for a renamed SLAVE (it would stop the master)');
+    ok($c->isPaused && !$c->isStopped, '96.1-08 RR2-WR-01 a: ... the master keeps playing state as it was');
+    ok(!defined $c->pluginData('lazyResume'), '96.1-08 RR2-WR-01 a: ... and no record is written on the master');
+    is(registered($mac), 1, '96.1-08 RR2-WR-01 a: ... the master\'s own daemon is untouched');
+    is_deeply([ grep { /^stopForSync:/ } @CALL_ORDER ], [ "stopForSync:$macA" ], '96.1-08 RR2-WR-01 a: ... only the slave\'s daemon was taken away');
+}
+{
+    # b: the positive half - the master itself is renamed (and the slave with it): the stop is for the master's pass
+    my ($mac, $macA) = ('aa:96:14:00:00:03', 'aa:96:14:00:00:04');
+    my ($c, $a) = rr2_group($mac, $macA);
+    helper_of($mac)->name('a stale name');
+    helper_of($macA)->name('a stale name');
+    my $sub = sync_handler();
+    (@CALL_ORDER, @EXEC_CALLS) = ();
+    $sub->(Test::SyncRequest->new($c));
+    is_deeply([ grep { /^(playmode|stopForSync):/ } @CALL_ORDER ], [ "playmode:$mac:stop", "stopForSync:$mac", "stopForSync:$macA" ],
+        '96.1-08 RR2-WR-01 b: the renamed master is stopped in LMS before its own daemon; the slave is not stopped in LMS');
+    ok($c->isStopped, '96.1-08 RR2-WR-01 b: the master is stopped in LMS');
+    is(ref($c->pluginData('lazyResume')) eq 'HASH' ? $c->pluginData('lazyResume')->{pos} : undef, 42.5,
+        '96.1-08 RR2-WR-01 b: ... and its place is remembered');
+}
+
+# ============================================================
+# 96.1-03 (96-REVIEW IN-01): the lazy resume record that takeLazyResume applied is put back when the demand start for
+# that title fails, wherever the request is when it fails. The demand start is queuePendingTrackRequest -> startHelper
+# (demand) -> a SYNCHRONOUS hand-off to SoloistDaemon::deferTrackRequest, so every failure below happens after the
+# request left the package store: the daemon's 20 s timer, the daemon teardown, a supersession. The cells drive the
+# REAL demand start; the callbacks of the request travel unchanged through every level.
+# ============================================================
+sub rr_world {
+    my ($mac) = @_;
+    my $c = cr01_world($mac);
+    cr01_idle_stop();                                   # the daemon is gone, the record is written
+    my $taken = take($c, Test::Song->new($CR_URL, 3), $CR_URL);
+    return ($c, $taken);
+}
+sub rr_demand {
+    my ($mac, %o) = @_;
+    my (@oks, @errs);
+    my $inner = $o{errorCb};
+    @DEFER_CALLS = ();
+    $DM->queuePendingTrackRequest($mac, $o{uri} // $CR_URL, 42500,
+        { successCb => sub { push @oks, [@_] }, errorCb => sub { push @errs, [@_]; $inner->(@_) if $inner } },
+        sub { Time::HiRes::time() + 20 });
+    return (\@oks, \@errs);
+}
+sub rr_handed_off {
+    my ($mac, $label) = @_;
+    is(scalar(@DEFER_CALLS), 1, "$label setup: the demand start handed the request to the daemon at once");
+    my $h = helper_of($mac);
+    ok($h && $h->_pendingTrackRequest, "$label setup: ... the daemon carries the request");
+    is(timers_of('_pendingTrackRequestTimeout'), 0, "$label setup: ... the package store holds nothing (no outer timer)");
+    return $h;
+}
+{
+    # a: the daemon's 20 s timer fires
+    my $mac = 'aa:96:11:00:00:01';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.1 RESUME-REARM a setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1 RESUME-REARM a');
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is_deeply($errs->[0], [ 'PROBLEM_OPENING', 'Soloist daemon not ready' ], '96.1 RESUME-REARM a: the errorCb gets the daemon timeout');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96.1 RESUME-REARM a: the owner holds a record again');
+    my %r = ref $rec eq 'HASH' ? %$rec : ();
+    is($r{index}, 3,            '96.1 RESUME-REARM a: ... with the original index');
+    is($r{pos}, 42.5,           '96.1 RESUME-REARM a: ... the original position');
+    is($r{url}, $CR_URL,        '96.1 RESUME-REARM a: ... the original url');
+    is($r{at}, $T0 + $GRACE,    '96.1 RESUME-REARM a: ... and the original stop time (the 7-day age keeps counting)');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1 RESUME-REARM a: going back to the title resumes it');
+}
+{
+    # b: the daemon is torn down during the start
+    my $mac = 'aa:96:11:00:00:02';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.1 RESUME-REARM b setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1 RESUME-REARM b');
+    $h->_shutdownExistingControl;
+    is_deeply($errs->[0], [ 'PROBLEM_OPENING', 'Soloist daemon shut down' ], '96.1 RESUME-REARM b: the errorCb gets the teardown');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec ? $rec->{index} : undef, 3,     '96.1 RESUME-REARM b: the owner holds the record again (index)');
+    is(ref $rec ? $rec->{pos} : undef, 42.5,    '96.1 RESUME-REARM b: ... (position)');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1 RESUME-REARM b: going back to the title resumes it');
+}
+{
+    # c: superseded by a second request on the daemon: nothing is re-armed, not for the second one either
+    my $mac = 'aa:96:11:00:00:03';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.1 RESUME-REARM c setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1 RESUME-REARM c');
+    my @errs2;
+    $h->deferTrackRequest('spoton://track:7777777777777777777777', 0, { successCb => sub { }, errorCb => sub { push @errs2, [@_] } });
+    is_deeply($errs->[0], [ 'PROBLEM_OPENING', 'superseded' ], '96.1 RESUME-REARM c: the first errorCb fires with superseded');
+    ok(!$c->pluginData('lazyResume'), '96.1 RESUME-REARM c: ... and nothing is re-armed');
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is_deeply($errs2[0], [ 'PROBLEM_OPENING', 'Soloist daemon not ready' ], '96.1 RESUME-REARM c: the second request times out');
+    ok(!$c->pluginData('lazyResume'), '96.1 RESUME-REARM c: ... and re-arms nothing either (it carried no record)');
+}
+{
+    # d: the take applied the record of $CR_URL, but the queued request names another title
+    my $mac = 'aa:96:11:00:00:04';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.1 RESUME-REARM d setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac, uri => 'spoton://track:6666666666666666666666');
+    my $h = rr_handed_off($mac, '96.1 RESUME-REARM d');
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is($errs->[0][1], 'Soloist daemon not ready', '96.1 RESUME-REARM d: the other title times out');
+    ok(!$c->pluginData('lazyResume'), '96.1 RESUME-REARM d: ... and re-arms nothing (a stale offset must never shift another title)');
+}
+{
+    # e: a newer record stays as written; a request whose successCb fired re-arms nothing on a later errorCb
+    my $mac = 'aa:96:11:00:00:05';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.1 RESUME-REARM e setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1 RESUME-REARM e');
+    my $newer = { index => 9, pos => 5, url => 'spoton://track:8888888888888888888888', upd => undef, at => $T0 + 2 * $GRACE };
+    $c->pluginData(lazyResume => { %$newer });
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is_deeply($c->pluginData('lazyResume'), $newer, '96.1 RESUME-REARM e: a newer record written meanwhile stays exactly as written');
+
+    my $mac2 = 'aa:96:11:00:00:06';
+    my ($c2, $taken2) = rr_world($mac2);
+    is($taken2, 42.5, '96.1 RESUME-REARM e setup: the second take applied the record');
+    my ($oks2, $errs2) = rr_demand($mac2);
+    my $h2 = rr_handed_off($mac2, '96.1 RESUME-REARM e (success)');
+    my $opts = $h2->_pendingTrackRequest->{opts};
+    $opts->{successCb}->('ok');
+    $opts->{errorCb}->('PROBLEM_OPENING', 'a later double fire');
+    is(scalar(@$oks2), 1, '96.1 RESUME-REARM e: the success reached the original successCb');
+    ok(!$c2->pluginData('lazyResume'), '96.1 RESUME-REARM e: an errorCb after the success re-arms nothing');
+}
+{
+    # f: LMS asks for the NEXT title inside the errorCb (StreamingController _nextTrackError -> _NextIfMore ->
+    # _getNextTrack): that take must not consume the re-armed record, so the re-arm runs AFTER the errorCb returned
+    my $mac = 'aa:96:11:00:00:07';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.1 RESUME-REARM f setup: the take applied the record');
+    my $NEXT = 'spoton://track:6666666666666666666666';
+    my $innerTake;
+    my ($oks, $errs) = rr_demand($mac, errorCb => sub { $innerTake = take($c, Test::Song->new($NEXT, 4), $NEXT); });
+    my $h = rr_handed_off($mac, '96.1 RESUME-REARM f');
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is(scalar(@$errs), 1, '96.1 RESUME-REARM f: the errorCb ran (and asked for the next title)');
+    is($innerTake, undef, '96.1 RESUME-REARM f: ... the next title takes no offset');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec ? $rec->{url} : undef, $CR_URL, '96.1 RESUME-REARM f: the owner holds the record again after the callback');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1 RESUME-REARM f: going back to the title right away resumes it');
+}
+{
+    # 96.1-08 WR-02 (Fable review): while the demand start is open the owner's lazyResume is 0 and the record lives only
+    # in the wrapped errorCb. A metadata refetch that finishes meanwhile writes LMS's playlist stamp
+    # (bumpPlaylistUpdateTime); the record in flight must follow it like the one on the owner (96 RV-RR1-WR-02), or the
+    # re-armed record fails the `playlist` test of the next take.
+    my $mac = 'aa:96:11:00:00:08';
+    my $c = cr01_world($mac);
+    $c->{upd} = 1000.25;
+    cr01_idle_stop();
+    my $taken = take($c, Test::Song->new($CR_URL, 3), $CR_URL);
+    is($taken, 42.5, '96.1-08 WR-02 a setup: the take applied the record (the stamp still matches)');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1-08 WR-02 a');
+    $DM->bumpPlaylistUpdateTime($c);
+    ok(defined $c->{upd} && $c->{upd} != 1000.25, '96.1-08 WR-02 a setup: the refetch moved the stamp during the demand start');
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is(scalar(@$errs), 1, '96.1-08 WR-02 a setup: the demand start timed out');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec ? $rec->{upd} : undef, $c->{upd}, '96.1-08 WR-02 a: the re-armed record carries the stamp the refetch wrote');
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1-08 WR-02 a: going back to the title still resumes it');
+    ok(!$c->pluginData('lazyResumeInFlight'), '96.1-08 WR-02 a: nothing stays in flight after the request settled');
+}
+{
+    # b: the same for a request that succeeds - the record is gone for good, a later stamp write finds nothing in flight
+    my $mac = 'aa:96:11:00:00:09';
+    my $c = cr01_world($mac);
+    $c->{upd} = 1000.25;
+    cr01_idle_stop();
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1-08 WR-02 b setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1-08 WR-02 b');
+    $h->_pendingTrackRequest->{opts}{successCb}->('ok');
+    ok(!$c->pluginData('lazyResumeInFlight'), '96.1-08 WR-02 b: nothing stays in flight after the success');
+    $DM->bumpPlaylistUpdateTime($c);
+    ok(!$c->pluginData('lazyResume'), '96.1-08 WR-02 b: a later stamp write creates no record');
+}
+{
+    # c: the stamp rule is the one of the record on the owner - an in-flight record that was already stale stays stale
+    my $mac = 'aa:96:11:00:00:0a';
+    my $c = cr01_world($mac);
+    $c->{upd} = 1000.25;
+    cr01_idle_stop();
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1-08 WR-02 c setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.1-08 WR-02 c');
+    $c->{upd} = 2000.5;    # the queue was rebuilt while the demand start is open
+    $DM->bumpPlaylistUpdateTime($c);
+    Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout($h);
+    is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), undef, '96.1-08 WR-02 c: a record that was stale in flight is not revived by a stamp write');
+}
+
+# ============================================================
 # 96-01 (CONN-01, #203 WR-01, D-06): after the idle stop of a switched-off owner no demand start follows.
 # The test models LMS's reaction to a stream end: a STOPPED controller gets no next-track request, a
 # paused one does (role_get_next_track = getNextTrack -> queuePendingTrackRequest). Mutant M2 (no LMS

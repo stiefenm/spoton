@@ -4603,7 +4603,9 @@ sub _playlistFeed {
             accountId    => $accountId,
             apiFn        => $apiFn,
             # 79-27 D-22: one page = one extended-metadata batch (trackBatchSize); play-all still loads
-            # every page before the single callback.
+            # every page before the single callback. The playlist page size (trackBatchSize, 200) comes
+            # from 96-09 CAND-02 (GH 238); change it together with the other whole-list fetches named at
+            # SpClient->trackBatchSize.
             pageLimit    => Plugins::SpotOn::API::SpClient->trackBatchSize,
             maxItems     => $cap,
             extractItems => sub { $_[0]->{items} || [] },

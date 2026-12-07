@@ -153,6 +153,22 @@
 # 90-01 (Review der Uebernahme von PR #212, A1): die neun early-end-Zellen des Beitrags (Enden am Titelende, ff, Flush, Cork, aus, kurzer
 # Strom, Env-Parse) stehen jetzt einzeln in der Liste; ein gestrichener oder umbenannter Name laesst den Test fehlschlagen. Untergrenze
 # der ok:-Zeilen 120 (gezaehlt am Uebernahmestand, nicht geschaetzt).
+# 96.2-01 (GH #245): eine Wiederholung derselben Anfrage vom selben LAN-Peer schneidet den laufenden /stream-Client nicht mehr ab; sie wird
+# als Follower bedient (Tee der geschriebenen Chunks) und zum Client befoerdert, wenn der erste geht (D-01), jede echte Uebernahme bleibt wie
+# vorher (D-02: neues g=, anderer Peer, Loopback, abgelaufenes Fenster 3000 ms, Client weg, nicht lesbare Anfragezeile, Fenster 0). Zwanzig
+# Namen `dup: DUP-C1` bis `DUP-C20` (C2-C6 und C12 sind Kontrollen der unveraenderten Uebernahme; C7 HEAD, C8 Befoerderung, C9 und C10
+# Follower schliesst mit dem Client, C14 Wiederholung bei haengendem Schreiben, C20 Client geht beim Grenz-Chunk). Drei Mutanten laufen im
+# Nur-Dup-Modus (FAKE_LIBPULSE_TEST_DUP_ONLY=1): ohne den Block `96.2 DUP` (die Wiederholung uebernimmt wieder) MUSS C1 fallen, ohne
+# `96.2 FOLLOW_CLOSE` (der Follower bleibt beim Schliessen des Clients offen) C9, ohne `96.2 FOLLOW_PROMOTE` (der Follower wird nicht
+# befoerdert) C8. Die Untergrenze der ok:-Zeilen steigt von 120 auf 153 (gezaehlt am Stand dieses Plans, nicht geschaetzt). Neu ist auch
+# eine Zeitpruefung des Hauptlaufs: er muss mindestens 15 s unter dem Timeout des Wrappers bleiben, damit ein langsamer Lauf nicht als
+# Abbruch des Harness durch den Wrapper endet.
+# 96.2-03 (Review-Befunde, GH #245): fuenf weitere Namen `dup: DUP-C21` bis `DUP-C25` (C21 eine vollstaendige Wiederholung wird sofort
+# klassifiziert (WR-04), C22 eine Wiederholung nach einer Uebernahme, die das haengende Schreiben beendet hat, macht sie nicht rueckgaengig
+# (WR-02), C23 die dritte Anfrage schliesst die zweite nicht, zwei Follower (WR-03), C24 ein normal lesender Follower hinter kleinem
+# Sendepuffer wird nicht verworfen (WR-06), C25 eine Traceline, wenn ein haengender Client einen Follower zurueckhaelt (IN-01)). Der
+# Nur-Dup-Lauf zaehlt jetzt 25 Zellen. Das Wrapper-Timeout steigt von 180 auf 240 s (WR-07): der Hauptlauf braucht jetzt etwa 180 s, die
+# 15-s-Regel bleibt. Die Untergrenze der ok:-Zeilen steigt von 153 auf 158 (gezaehlt an einem vollen Lauf, nicht geschaetzt).
 #
 # Der Test uebersetzt fake-libpulse.c mit -DFAKE_LIBPULSE_TEST in ein
 # Temp-Verzeichnis (kein Build-Artefakt im Quellbaum), fuehrt den Harness
@@ -194,9 +210,14 @@ if ($build_rc != 0) {
     exit;
 }
 
-my $timeout = -x '/usr/bin/timeout' ? '/usr/bin/timeout 180 ' : '';
+my $limit   = 240;    # Sekunden; 96.2-03 WR-07: der Hauptlauf braucht ~180 s (161 s plus die Zellen DUP-C21 bis C25), die Zeitpruefung unten haelt 15 s Abstand
+# 96.2-03 WR-07: the old limit left 4 s of margin on a 161 s run (and the plan-03 cells added more); a slower CI runner would fail on time alone.
+cmp_ok($limit, '>=', 240, 'wrapper timeout leaves a slower runner room: at least 240 s for a main run of about 180 s (the margin rule of 15 s stays)');
+my $timeout = -x '/usr/bin/timeout' ? "/usr/bin/timeout $limit " : '';
+my $t0  = time;
 my $out = `$timeout"$bin" 2>&1`;
-my $run_rc = $? >> 8;
+my $run_rc  = $? >> 8;
+my $elapsed = time - $t0;
 
 my @ok   = ($out =~ /^ok: (.*)$/mg);
 my @fail = ($out =~ /^FAIL: (.*)$/mg);
@@ -206,7 +227,12 @@ fail("harness: $_") for @fail;
 
 is($run_rc, 0, 'harness exits 0') or diag($out);
 like($out, qr/^All fake-libpulse HTTP mode tests passed$/m, 'harness reports all tests passed');
-cmp_ok(scalar(@ok), '>=', 120, 'harness ran at least the 120 known checks') or diag($out);
+cmp_ok(scalar(@ok), '>=', 161, 'harness ran at least the 161 known checks') or diag($out);
+note("harness main run took ${elapsed}s (wrapper timeout ${limit}s)");
+if ($timeout) {
+    cmp_ok($elapsed, '<=', $limit - 15, 'harness main run leaves at least 15 s under the wrapper timeout')
+        or diag("main run took ${elapsed}s of ${limit}s: raise the wrapper timeout deliberately, with a comment");
+}
 
 # The regression tests of this session must stay in the harness -- a
 # silently deleted test would otherwise still leave "All ... passed".
@@ -343,6 +369,35 @@ for my $want (
     qr/^ok: connect top-up: ff=500 takes 500 ms out of the virtual sink and answers applied=500 asked=500/m,
     qr/^ok: connect top-up: the client stays attached \(no EOF\), every byte written afterwards arrives, no early-end state moves/m,
     qr/^ok: connect top-up: ff is bounded by what the sink holds \(the sink is empty after it, a second top-up answers applied=0\)/m,
+    # 96.2 (GH #245): a repeat request from the same LAN peer keeps the running client (follower, tee, promotion)
+    qr/^ok: dup: DUP-C1 a repeat from the same LAN peer for the same target within the window keeps the first client: it gets every byte without EOF, the second gets a copy from its attach \(/m,
+    qr/^ok: dup: DUP-C2 a new g= from the same peer within the window is a takeover: the old client gets EOF, the new one the bytes \(/m,
+    qr/^ok: dup: DUP-C3 the same target from another peer is a takeover \(/m,
+    qr/^ok: dup: DUP-C4 the same peer and target after the window is a takeover \(/m,
+    qr/^ok: dup: DUP-C5 the same target twice from a loopback peer is a takeover \(the LMS proxy case\) \(/m,
+    qr/^ok: dup: DUP-C6 a repeat after the first client closed its socket is a takeover and the new client is served \(/m,
+    qr/^ok: dup: DUP-C7 a HEAD from the same peer gets the header only and is closed; the running client keeps every byte without EOF \(/m,
+    qr/^ok: dup: DUP-C8 when the first client closes while a follower exists, the follower is promoted and keeps receiving contiguous bytes without EOF, and the first client had received the bytes pushed between the follower's attach and its own close \(/m,
+    qr/^ok: dup: DUP-C9 a bounded EOF at the track boundary closes the follower together with the client \(both see EOF\) \(/m,
+    qr/^ok: dup: DUP-C10 a flush-disconnect closes the follower together with the client \(/m,
+    qr/^ok: dup: DUP-C11 a follower that never reads \(SO_RCVBUF minimal\) is dropped and the first client receives every byte without EOF \(/m,
+    qr/^ok: dup: DUP-C12 with window 0 a repeat is a takeover as before 96\.2 \(the rollback switch\) \(/m,
+    qr/^ok: dup: DUP-C13 the window setting: unset -> 3000 default, 500 -> 500 env, 0 -> 0 env, abc -> 3000 invalid, 99999 -> 3000 invalid \(/m,
+    qr/^ok: dup: DUP-C14 a repeat that arrives while the first client's write is stalled is served in place: the first client gets every byte with no gap at the stall, the follower is attached \(/m,
+    qr/^ok: dup: DUP-C15 a repeat from the attached client's peer that displaces a half-sent request of another peer in the pending slot is still a repeat \(the peer travels with the slot copy\) \(/m,
+    qr/^ok: dup: DUP-C16 trace: exactly one client-request line per stream request with verdict and reason; a repeat writes client-dup: kept and no client-attach; a takeover during a stalled write also writes exactly one line; the client-attach literal is unchanged \(/m,
+    qr/^ok: dup: DUP-C17 the classification table: every verdict\/reason pair of _classify_stream_request from synthetic inputs \(/m,
+    qr/^ok: dup: DUP-C18 request line bounds: a 256-char target, a missing space, a control byte and an empty method each read as unparsed and are a takeover \(/m,
+    qr/^ok: dup: DUP-C19 a repeat that arrives after the first client is gone while a follower is alive promotes the follower first and becomes the new follower: the promoted reader gets contiguous bytes without EOF \(/m,
+    qr/^ok: dup: DUP-C20 the client closes while the boundary chunk is in flight: the follower is promoted, gets the boundary chunk complete and then EOF, the marker is consumed and no follower is left \(/m,
+    qr/^ok: dup: DUP-C21 a complete repeat that arrives while audio is flowing is classified at once, not a 50 ms tick later: each of three repeats is answered within 35 ms \(/m,
+    qr/^ok: dup: DUP-C22 a repeat that takes the slot after a takeover ended the stalled write does not undo it: the first client still gets EOF and the repeat is not kept as a follower \(/m,
+    qr/^ok: dup: DUP-C23 a third request for the same title does not close the second: all three connections get every byte, and when the first goes the oldest follower is promoted and the other keeps receiving \(/m,
+    qr/^ok: dup: DUP-C24 a follower that reads normally over a LAN-like connection \(small send buffer, small receive window\) is not dropped by a burst: both connections get every byte without EOF \(/m,
+    qr/^ok: dup: DUP-C25 a follower held back by a stalled client leaves exactly one client-dup: client \.\.\. stalled \.\.\. follower \.\.\. waiting line per stall, after about 2 s without progress \(/m,
+    qr/^ok: dup: DUP-C26 when the promoted follower fails on the rewrite of the chunk, the second follower is promoted and gets the chunk: it is not closed with the client \(/m,
+    qr/^ok: dup: DUP-C27 with an attached client and no audio, a request for a new title is not closed unanswered by its own repeat 57 ms later: in twelve starts at different loop phases the first request always gets its header \(/m,
+    qr/^ok: dup: DUP-C28 a connection that sent nothing and is reset in the slot does not take the next request with it: in twelve starts the title request always gets its header \(/m,
     qr/^ok: connect top-up: an ff above NEAR_END_FF_MS_MAX is asked as the cap \(asked=10000\)/m,
     qr/^ok: connect top-up: a stream younger than EARLY_END_MIN_STREAM_MS is refused \(refused reason=young_stream\), the sink keeps its audio/m,
     qr/^ok: connect top-up: without an attached client the request is refused \(refused reason=no_client\)/m,
@@ -489,6 +544,59 @@ for my $want (
     ok(($crc == 0 && $cok == 11 && $cout !~ /^FAIL: /m) ? 1 : 0,
        '79-50 D-34 R2: the unmutated harness passes all eleven connect cells in connect-only mode')
         or diag("connect-only exit=$crc ok=$cok output:\n$cout");
+}
+
+# 96.2 (GH #245): the three repeat-request mutants, in dup-only mode (FAKE_LIBPULSE_TEST_DUP_ONLY=1). Each cuts one marked block: `96.2 DUP`
+# (a repeat and a HEAD take the stream over again) MUST fail C1, `96.2 FOLLOW_CLOSE` (the follower stays open when the client is closed by
+# the shim) C9, `96.2 FOLLOW_PROMOTE` (the follower is not promoted when the client goes) C8. The unmutated binary MUST pass all twenty dup
+# cells in that mode. Each check also proves that the source differs from the real one at exactly one marked block.
+{
+    open(my $sfh, '<', $src) or die "cannot read $src: $!";
+    my $code = do { local $/; <$sfh> };
+    close $sfh;
+    my $dn = 0;
+    for my $m (
+        [ 'MUT_DUP',            'DUP',            qr/^FAIL: dup: DUP-C1 /m, 'the repeat rule (a repeat takes the stream over again and cuts the first client)' ],
+        [ 'MUT_FOLLOW_CLOSE',   'FOLLOW_CLOSE',   qr/^FAIL: dup: DUP-C9 /m, 'the follower close (the follower outlives a bounded EOF of the client)' ],
+        [ 'MUT_FOLLOW_PROMOTE', 'FOLLOW_PROMOTE', qr/^FAIL: dup: DUP-C8 /m, 'the promotion (the follower is lost when the first client goes)' ],
+    ) {
+        my ($label, $tag, $want, $what) = @$m;
+        my $begins = () = $code =~ /96\.2 ${tag}_BEGIN/g;
+        my $ends   = () = $code =~ /96\.2 ${tag}_END/g;
+        my $cut    = $code;
+        my $nrep   = ($cut =~ s{/\* 96\.2 ${tag}_BEGIN \*/.*?/\* 96\.2 ${tag}_END \*/}{}s) || 0;
+        my $one    = ($begins == 1 && $ends == 1 && $nrep == 1 && $cut ne $code) ? 1 : 0;
+        ok($one, "96.2 dup: the $label mutant source differs from the real source at exactly one marked block")
+            or diag("begin markers=$begins end markers=$ends replaced=$nrep");
+
+        my ($mcompiled, $mout, $mrc) = (0, '', 0);
+        if ($one) {
+            $dn++;
+            my $msrc = "$tmp/fake-libpulse-dup-mutant-$dn.c";
+            my $mbin = "$tmp/fake-libpulse-dup-mutant-$dn";
+            open(my $mfh, '>', $msrc) or die "cannot write $msrc: $!";
+            print $mfh $cut;
+            close $mfh;
+            my $mbuild = `"$cc" -O2 -Wall -Wextra -DFAKE_LIBPULSE_TEST -o "$mbin" "$msrc" -lpthread -lm 2>&1`;
+            $mcompiled = (($? >> 8) == 0 && -x $mbin) ? 1 : 0;
+            diag($mbuild) unless $mcompiled;
+            if ($mcompiled) {
+                $mout = `FAKE_LIBPULSE_TEST_DUP_ONLY=1 $timeout"$mbin" 2>&1`;
+                $mrc  = $? >> 8;
+            }
+        }
+        ok($mcompiled, "96.2 dup: the $label mutant compiles");
+        ok(($mcompiled && $mrc != 0 && $mout =~ $want) ? 1 : 0,
+           "96.2 dup: the $label mutant fails its cell: $what")
+            or diag("mutant exit=$mrc output:\n$mout");
+    }
+
+    my $dout = `FAKE_LIBPULSE_TEST_DUP_ONLY=1 $timeout"$bin" 2>&1`;
+    my $drc  = $? >> 8;
+    my $dok  = () = $dout =~ /^ok: dup: DUP-C\d+ /mg;
+    ok(($drc == 0 && $dok == 28 && $dout !~ /^FAIL: /m) ? 1 : 0,
+       '96.2 dup: the unmutated harness passes all twenty-eight dup cells in dup-only mode')
+        or diag("dup-only exit=$drc ok=$dok output:\n$dout");
 }
 
 # 79-51 runaway D2: the two shim mutants. MUT_D2_DEPART cuts BOTH `79-51 D2_DEPART` blocks (a bounded EOF no longer records its

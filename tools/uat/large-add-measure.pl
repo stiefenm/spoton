@@ -9,7 +9,8 @@
 #   large-add-measure.pl run     --lms-url <u> --player <mac> --case <label> --op add|play
 #                                --source spoton|saved --name <playlist> --count <n> [--path-name <n>...]
 #                                --expect <n> --out <dir> [--interval-ms 250] [--tail-s 10]
-#                                [--baseline-s 3] [--max-s 600] [--note k=v...] [--deny-host <host>...]
+#                                [--baseline-s 3] [--max-s 600] [--poll-timeout-s 30] [--note k=v...]
+#                                [--deny-host <host>...] [--allow-clear]
 #   large-add-measure.pl analyze <dir>
 #   large-add-measure.pl order-check <label>...     (offline, no request of any kind)
 #
@@ -36,7 +37,28 @@
 #   cadence_p50_ms      median gap between consecutive serverstatus t_send; one sample: none
 #   Resolution: header.txt states resolution_ms equal to the cadence. Every duration is an upper
 #   bound: the event happened after the previous sample was sent and before t_recv, so the error is
-#   at most one cadence plus the reply time. An INCOMPLETE run never reports a duration.
+#   at most one cadence plus the reply time. An INCOMPLETE run never reports a duration, except the
+#   lower bound longest_wait_floor_ms of a poll_timeout run.
+#
+# A POLL THAT TIMED OUT IS CENSORED, NOT MEASURED (96-REVIEW WR-01, plan 96.1-01). The poller gives
+#   each request --poll-timeout-s (default 30, 1..600; header.txt carries poll_timeout_ms). A leg
+#   that got no answer within that time is written with ok 0 and v2 `timeout`. A row sent at or
+#   after the command with ok 0 is censored when v2 is `timeout` or its wait is at least
+#   poll_timeout_ms - 500 (old run directories without the header field use 30000). Its wait is only
+#   a lower bound on the real stall, so the run is INCOMPLETE reason=poll_timeout: no duration, but
+#   longest_wait_floor_ms (the largest censored wait) and censored_leg (that row's leg). The ladder
+#   is no_samples, cmd_unanswered, poll_timeout, count_short, no_first_audio, then MEASURED.
+#   A poll still in flight when the poller is terminated leaves one row with ok 0 and v2 `aborted`
+#   (its wait is time spent so far). Such a row is not a measured wait and never enters a longest
+#   figure; it censors the run only as a material lower bound: its wait is at least ABORT_FLOOR_MS
+#   (2000) and exceeds the longest completed wait of the window by at least ABORT_MARGIN_MS (500).
+#   It then feeds longest_wait_floor_ms and censored_leg like a timeout row.
+#
+# PER-LEG FIGURES. The poller is serial (ss, tracks, status per tick), so a server-side block lands
+#   on whichever leg is in flight. longest_wait_tracks_ms and longest_wait_status_ms (like
+#   longest_wait_ss_ms) are one block seen through three doors: raw data, not separate causes.
+#   Causes are named per stretch of the play flow in plan 96.1-08, never per leg (D-01).
+#   block_end_ms = longest_wait_at_ms + longest_wait_ms, the offset at which the longest wait ended.
 #
 # BEFORE ANY COMMAND the tool resolves the playlist by NAME and COUNT: spoton walks the menus by
 # --path-name (names, in order) down to the playlists level, takes the one child whose name equals
@@ -45,8 +67,10 @@
 # Right before the command it reads the resolved id again (run sends the command only after the
 # poller has run for --baseline-s): the id must still carry that name and count, else
 # SETUP_ERROR (stale_id: an LMS restart renumbers menu ids; count_mismatch). Nothing is sent that
-# adds, plays or loads before that. --deny-host refuses an --lms-url whose host (text, or an IPv4
-# address it resolves to) matches, exit 2, before any request.
+# adds, plays or loads before that. --deny-host refuses an --lms-url whose host (text, or any IPv4 or
+# IPv6 address it resolves to, compared as numeric addresses) matches, exit 2, before any request.
+# `run` stops and clears the named player, so it refuses (exit 2, before any request) unless the
+# caller names at least one --deny-host or says --allow-clear (96.1-06, 96-REVIEW IN-04).
 #
 # OUTPUT (one line per fact)
 #   RESOLVED item_id=<id> name=<name> count=<n>
@@ -54,10 +78,12 @@
 #   CLEANUP=ok|failed        stop, playlist clear and a read-back of 0 titles after the run
 #   ORDER_CHECK=PASS cells=<n> | ORDER_CHECK=FAIL cell=<label> reason=not_warm after=<label|none>
 #   RESULT case=<c> op=<op> source=<s> verdict=<MEASURED|INCOMPLETE>
-#          reason=<none|count_short|no_first_audio|no_samples|cmd_unanswered> expect=<n>
+#          reason=<none|poll_timeout|count_short|no_first_audio|no_samples|cmd_unanswered> expect=<n>
 #          final_count=<n|NA> longest_wait_ms=<n|none> longest_wait_at_ms=<n|none> total_ms=<n|none>
 #          first_audio_ms=<n|none|na> samples_ss=<n> cadence_p50_ms=<n|none> cmd_answer_ms=<n|none>
 #          longest_wait_leg=<ss|tracks|status|none> longest_wait_ss_ms=<n|none>
+#          longest_wait_floor_ms=<n|none> censored_leg=<ss|tracks|status|none>
+#          longest_wait_tracks_ms=<n|none> longest_wait_status_ms=<n|none> block_end_ms=<n|none>
 #
 # EXIT  0 MEASURED | 1 INCOMPLETE | 2 usage error or LMS unreachable | 3 SETUP_ERROR
 #       order-check: 0 PASS | 1 FAIL | 2 malformed or missing label
@@ -75,17 +101,27 @@ use Time::HiRes qw(time sleep);
 use Digest::SHA qw(sha256_hex);
 use Encode ();
 use POSIX ();
-use Socket qw(inet_ntoa);
+use Socket qw(getaddrinfo getnameinfo AF_UNSPEC SOCK_STREAM NI_NUMERICHOST NIx_NOSERV);
 use File::Path qw(make_path);
 
 binmode(STDOUT, q(:encoding(UTF-8)));
+
+# --poll-timeout-s bounds (seconds) and the slack under the timeout at which an unanswered row still
+# counts as timed out (a reply that took the timeout minus half a second is the timeout firing).
+use constant { POLL_TIMEOUT_MIN_S => 1, POLL_TIMEOUT_MAX_S => 600, POLL_TIMEOUT_SLACK_MS => 500 };
+# An aborted (cut in flight) row censors only as a material lower bound: LMS answers outside a block
+# take up to 0.96 s (96-06-REVIEW "Where the time goes"), so a shorter cut poll hides no stall of
+# interest (ABORT_FLOOR_MS); the margin sits above the per-cell spread of about 0.4 s, so a cut poll
+# a few ms past the longest completed wait does not turn a measured run into INCOMPLETE.
+use constant { ABORT_FLOOR_MS => 2000, ABORT_MARGIN_MS => 500 };
 
 sub usage_exit {
     print STDERR "usage: large-add-measure.pl resolve|run|analyze ...\n"
         . "  resolve --lms-url U --player MAC --path-name N... --name N --count C [--source spoton|saved]\n"
         . "  run --lms-url U --player MAC --case L --op add|play --source spoton|saved --name N --count C\n"
         . "      [--path-name N...] --expect E --out DIR [--interval-ms 250] [--tail-s 10] [--baseline-s 3]\n"
-        . "      [--max-s 600] [--note k=v...] [--deny-host H...]   (resolve and run)\n"
+        . "      [--max-s 600] [--poll-timeout-s 30] [--note k=v...] [--deny-host H...]   (resolve and run)\n"
+        . "      [--allow-clear]   (run needs --deny-host or --allow-clear: it stops and clears the player)\n"
         . "  analyze DIR      (see header)\n"
         . "  order-check LABEL...   LABEL = L<n>-<cold|warm>-<spoton|saved>-<add|play>-p<0|1>[-r<k>]\n";
     exit 2;
@@ -134,6 +170,7 @@ sub analyze_core {
     my %h = read_kv("$dir/header.txt");
     my $op     = $h{op}     // 'add';
     my $expect = $h{expect};
+    my $poll_timeout_ms = (defined $h{poll_timeout_ms} && $h{poll_timeout_ms} =~ /^\d+$/) ? $h{poll_timeout_ms} + 0 : 30000;
 
     my @rows;
     my $idx = 0;
@@ -145,6 +182,9 @@ sub analyze_core {
         push @rows, { ts => $f[0] + 0, tr => $f[1] + 0, kind => $f[2], ok => ($f[3] eq '1' ? 1 : 0), v1 => $f[4], v2 => $f[5], idx => $idx++ };
     }
     @rows = sort { $a->{ts} <=> $b->{ts} || $a->{idx} <=> $b->{idx} } @rows;
+    # rows the poller cut off in flight are no samples: they never count as a sample, a count or a wait
+    my @aborted = grep { !$_->{ok} && $_->{v2} eq 'aborted' } @rows;
+    @rows = grep { $_->{ok} || $_->{v2} ne 'aborted' } @rows;
 
     my (%cmd);
     my @cl = read_lines("$dir/cmd.tsv");
@@ -164,6 +204,8 @@ sub analyze_core {
         expect => $expect, samples_ss => scalar(@ss),
         final_count => 'NA', longest_wait_ms => 'none', longest_wait_at_ms => 'none',
         longest_wait_leg => 'none', longest_wait_ss_ms => 'none',
+        longest_wait_floor_ms => 'none', censored_leg => 'none',
+        longest_wait_tracks_ms => 'none', longest_wait_status_ms => 'none', block_end_ms => 'none',
         total_ms => 'none', first_audio_ms => ($op eq 'play' ? 'none' : 'na'),
         cadence_p50_ms => 'none', cmd_answer_ms => 'none', t_cmd => $cmd{ts},
         cmd_ok => (($cmd{ok} && defined $cmd{tr}) ? 1 : 0),
@@ -183,16 +225,25 @@ sub analyze_core {
         last;
     }
 
-    my ($longest, $at, $leg, $ss_longest, $total, $audio);
+    my ($longest, $at, $leg, $ss_longest, $tracks_longest, $status_longest, $total, $audio, $floor, $floor_leg);
     if (defined $cmd{ts}) {
         for my $x (@rows) {
             next if $x->{ts} < $cmd{ts};
+            # WR-01: an unanswered poll is censored; the largest censored wait is kept (earliest on a tie)
+            if ($x->{kind} =~ /^(?:ss|tracks|status)$/ && !$x->{ok}) {
+                my $w = ms($x->{tr} - $x->{ts});
+                if ($x->{v2} eq 'timeout' || $w >= $poll_timeout_ms - POLL_TIMEOUT_SLACK_MS) {
+                    if (!defined $floor || $w > $floor) { ($floor, $floor_leg) = ($w, $x->{kind}); }
+                }
+            }
             # F-01: the longest wait over EVERY poll leg (ss, tracks, status) sent at or after the command;
             # rows are in t_send order and only a strictly longer wait replaces it, so a tie keeps the earliest.
             if ($x->{kind} =~ /^(?:ss|tracks|status)$/) {
                 my $w = ms($x->{tr} - $x->{ts});
                 if (!defined $longest || $w > $longest) { ($longest, $at, $leg) = ($w, ms($x->{ts} - $cmd{ts}), $x->{kind}); }
                 if ($x->{kind} eq 'ss' && (!defined $ss_longest || $w > $ss_longest)) { $ss_longest = $w; }
+                if ($x->{kind} eq 'tracks' && (!defined $tracks_longest || $w > $tracks_longest)) { $tracks_longest = $w; }
+                if ($x->{kind} eq 'status' && (!defined $status_longest || $w > $status_longest)) { $status_longest = $w; }
             }
             if ($x->{kind} eq 'tracks' && !defined $total) {
                 $total = ms($x->{tr} - $cmd{ts}) if $x->{ok} && $x->{v1} =~ /^\d+$/ && defined $expect && $x->{v1} >= $expect;
@@ -202,6 +253,13 @@ sub analyze_core {
             }
         }
         $r->{cmd_answer_ms} = ms($cmd{tr} - $cmd{ts}) if $cmd{ok} && defined $cmd{tr};
+        # a cut-off poll censors only as a material lower bound over the longest completed wait
+        for my $x (@aborted) {
+            next if $x->{ts} < $cmd{ts} || $x->{kind} !~ /^(?:ss|tracks|status)$/;
+            my $w = ms($x->{tr} - $x->{ts});
+            next unless $w >= ABORT_FLOOR_MS && $w - ($longest // 0) >= ABORT_MARGIN_MS;
+            if (!defined $floor || $w > $floor) { ($floor, $floor_leg) = ($w, $x->{kind}); }
+        }
     }
     $r->{reached_total} = defined $total ? 1 : 0;
     $r->{reached_audio} = defined $audio ? 1 : 0;
@@ -211,6 +269,10 @@ sub analyze_core {
     }
     elsif (!defined $cmd{ts} || !$cmd{ok} || !defined $cmd{tr}) {
         @$r{qw(verdict reason)} = ('INCOMPLETE', 'cmd_unanswered');
+    }
+    elsif (defined $floor) {
+        @$r{qw(verdict reason)} = ('INCOMPLETE', 'poll_timeout');
+        @$r{qw(longest_wait_floor_ms censored_leg)} = ($floor, $floor_leg);
     }
     elsif (!defined $total) {
         @$r{qw(verdict reason)} = ('INCOMPLETE', 'count_short');
@@ -222,6 +284,8 @@ sub analyze_core {
         @$r{qw(verdict reason)} = ('MEASURED', 'none');
         @$r{qw(longest_wait_ms longest_wait_at_ms total_ms)} = ($longest, $at, $total);
         @$r{qw(longest_wait_leg longest_wait_ss_ms)} = ($leg // 'none', $ss_longest // 'none');
+        @$r{qw(longest_wait_tracks_ms longest_wait_status_ms)} = ($tracks_longest // 'none', $status_longest // 'none');
+        $r->{block_end_ms} = $at + $longest;
         $r->{first_audio_ms} = $audio if $op eq 'play';
         return $r;
     }
@@ -235,10 +299,12 @@ sub result_line {
     return sprintf(
         'RESULT case=%s op=%s source=%s verdict=%s reason=%s expect=%s final_count=%s longest_wait_ms=%s '
         . 'longest_wait_at_ms=%s total_ms=%s first_audio_ms=%s samples_ss=%s cadence_p50_ms=%s cmd_answer_ms=%s '
-        . 'longest_wait_leg=%s longest_wait_ss_ms=%s',
+        . 'longest_wait_leg=%s longest_wait_ss_ms=%s longest_wait_floor_ms=%s censored_leg=%s '
+        . 'longest_wait_tracks_ms=%s longest_wait_status_ms=%s block_end_ms=%s',
         @$r{qw(case op source verdict reason)}, $r->{expect} // 'NA', @$r{qw(final_count longest_wait_ms
         longest_wait_at_ms total_ms first_audio_ms samples_ss cadence_p50_ms cmd_answer_ms
-        longest_wait_leg longest_wait_ss_ms)});
+        longest_wait_leg longest_wait_ss_ms longest_wait_floor_ms censored_leg
+        longest_wait_tracks_ms longest_wait_status_ms block_end_ms)});
 }
 
 sub cmd_analyze {
@@ -258,9 +324,10 @@ sub cmd_analyze {
 # One JSON-RPC call; returns ($t_send, $t_recv, $result_hashref_or_undef, $connect_refused).
 # A reply without a `result` hash is no receipt (HTTP 200 does not mean the command ran).
 sub rpc {
-    my ($http, $url, $player, $cmd) = @_;
+    my ($http, $url, $player, $cmd, $on_send) = @_;
     my $body = encode_json({ id => 1, method => 'slim.request', params => [ $player, $cmd ] });
     my $t0 = time();
+    $on_send->($t0) if $on_send;
     my $res = $http->post($url, { headers => { 'Content-Type' => 'application/json' }, content => $body });
     my $t1 = time();
     my $refused = (!$res->{success} && ($res->{content} // '') =~ /Could not connect|Connection refused/i) ? 1 : 0;
@@ -282,7 +349,7 @@ my %o;
 
 sub parse_common {
     my (@args) = @_;
-    %o = (lms_url => 'http://127.0.0.1:9000/jsonrpc.js', interval_ms => 250, tail_s => 10, baseline_s => 3, max_s => 600, menu_timeout => 300);
+    %o = (lms_url => 'http://127.0.0.1:9000/jsonrpc.js', interval_ms => 250, tail_s => 10, baseline_s => 3, max_s => 600, menu_timeout => 300, poll_timeout_s => 30);
     my (@path, @notes, @deny);
     GetOptionsFromArray(
         \@args,
@@ -300,9 +367,11 @@ sub parse_common {
         'tail-s=f'       => \$o{tail_s},
         'baseline-s=f'   => \$o{baseline_s},
         'max-s=f'        => \$o{max_s},
+        'poll-timeout-s=i' => \$o{poll_timeout_s},
         'menu-timeout=i' => \$o{menu_timeout},
         'note=s'         => \@notes,
         'deny-host=s'    => \@deny,
+        'allow-clear'    => \$o{allow_clear},
     ) or usage_exit();
     usage_exit() if @args;
     $o{name} = Encode::decode('UTF-8', $o{name}) if defined $o{name};
@@ -331,11 +400,20 @@ sub host_of {
     return lc $h;
 }
 
+# Every numeric address a host text stands for, both families (getaddrinfo + NI_NUMERICHOST), so a
+# literal is normalised like a resolved name: ::1 and 0:0:0:0:0:0:0:1 compare equal, and a name that
+# resolves only to IPv6 is refused like an IPv4 one (96-REVIEW IN-04). An unresolvable text gives ().
 sub host_addrs {
     my ($h) = @_;
-    my @a = gethostbyname($h);
-    splice @a, 0, 4;
-    return map { inet_ntoa($_) } @a;
+    my ($err, @res) = getaddrinfo($h, undef, { family => AF_UNSPEC, socktype => SOCK_STREAM });
+    return () if $err;
+    my (%seen, @out);
+    for my $r (@res) {
+        my ($e, $n) = getnameinfo($r->{addr}, NI_NUMERICHOST, NIx_NOSERV);
+        next if $e || !defined $n || $seen{ lc $n }++;
+        push @out, lc $n;
+    }
+    return @out;
 }
 
 # --deny-host: refuse an --lms-url that points at a denied host, before any request to it.
@@ -469,29 +547,52 @@ sub sample_line {
     return join("\t", fmt_t($t0), fmt_t($t1), $kind, $ok ? 1 : 0, $v1 // '-', $v2 // '-') . "\n";
 }
 
+# v2 of a poll row: `timeout` when the request got no answer and waited the poll timeout (minus the
+# slack), else the leg's own value. An answered request never reads as a timeout.
+sub poll_marker {
+    my ($res, $t0, $t1, $own) = @_;
+    return $own if $res;
+    return 'timeout' if ($t1 - $t0) * 1000 >= $o{poll_timeout_s} * 1000 - POLL_TIMEOUT_SLACK_MS;
+    return $own;
+}
+
 # The poller child: serverstatus, tracks and (play) status per tick, until the stop file exists.
 sub poller_child {
     my ($path, $stopfile) = @_;
-    $SIG{TERM} = sub { POSIX::_exit(0); };
-    my $http = new_http(30);
-    open my $fh, '>>', $path or POSIX::_exit(1);
+    my ($fh, $inflight);    # $inflight = [kind, t_send] while one request is out
+    # A poll still in flight when the parent terminates us is written as one aborted row (ok 0, v2
+    # `aborted`, t_recv now); with no request in flight nothing is written. Safe signals run this
+    # handler as soon as the waiting select() is interrupted, so it fires while HTTP::Tiny waits.
+    $SIG{TERM} = sub {
+        print $fh sample_line($inflight->[1], time(), $inflight->[0], 0, 'NA', 'aborted') if $fh && $inflight;
+        POSIX::_exit(0);
+    };
+    my $http = new_http($o{poll_timeout_s});
+    open $fh, '>>', $path or POSIX::_exit(1);
     select((select($fh), $| = 1)[0]);
+    my $call = sub {
+        my ($kind, $player, $cmd) = @_;
+        my @r = rpc($http, $o{lms_url}, $player, $cmd, sub { $inflight = [ $kind, $_[0] ]; });
+        $inflight = undef;
+        return @r;
+    };
     my $interval = $o{interval_ms} / 1000;
     while (!-e $stopfile) {
         my $tick = time();
-        my ($a, $b, $res) = rpc($http, $o{lms_url}, '', [ 'serverstatus', 0, 10 ]);
+        my ($a, $b, $res) = $call->('ss', '', [ 'serverstatus', 0, 10 ]);
         my $conn = 'NA';
         if ($res && ref $res->{players_loop} eq 'ARRAY') {
             $conn = scalar grep { ref $_ eq 'HASH' && $_->{connected} } @{ $res->{players_loop} };
         }
-        print $fh sample_line($a, $b, 'ss', $res ? 1 : 0, $conn, '-');
-        ($a, $b, $res) = rpc($http, $o{lms_url}, $o{player}, [ 'playlist', 'tracks', '?' ]);
+        print $fh sample_line($a, $b, 'ss', $res ? 1 : 0, $conn, poll_marker($res, $a, $b, '-'));
+        ($a, $b, $res) = $call->('tracks', $o{player}, [ 'playlist', 'tracks', '?' ]);
         my $n = ($res && defined $res->{_tracks} && $res->{_tracks} =~ /^\d+$/) ? $res->{_tracks} : undef;
-        print $fh sample_line($a, $b, 'tracks', defined $n, defined $n ? $n : 'NA', '-');
+        print $fh sample_line($a, $b, 'tracks', defined $n, defined $n ? $n : 'NA', poll_marker($res, $a, $b, '-'));
         if ($o{op} eq 'play') {
-            ($a, $b, $res) = rpc($http, $o{lms_url}, $o{player}, [ 'status', '-', 1 ]);
+            ($a, $b, $res) = $call->('status', $o{player}, [ 'status', '-', 1 ]);
             my $mode = ($res && defined $res->{mode} && length $res->{mode}) ? $res->{mode} : undef;
-            print $fh sample_line($a, $b, 'status', defined $mode, defined $mode ? $mode : 'NA', ($res && $res->{waitingToPlay}) ? 1 : 0);
+            print $fh sample_line($a, $b, 'status', defined $mode, defined $mode ? $mode : 'NA',
+                poll_marker($res, $a, $b, ($res && $res->{waitingToPlay}) ? 1 : 0));
         }
         my $left = $tick + $interval - time();
         sleep($left) if $left > 0;
@@ -548,6 +649,13 @@ sub cmd_run {
     usage_exit() unless $o{op} =~ /^(?:add|play)$/;
     usage_exit() unless $o{case} =~ /^[A-Za-z0-9_.\-]+$/ && $o{expect} >= 1;
     usage_exit() if $o{interval_ms} < 50 || $o{interval_ms} > 5000 || $o{tail_s} < 0 || $o{baseline_s} < 0 || $o{max_s} < 1;
+    usage_exit() if $o{poll_timeout_s} < POLL_TIMEOUT_MIN_S || $o{poll_timeout_s} > POLL_TIMEOUT_MAX_S;
+    # A run stops and clears the named player: without a denied host or an explicit --allow-clear it
+    # refuses before any request, so it can never reach the user's own player by accident (96-REVIEW IN-04).
+    if (!@{ $o{deny} } && !$o{allow_clear}) {
+        print STDERR "run stops and clears the player: name --deny-host <your own LMS> or say --allow-clear\n";
+        exit 2;
+    }
 
     my $out = $o{out};
     if (-e "$out/samples.tsv" || -e "$out/cmd.tsv" || -e "$out/header.txt") {
@@ -578,6 +686,7 @@ sub cmd_run {
         [ name => clean_val($pname) ], [ count => clean_val($pcount) ], [ item_id => clean_val($item_id) ],
         [ interval_ms => $o{interval_ms} ], [ resolution_ms => $o{interval_ms} ],
         [ baseline_s => $o{baseline_s} ], [ tail_s => $o{tail_s} ], [ max_s => $o{max_s} ],
+        [ poll_timeout_ms => $o{poll_timeout_s} * 1000 ],
         [ window => 'samples with t_send at or after the command t_send' ],
         [ durations => 'integer ms half up from the command t_send, upper bounds (error at most one cadence plus reply time)' ],
         [ first_audio => 'status mode play without waitingToPlay: player started, not acoustic; includes the squeezelite start buffer, same bias in every case' ],

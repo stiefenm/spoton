@@ -180,7 +180,9 @@ use constant PLAYLIST_ENVELOPE_TTL => 300;   # CLAUDE.md: playlist tracks = 300s
 # Page limits (85-09, D-12): fixed values replace the Web-API endpoint probe.
 # They equal what a default (bundled-ID) install used after its skipped probe
 # (search 50, library 50, artist_albums 50, album_tracks 50, playlist_items
-# 100), so no request volume changes. Custom
+# 100): for browsing pages the fixed values are the old defaults. The whole-list
+# fetches named at trackBatchSize (Liked Songs play-all, playlist play-all,
+# explodePlaylist's playlist branch) page by trackBatchSize instead of playlist_items. Custom
 # client ids, whose unprobed defaults were lower (search 10, artist_albums 20),
 # no longer exist after D-01. Search stays at 50: the web player itself sends
 # 50 on result pages and Pathfinder search caps at 50; paging follows totalCount.
@@ -282,7 +284,9 @@ sub pageLimit {
 
 # trackBatchSize($class)
 # 79-27 D-18: entities per extended-metadata POST (the probed ceiling, see TRACK_BATCH_SIZE). Also the
-# page size of the Liked Songs play-all fetch, so one page is exactly one batch.
+# page size of three whole-list fetches, so one page is exactly one batch: the Liked Songs play-all, the
+# playlist play-all (96-09 CAND-02, GH 238) and explodePlaylist's playlist branch, the favourite path (96.1-04, D-08).
+# Whoever changes TRACK_BATCH_SIZE after a new probe changes all three page sizes.
 sub trackBatchSize { return TRACK_BATCH_SIZE }
 
 # statusSnapshot($class)

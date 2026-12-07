@@ -2017,16 +2017,22 @@ sub _newDeferral {
 # _deferredIndex($self, $client, $deferred) -- the playlist index of the deferred title at the
 # login, else undef. Two candidates, each used ONLY when its playlist entry holds the deferred
 # uri (never a guess from the uri alone: a queue may hold the title twice):
-#  1. the live index of LMS's streaming song, Slim::Player::Source::streamingSongIndex. The
-#     streaming song IS the asking song (StreamingController.pm:686, _Stop keeps it) and LMS keeps
-#     its index current under queue edits (Playlist.pm:407-411 remove, :618-625 move, :559 and
-#     :977 shuffle), so an edit in front of the title during the daemon start is followed
-#     (RR6-WR-01). It also serves the callers that defer without an index (RR6-WR-02).
+#  1. the live index of LMS's streaming song, Slim::Player::Source::streamingSongIndex, taken only
+#     while the client HAS a streaming song: without one LMS answers 0, a real entry index and no
+#     observation, and a title queued at 0 and at the stored index would play at 0 (96-REVIEW
+#     IN-02). The streaming song is the asking song only while it is the one song queued, since
+#     with a playing song behind it _Stop cuts the song queue from the front and removes it
+#     (StreamingController.pm:604); the entry test cannot tell two copies of one title apart
+#     (RR7-IN-01, 96.1 RV-DF-02 a pins live first). LMS keeps the live index current under queue
+#     edits (Playlist.pm:407-411 remove, :618-625 move, :559 and :977 shuffle), so an edit in front
+#     of the title during the daemon start is followed (RR6-WR-01). It also serves the callers
+#     that defer without an index (RR6-WR-02).
 #  2. the index stored at the deferral (the asking song's index when the request was made).
 sub _deferredIndex {
     my ($self, $client, $deferred) = @_;
     return undef unless defined $deferred->{uri};
-    my $live = eval { Slim::Player::Source::streamingSongIndex($client) };
+    # $client->streamingSong (Client.pm:1348) is the guard; the Source package has no such function.
+    my $live = eval { $client->streamingSong ? Slim::Player::Source::streamingSongIndex($client) : undef };
     for my $idx ($live, $deferred->{index}) {
         next unless defined $idx && $idx =~ /^\d+$/;
         my $entry = eval { Slim::Player::Playlist::track($client, $idx) } or next;

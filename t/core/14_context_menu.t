@@ -2003,6 +2003,15 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
     };
     my $wanted_urls = sub { [ map { sprintf('spoton://track:XT%03d', $_) } 1 .. $_[0] ] };
 
+    # 96.1-04 (D-08): explodePlaylist pages by SpClient->trackBatchSize, the size of the play-all fetch (200
+    # in production), no longer by the playlist_items page limit. X1..X3 run with the batch size localised
+    # to 10 and the playlist_items page limit to 7: the old page size asks "0+7", the new one "0+10".
+    # X4 below runs without the localisation (the stub's own 100).
+    {
+    no warnings qw(redefine once);
+    local *Plugins::SpotOn::API::SpClient::trackBatchSize = sub { 10 };
+    local *Plugins::SpotOn::API::SpClient::pageLimit      = sub { 7 };
+
     # X1: warm, 25 entries, page size 10, every page answered synchronously
     {
         Plugins::SpotOn::API::SpClient::reset_calls();
@@ -2075,6 +2084,34 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
         push @bad, 'urls: ' . scalar(@urls) . ' items, not the 25 entries in order' unless is_deeply_quiet(\@urls, $wanted_urls->(25));
         diag(join("\n", @bad)) if @bad;
         ok(!@bad, '#238-X3: cold favourite playlist - each page continues directly, no timer, 25 items in order');
+    }
+
+    }    # end of the localised batch size of X1..X3
+
+    # X4 (96.1-04, D-08): no localisation - 250 entries, cold, the stub's trackBatchSize (100) and
+    # pageLimit (10): the favourite path pages by trackBatchSize, "0+100 100+100 200+100", like the play-all.
+    # The old code asked pageLimit('playlist_items') pages ("0+10 10+10 ...").
+    {
+        Plugins::SpotOn::API::SpClient::reset_calls();
+        main::reset_timers();
+        my $all = $entries->(250);
+        my @pending;
+        $Plugins::SpotOn::API::SpClient::playlist_items_hook = sub { my ($params, $cb) = @_; push @pending, [ $params, $cb ] };
+        my ($res, $fired) = (undef, 0);
+        Plugins::SpotOn::ProtocolHandler->explodePlaylist($client, 'spoton://playlist:xfav238d', sub { $res = shift; $fired++ });
+        my $steps = 0;
+        while (my $p = shift @pending) {
+            last if ++$steps > 40;
+            $p->[1]->($slice_for->($all, $p->[0]));
+        }
+        my @bad;
+        push @bad, 'requests "' . $requests->() . '" (want 0+100 100+100 200+100)' unless $requests->() eq '0+100 100+100 200+100';
+        push @bad, "callback fired $fired times (want 1)" unless $fired == 1;
+        push @bad, scalar(@Slim::Utils::Timers::queue) . ' timers queued (want 0)' if @Slim::Utils::Timers::queue;
+        my @urls = map { $_->{url} } @{ ($res && $res->{items}) || [] };
+        push @bad, 'urls: ' . scalar(@urls) . ' items, not the 250 entries in order' unless is_deeply_quiet(\@urls, $wanted_urls->(250));
+        diag(join("\n", @bad)) if @bad;
+        ok(!@bad, '#238-X4: cold favourite playlist of 250 - pages of trackBatchSize (0+100 100+100 200+100), 250 items in order');
     }
 
     Plugins::SpotOn::API::SpClient::reset_calls();
@@ -2215,7 +2252,7 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
     # Songs twin, so one page is one extended-metadata batch. Only this block overrides the stub (100 elsewhere);
     # the playlist id is used nowhere else, so the play-all cache cannot answer.
     {
-        no warnings 'redefine';
+        no warnings qw(redefine once);    # 96-09 IN-05: the glob is mentioned once, the stub defines the sub
         local *Plugins::SpotOn::API::SpClient::trackBatchSize = sub { 120 };
         $setlimit->(150, 50);
         ($r, $before, $rq) = $run->('playlist', $ctl->('play'), 'pcap238p13');

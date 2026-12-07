@@ -186,7 +186,8 @@ sub guest_cut {
 
 # Kategorien. count=1 bedeutet: Kopfzeile traegt die Anzahl im Fenster und
 # die engere Zaehlung T1 +/- PAIR_SPAN (Handtabellen zaehlen auf dieser
-# engeren Basis).
+# engeren Basis). edges=1 (96.1-07): der Abschnitt zeigt die Anzahl und nur die
+# erste und die letzte Zeile (Schleifenzeilen, von denen es Tausende gibt).
 my @SRV_CATS = (
     { name => 'server.log: jumpToTime',
       pat  => qr/jumpToTime/,                                                        count => 0 },
@@ -712,6 +713,35 @@ my @SRV_CATS = (
     # is the @DMN_CATS entry of the same name stem.
     { name => 'server.log: phase-95 Connect lead top-up (Control line per title end: posted, not posted, post failed; CONN-02 SA-2)',
       pat  => qr/Control: connect lead top-up spotify:/,                              count => 1 },
+    # 96.1-07 (D-01, D-02): the four server.log boundary lines the stretch split of the Pi pause run (plan 96.1-08) reads. They
+    # exist only while the LMS runtime log levels of `formats.xml` (XMLBrowser.pm, logger at :38) and `player.playlist`
+    # (Playlist.pm, logger at :34) are raised to INFO for a stretch segment (the driver tools/uat/large-add-driver.sh does that
+    # per run through the `debug` command, never through the LMS start line). Before these entries the lines were only counted
+    # (rule 4), so plan 96.1-08 could not quote them. Each pattern starts with the logging package and the method name, then the
+    # message text exactly as LMS 9.1.1 formats it; line numbers are NOT part of a pattern (they move between LMS releases), the
+    # citations below are for the reader:
+    #   item loop    XMLBrowser.pm:731 (and the single-item twin :689)  `$method $url`, one INFO line per item of a play-all, with
+    #                `edges => 1`: a 3500-item loop would flood the section, so the section shows the count plus the first and the
+    #                last record (emit_categories)
+    #   hand-over    XMLBrowser.pm:763   `Playing/adding all items:` (the url list follows on unprefixed lines), just before the
+    #                `playlist loadtracks|addtracks listref` command at :766
+    #   write start  Playlist.pm:1158    `Saving client playlist for: <id>` (modifyPlaylistCallback), right before the synchronous
+    #                M3U write at :1170
+    #   persist      Playlist.pm:1116    `Checking if persistPlaylists is set..`, the first INFO line of EVERY playlist notification
+    # The queue-file write has NO end line in any category: M3U.pm:260 logs only `Writing out:` at its START (category
+    # formats.playlists, not raised). Its end is read as the first persist check (:1116) after the write start: the write is
+    # synchronous and the next playlist notification is handled in the next main-loop turn, so that time stamp is an UPPER bound
+    # (the write plus the rest of that notification round). The titles carry none of the literals the patterns match (an empty
+    # block prints the title too). These four sit before the 90.1-07 next-title entry, which stays last (its section is followed
+    # by the remainder line).
+    { name => 'server.log: 96.1 stretch item loop (LMS XMLBrowser per-item INFO line of a play-all at formats.xml INFO; count, first and last record)',
+      pat  => qr/Slim::Control::XMLBrowser::_cliQuery_done \(\d+\) (?:play|add|insert|load)(?:all)? spoton:\/\/\S+/,    count => 0, edges => 1 },
+    { name => 'server.log: 96.1 stretch hand-over (LMS XMLBrowser list hand-over to the playlist command at formats.xml INFO)',
+      pat  => qr/Slim::Control::XMLBrowser::_cliQuery_done \(\d+\) Playing\/adding all items:/,                          count => 0 },
+    { name => 'server.log: 96.1 stretch queue write start (LMS Playlist queue-file write begins, player.playlist INFO; the write has no end line)',
+      pat  => qr/Slim::Player::Playlist::modifyPlaylistCallback \(\d+\) Saving client playlist for: /,                    count => 0 },
+    { name => 'server.log: 96.1 stretch persist check (LMS Playlist notification round starts, player.playlist INFO; the first one after the write start bounds its end)',
+      pat  => qr/Slim::Player::Playlist::modifyPlaylistCallback \(\d+\) Checking if persistPlaylists is set\.\./,        count => 0 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -723,7 +753,7 @@ my @SRV_CATS = (
 
 my @DMN_CATS = (
     { name => 'Daemon-Log: client-attach / client-close / flush-disconnect',
-      pat  => qr/client-attach: new \/stream client fd=|client-close:|flush-disconnect:/, count => 0 },
+      pat  => qr/client-attach: new \/stream client fd=|client-close:|flush-disconnect:|client-request: |client-dup: /, count => 0 },
     { name => 'Daemon-Log: pa_stream_flush',
       pat  => qr/pa_stream_flush\(stream=/,                                          count => 1 },
     { name => 'Daemon-Log: flush: (BOUNDARY-Detailzeile zum pa_stream_flush -- bytes_written/ring_fill/corked)',
@@ -1457,6 +1487,7 @@ sub scan_log {
     # parse_line discards them as no_ts_fakepulse and no window category can ever print them. Remember each such line
     # with its line number; the next timed line of the same file (any record parse_line accepts) is its derived anchor.
     # The lines stay counted as no_ts_fakepulse (the Restzaehler is unchanged); the section is emit_shim_startup().
+    # 96.2-02: `[fakepulse] dup: window_ms=.. source=..` (stream repeat window) is the third untimed startup line.
     my @pending;
     $agg{untimed} = [];
 
@@ -1478,7 +1509,7 @@ sub scan_log {
             $agg{ $r->{discard} }++;
             push @pending, { lineno => $agg{lines}, raw => $line }
                 if $a{source} eq 'daemon' && $r->{discard} eq 'no_ts_fakepulse'
-                   && $line =~ /^\[fakepulse\] (?:early-end|vsink): /;
+                   && $line =~ /^\[fakepulse\] (?:early-end|vsink|dup): /;
             next;
         }
         if (@pending) {
@@ -2157,8 +2188,16 @@ sub emit_categories {
             $hdr .= sprintf(' [%d von %d Zeilen tragen KEINE MAC -- fuer sie ist die [ANDERE MAC]-Markierung strukturell unmoeglich, sie zaehlen ueber alle Spieler]',
                             $nomac, $cnt) if $nomac > 0;
         }
+        # 96.1-07 (edges => 1): a category that can hold thousands of lines of one kind (the per-item
+        # loop of a play-all) prints its count and only the first and the last record
+        my @show = @m;
+        if ($cat->{edges}) {
+            $hdr .= sprintf(' (Anzahl: %d im Fenster %s..%s%s)', $cnt, fmt_hms($a{win_start}), fmt_hms($a{win_end}),
+                            $cnt > 2 ? sprintf('; gezeigt: nur die erste und die letzte Zeile, %d dazwischen nicht', $cnt - 2) : '');
+            @show = $cnt > 2 ? ($m[0], $m[-1]) : @m;
+        }
         push @$out, "$hdr ---";
-        push @$out, render_record($_, $a{mark_day}) for @m;
+        push @$out, render_record($_, $a{mark_day}) for @show;
         push @$out, '';
     }
     return;

@@ -586,6 +586,9 @@ sub takeLazyResume {
     my $result = eval {
         my $owner = $class->_lazyOwner($client) or return undef;
         return undef unless $owner->can('pluginData');
+        # 96.1-03 (96-REVIEW IN-01): the copy of the record this take applied, for _lazyResumeWrapCbs. Cleared on
+        # EVERY take, so only the take right before a demand start can leave one behind.
+        $owner->pluginData(lazyResumeTaken => 0);
         my $rec = $owner->pluginData('lazyResume');
         return undef unless $rec;
         $owner->pluginData(lazyResume => 0);    # consumed, whatever follows
@@ -604,6 +607,7 @@ sub takeLazyResume {
             else                                                                      { $ok = 1 }
         }
         if ($ok) {
+            $owner->pluginData(lazyResumeTaken => { %$rec });
             main::INFOLOG && $log->is_info && $log->info(
                 "SpotOn Soloist lazy resume: $mac applied index $rec->{index} position $rec->{pos}s");
             return $rec->{pos};
@@ -612,6 +616,88 @@ sub takeLazyResume {
         return undef;
     };
     return $result;
+}
+
+# _lazyResumeWrapCbs($class, $clientId, $uri, $opts) -- 96.1-03 (96-REVIEW IN-01): the first statement of
+# queuePendingTrackRequest. takeLazyResume consumes the record when it applies it (a stale offset must never shift an
+# unrelated play), so a demand start that then FAILS used to lose the owner's place for good. When the take that
+# right preceded this request applied a record for exactly this title ($uri is the getNextTrack url spoton://track:<id>
+# that ProtocolHandler handed to the take and Backend::Soloist passes on unchanged), the request's callbacks are
+# wrapped in place: a failure puts the record back (_lazyResumeRearm). The wrap sits HERE, not in the release paths,
+# because the request leaves the package store at once (startHelper's hand-off to SoloistDaemon::deferTrackRequest is
+# synchronous), so most failures arrive from the daemon (_pendingTrackTimeout, _shutdownExistingControl) or from
+# Control, never from the package store alone; the same opts hash travels through every level, so one wrap reaches
+# every release. It runs before the shutdown guard: that rejection is a failed demand start too. The re-arm runs AFTER
+# the original errorCb returned: LMS asks for the next title inside that callback (StreamingController _nextTrackError
+# -> _NextIfMore -> _getNextTrack), and that title's take would consume a record put back earlier. Never on
+# 'superseded' (the request lost to a newer one, RR5-IN-03), never after the success, never twice. Scope: a take whose
+# request goes to an existing daemon object or to Control is no demand start (this sub is not reached) and keeps today's
+# consume. One eval: a dying lookup leaves the opts as they were.
+sub _lazyResumeWrapCbs {
+    my ($class, $clientId, $uri, $opts) = @_;
+    eval {
+        return unless ref $opts eq 'HASH' && defined $uri;
+        my $owner = $class->_lazyOwner(Slim::Player::Client::getClient($clientId)) or return;
+        return unless $owner->can('pluginData');
+        my $rec = $owner->pluginData('lazyResumeTaken');
+        return unless ref $rec eq 'HASH' && ($rec->{url} // '') eq $uri;
+        $owner->pluginData(lazyResumeTaken => 0);    # the record now travels with this one request only
+        # 96.1-08 WR-02 (Fable review): while the request is open the record lives only in this closure, so the plugin's
+        # own stamp write (bumpPlaylistUpdateTime) could not reach it and the re-armed record would fail the `playlist`
+        # test of the next take. The very hash the closure holds is also kept on the owner as lazyResumeInFlight;
+        # bumpPlaylistUpdateTime updates it in place. The request's own callbacks release it when it settles (success,
+        # error, superseded), and only when it still is this hash (a newer request may have put its own). The key can
+        # stay behind when a wrapped request is never settled (its callbacks are dropped when it merges with an
+        # identical pending play, or an original errorCb dies); that leftover is inert: only the stamp write
+        # (bumpPlaylistUpdateTime) and this release read the key, takeLazyResume does not, and the next wrap replaces it.
+        # Nothing else may read it as "a demand start is open".
+        $owner->pluginData(lazyResumeInFlight => $rec);
+        my $release = sub {
+            eval {
+                my $f = $owner->pluginData('lazyResumeInFlight');
+                $owner->pluginData(lazyResumeInFlight => 0) if ref $f eq 'HASH' && $f == $rec;
+            };
+            return;
+        };
+
+        my $settled = 0;
+        my ($origOk, $origEr) = @{$opts}{qw(successCb errorCb)};
+        $opts->{successCb} = sub {
+            $settled = 1;
+            $release->();
+            return $origOk ? $origOk->(@_) : undef;
+        };
+        $opts->{errorCb} = sub {
+            my @args   = @_;
+            my $reason = $args[1];
+            my $rearm  = !$settled && !(defined $reason && $reason eq 'superseded');
+            $settled = 1;
+            my @ret = $origEr ? $origEr->(@args) : ();
+            _lazyResumeRearm($clientId, $rec, $reason) if $rearm;
+            $release->();
+            return wantarray ? @ret : $ret[0];
+        };
+        1;
+    };
+    return;
+}
+
+# _lazyResumeRearm($clientId, $rec, $reason) -- 96.1-03: put the record a failed demand start lost back into the owner
+# (see _lazyResumeWrapCbs). It never writes over a newer record (the idle stop may have written one meanwhile). The
+# original `at` stays, so the 7-day age keeps counting from the stop; index, playlist stamp and url are the original ones,
+# so the restored record passes every check of takeLazyResume and is consumed by the next take like any record.
+sub _lazyResumeRearm {
+    my ($clientId, $rec, $reason) = @_;
+    eval {
+        my $owner = __PACKAGE__->_lazyOwner(Slim::Player::Client::getClient($clientId)) or return;
+        return unless $owner->can('pluginData');
+        return if ref $owner->pluginData('lazyResume') eq 'HASH';
+        $owner->pluginData(lazyResume => { %$rec });
+        main::INFOLOG && $log->is_info && $log->info(
+            "SpotOn Soloist lazy resume: $clientId re-armed after a failed start (" . ($reason // '?') . ")");
+        1;
+    };
+    return;
 }
 
 # bumpPlaylistUpdateTime($class, $client) -- the plugin's own write of LMS's playlist stamp (ProtocolHandler
@@ -632,11 +718,16 @@ sub bumpPlaylistUpdateTime {
     $client->currentPlaylistUpdateTime(Time::HiRes::time());
     eval {
         return unless $owner && $owner->can('pluginData');
-        my $rec = $owner->pluginData('lazyResume');
-        return unless ref $rec eq 'HASH' && defined $rec->{upd} && defined $old && $rec->{upd} == $old;
+        return unless defined $old;
         my $new = $owner->currentPlaylistUpdateTime;
         return unless defined $new;
-        $owner->pluginData(lazyResume => { %$rec, upd => $new });
+        my $rec = $owner->pluginData('lazyResume');
+        $owner->pluginData(lazyResume => { %$rec, upd => $new })
+            if ref $rec eq 'HASH' && defined $rec->{upd} && $rec->{upd} == $old;
+        # 96.1-08 WR-02: the record of a demand start that is still open (_lazyResumeWrapCbs) follows the stamp by the
+        # same rule. It is updated in place: the errorCb's closure holds this very hash and re-arms it from there.
+        my $fl = $owner->pluginData('lazyResumeInFlight');
+        $fl->{upd} = $new if ref $fl eq 'HASH' && defined $fl->{upd} && $fl->{upd} == $old;
     };
     return;
 }
@@ -665,6 +756,67 @@ sub _lazyIdleHelper {
     return 0 unless $class->_helperLazyCapable($helper);
     my $client = eval { Slim::Player::Client::getClient($helper->mac) } or return 0;
     return ($class->_lazyApplies($client) && !$class->_lazyBusy($client)) ? 1 : 0;
+}
+
+# _lazyIdleLmsStop($class, $client, $mac) -- 96.1-03 (96-05 IN-01, todo in01-lazy-stop-three-places): the ONE LMS
+# stop of a lazy owner whose daemon is about to go away. Callers: the 60 s idle stop (_streamAlivePoll), the lazy
+# drop of a daemon that died while its owner was idle (same poll), the name change whose rebuild the lazy gate
+# refuses (startHelper), the binary switch of an idle owner (_processPendingSwitches), the sync rename (the sync
+# subscription, before stopForSync - 96.1-08 RR1-WR-01) and - 96.1-08 WR-03, the choke point for a refused non-demand
+# start that no earlier caller reached - the lazy gate of startHelper itself. On the idle stop, the name change, the
+# binary switch and the sync rename the CR-01 order (LMS stop, then daemon stop) holds. It cannot hold for a daemon
+# that died on its own: its process is gone before any code of ours runs, so the gate (or the poll) does the LMS stop
+# after the fact. A second call finds the owner stopped and does nothing. The guards below make it a no-op for a
+# switched-on, stopped or non-SpotOn owner; the sub never dies (one eval, one WARN).
+sub _lazyIdleLmsStop {
+    my ($class, $client, $mac) = @_;
+    # 96-01 (CONN-01, GH #203 CR-01, D-04): a SWITCHED-OFF owner is left PAUSED on its
+    # SpotOn title by LMS. Without a stop here its next play after power-on is LMS's
+    # own resume, a getNextTrack that demand-starts a daemon and replays the title from
+    # zero. So: remember {index, pos, url, at} (read BEFORE the stop, the stop resets
+    # the elapsed time), stop the owner through Slim::Player::Source::playmode and
+    # only then stop the daemon. NOT the LMS stop command: it reads the play mode
+    # through playmode, which answers 'stop' for every switched-off player, so nothing
+    # runs (Commands.pm:718/757, Source.pm:59). A switched-on player, a stopped one and
+    # one paused on a non-SpotOn title are left alone. One eval: a dying client call
+    # still reaches stopHelper below.
+    eval {
+        # every early `return 1` is "nothing to do", not a failure
+        my $owner = $class->_lazyOwner($client) or return 1;
+        return 1 unless $owner->can('power') && !$owner->power;
+        return 1 if $owner->isStopped;
+        my $song = $owner->playingSong or return 1;
+        my $url  = $song->track->url // '';
+        return 1 unless $url =~ /^spoton/;
+
+        my $index = Slim::Player::Source::playingSongIndex($owner);
+        my $pos   = Slim::Player::Source::songTime($owner);
+        my $upd   = $owner->can('currentPlaylistUpdateTime') ? $owner->currentPlaylistUpdateTime : undef;
+        Slim::Player::Source::playmode($owner, 'stop');
+        # 96 RV-IN-03 (96-05 review): the record is written AFTER the stop, from
+        # values read before it; a stop that dies leaves the owner paused and
+        # no record behind. 96 RV-WR-02: only a Browse title can resume (the
+        # consumer is ProtocolHandler's track|episode branch), a Connect history
+        # title is stopped all the same (a stopped controller asks for nothing)
+        # but leaves no record, and clears an older unconsumed one.
+        if ($owner->can('pluginData')) {
+            $owner->pluginData(lazyResume =>
+                ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$})
+                    ? { index => $index, pos => $pos, url => $url, upd => $upd, at => time() }
+                    : 0);
+        }
+
+        main::INFOLOG && $log->is_info && $log->info(
+            "SpotOn Soloist lazy idle stop: LMS stop for $mac index "
+            . $index . " position " . (defined $pos ? $pos : '?') . "s"
+        );
+        1;
+    } or do {
+        my $err = $@ || 'unknown error';
+        chomp $err;
+        $log->warn("SpotOn Soloist lazy idle stop: LMS stop for $mac failed ($err) - the daemon is stopped anyway");
+    };
+    return;
 }
 
 # _lazySkipStart($class, $client, $opts) -> 1 | 0. Read inside startHelper: do not start a
@@ -1481,6 +1633,10 @@ sub _processPendingSwitches {
             "Switching Soloist daemon for $mac to "
             . ($pendingBinarySwitch{$mac}{version} // '?') . " (player idle, D-02)"
         );
+        # 96.1-08 WR-03 (Fable review): an idle lazy owner switched off and paused on a SpotOn title is stopped in LMS
+        # (and its place kept) BEFORE its daemon goes away, like on the other paths - the lazy gate refuses the rebuild
+        # below. The guards of _lazyIdleLmsStop leave every other owner alone.
+        $class->_lazyIdleLmsStop($client, $mac) if $client && $class->_lazyApplies($client);
         $class->stopHelper($mac);
         $class->startHelper($mac);
         # The restart just performed is itself the beginning of continuous
@@ -1591,6 +1747,19 @@ sub init {
                     );
                 }
                 else {
+                    # 96.1-08 RR1-WR-01 (Fable re-review 1): the daemon is taken away right here, so the LMS stop of a
+                    # switched-off paused lazy owner comes first, in the form of the name-change block of startHelper.
+                    # Left to the lazy gate it would run after stopForSync and initHelpers, and a next-track request that
+                    # LMS sends for the lost stream in between is parked on the dead helper: the helper counts as busy,
+                    # the gate is never reached. The guards of _lazyIdleLmsStop keep a switched-on (also a switched-on
+                    # new master), stopped or non-SpotOn owner untouched, and _lazyApplies keeps an owner with Connect
+                    # on (or unpaired) untouched. RR2-WR-01 (Fable re-review 2): this walk also visits the slaves, and
+                    # for a slave _lazyOwner/_lazyApplies resolve to the MASTER, so the stop would land on the master
+                    # (the whole group) while the daemon taken away here is the slave's. A slave's pass is therefore
+                    # skipped; a master whose daemon goes without a stop is still reached by the lazy gate (startHelper).
+                    my $own = $class->_lazyOwner($c);
+                    $class->_lazyIdleLmsStop($c, $clientId)
+                        if $own && $own->id eq $clientId && $class->_lazyApplies($c);
                     $helper->stopForSync();
                 }
             }
@@ -2292,6 +2461,13 @@ sub _streamAlivePoll {
                     . (eval { $helper->exitCode } // '?')
                     . ") - not restarted (lazy, starts again on playback), not counted"
                     . (defined $dropReason ? " (health stop: $dropReason)" : ''));
+                # 96.1-03 (96-05 IN-01, todo in01-lazy-stop-three-places): a switched-off owner paused on a
+                # SpotOn title gets the LMS stop and its resume record here too, like at the idle stop
+                # (_lazyIdleLmsStop; its guards leave a switched-on, stopped or non-SpotOn owner alone).
+                # Without it LMS's own resume after power-on replays the title from zero.
+                if (my $dropClient = eval { Slim::Player::Client::getClient($helper->mac) }) {
+                    $class->_lazyIdleLmsStop($dropClient, $helper->mac);
+                }
                 $class->stopHelper($helper->mac);
             } else {
                 # GH #147 D-05: exponential backoff for non-credential crash
@@ -2433,52 +2609,11 @@ sub _streamAlivePoll {
                             . "s with Spotify Connect off - stopping it (starts again on playback)"
                         );
                         delete $idleSince{$lazyMac};
-                        # 96-01 (CONN-01, GH #203 CR-01, D-04): a SWITCHED-OFF owner is left PAUSED on its
-                        # SpotOn title by LMS. Without a stop here its next play after power-on is LMS's
-                        # own resume, a getNextTrack that demand-starts a daemon and replays the title from
-                        # zero. So: remember {index, pos, url, at} (read BEFORE the stop, the stop resets
-                        # the elapsed time), stop the owner through Slim::Player::Source::playmode and
-                        # only then stop the daemon. NOT the LMS stop command: it reads the play mode
-                        # through playmode, which answers 'stop' for every switched-off player, so nothing
-                        # runs (Commands.pm:718/757, Source.pm:59). A switched-on player, a stopped one and
-                        # one paused on a non-SpotOn title are left alone. One eval: a dying client call
-                        # still reaches stopHelper below.
-                        eval {
-                            # every early `return 1` is "nothing to do", not a failure
-                            my $owner = $class->_lazyOwner($lazyClient) or return 1;
-                            return 1 unless $owner->can('power') && !$owner->power;
-                            return 1 if $owner->isStopped;
-                            my $song = $owner->playingSong or return 1;
-                            my $url  = $song->track->url // '';
-                            return 1 unless $url =~ /^spoton/;
-
-                            my $index = Slim::Player::Source::playingSongIndex($owner);
-                            my $pos   = Slim::Player::Source::songTime($owner);
-                            my $upd   = $owner->can('currentPlaylistUpdateTime') ? $owner->currentPlaylistUpdateTime : undef;
-                            Slim::Player::Source::playmode($owner, 'stop');
-                            # 96 RV-IN-03 (96-05 review): the record is written AFTER the stop, from
-                            # values read before it; a stop that dies leaves the owner paused and
-                            # no record behind. 96 RV-WR-02: only a Browse title can resume (the
-                            # consumer is ProtocolHandler's track|episode branch), a Connect history
-                            # title is stopped all the same (a stopped controller asks for nothing)
-                            # but leaves no record, and clears an older unconsumed one.
-                            if ($owner->can('pluginData')) {
-                                $owner->pluginData(lazyResume =>
-                                    ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$})
-                                        ? { index => $index, pos => $pos, url => $url, upd => $upd, at => time() }
-                                        : 0);
-                            }
-
-                            main::INFOLOG && $log->is_info && $log->info(
-                                "SpotOn Soloist lazy idle stop: LMS stop for $lazyMac index "
-                                . $index . " position " . (defined $pos ? $pos : '?') . "s"
-                            );
-                            1;
-                        } or do {
-                            my $err = $@ || 'unknown error';
-                            chomp $err;
-                            $log->warn("SpotOn Soloist lazy idle stop: LMS stop for $lazyMac failed ($err) - the daemon is stopped anyway");
-                        };
+                        # 96.1-03 (96-05 IN-01, todo in01-lazy-stop-three-places): the LMS stop of a switched-off
+                        # paused owner (96-01 CR-01, D-04) lives in _lazyIdleLmsStop, shared with the lazy drop of a
+                        # dead daemon and the name change the lazy gate refuses (startHelper). It never dies: a dying
+                        # client call still reaches stopHelper below.
+                        $class->_lazyIdleLmsStop($lazyClient, $lazyMac);
                         $class->stopHelper($lazyMac);
                         next;    # no health tick on a helper that was just removed
                     }
@@ -3785,6 +3920,9 @@ sub backendFor {
 sub queuePendingTrackRequest {
     my ($class, $clientId, $uri, $posMs, $opts, $deadlineFor) = @_;
 
+    # 96.1-03 (96-REVIEW IN-01): first, before the shutdown guard - see _lazyResumeWrapCbs.
+    $class->_lazyResumeWrapCbs($clientId, $uri, $opts);
+
     # Phase 82 Plan 50 (WR-04, 82-REVIEW.md Zeile 50-91): reject a
     # reentrant/late call SOFORT while a full shutdown() is in progress (or
     # has not yet been resumed via initHelpers()), before any Fall-5
@@ -3957,6 +4095,12 @@ sub startHelper {
                     main::INFOLOG && $log->is_info && $log->info(
                         "Soloist name changed for $clientId (was '" . ($helper->name || '') . "', now '$expectedName') - restarting daemon"
                     );
+                    # 96.1-03 (96-05 IN-01, todo in01-lazy-stop-three-places): a lazy owner switched off and paused on a
+                    # SpotOn title is stopped in LMS first (and its place kept), because the lazy gate below refuses
+                    # this daemon's rebuild - the stop is the daemon going away for good, like at the idle stop.
+                    # _lazyIdleLmsStop's own guards leave a switched-on, stopped or non-SpotOn owner alone; an eager
+                    # player never gets here (_lazyApplies).
+                    $class->_lazyIdleLmsStop($client, $clientId) if $class->_lazyApplies($client);
                     $class->stopHelper($clientId);
                     $helper = undef;
                 }
@@ -3975,6 +4119,13 @@ sub startHelper {
             main::DEBUGLOG && $log->is_debug && $log->debug(
                 "Soloist daemon for $clientId not started - lazy (Connect off, paired, idle)"
             );
+            # 96.1-08 WR-03 (Fable review): the choke point for a daemon of an idle lazy owner that went away without
+            # an earlier LMS stop: a crashed helper that a staggered start or the watchdog reaches before the 5 s poll.
+            # There the LMS stop can only follow the daemon's end (CR-01 order impossible: the process died on its own);
+            # it still comes before the stopHelper below and does not depend on a registered helper. The sync rename
+            # and the binary switch have stopped the owner earlier (RR1-WR-01); its guards make this call a no-op for a
+            # switched-on, stopped or non-SpotOn owner, and for an owner an earlier caller already stopped.
+            $class->_lazyIdleLmsStop($client, $clientId);
             $class->stopHelper($clientId) if $helperInstances{$clientId};
             return;
         }

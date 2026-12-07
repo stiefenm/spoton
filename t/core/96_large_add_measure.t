@@ -17,12 +17,16 @@
 #   MT-9  resolve: name_not_found, ambiguous, count_mismatch, unanswered, unreachable
 #   MT-10 the stale-id sample: the id names something else at the re-read -> SETUP_ERROR, no add
 #   MT-11 saved source: playlistcontrol cmd:add / cmd:load with playlist_id, exact name only
-#   MT-12 --deny-host refuses before any request
+#   MT-12 --deny-host refuses before any request; MT-12b..e (96.1-06): run needs a deny host or
+#         --allow-clear, the deny check compares numeric IPv4 and IPv6 addresses
 #   MT-13 cleanup read-back: a title that LMS kept is CLEANUP=failed, never "done"
 #   MT-14 analyze: the longest wait over every poll leg (ss, tracks, status) sent at or after the
 #         command, with its leg, plus the serverstatus-only figure (F-01, plan 96-10)
 #   MT-15 order-check: a warm cell needs a SpotOn fetch since the last cold preparation (F-02,
 #         plan 96-10): the run order is refused offline, before any host is touched
+#   MT-16 a poll that timed out or was cut off in flight is censored: INCOMPLETE reason=poll_timeout
+#         with a lower bound, never a measured ~30 s wait (96-REVIEW WR-01, plan 96.1-01); the raw
+#         per-leg figures on the RESULT line
 #
 # Blackbox like t/core/47_instrument_probe.t: every cell calls the real script through exec() in
 # LIST form and checks exit code plus stdout. Fully offline (127.0.0.1 only): no LMS, no Pi, no
@@ -298,7 +302,8 @@ sub std_menus {
 sub menu_args {
     my ($port, %a) = @_;
     return ('--lms-url', "http://127.0.0.1:$port/jsonrpc.js", '--player', $MAC,
-        '--path-name', 'My Library', '--path-name', 'Playlists', '--name', ($a{name} // 'Big Mix'), '--count', ($a{count} // 3500));
+        '--path-name', 'My Library', '--path-name', 'Playlists', '--name', ($a{name} // 'Big Mix'), '--count', ($a{count} // 3500),
+        '--allow-clear');    # run refuses without a deny host or this flag (96.1-06, IN-04); resolve ignores it
 }
 
 sub start_fake_lms {
@@ -310,6 +315,7 @@ sub start_fake_lms {
     my $pid  = fork();
     die "start_fake_lms: fork failed: $!" unless defined $pid;
     if ($pid == 0) {
+        $SIG{PIPE} = 'IGNORE';    # a poller that gave up has closed its socket under a late reply
         my %st = (t_add => undef, played => 0, blocked => 0, cleared => 0, clears => 0);
         my (%listings, %nodereads);
         my $count = sub {
@@ -604,7 +610,7 @@ sub stop_fake {
         my ($pid, $port) = start_fake_lms(capture => $cap, target => 40, grow_s => 0.4, block_s => 0.1, audio_after_s => 0.2, saved => \@saved);
         my ($exit, $out, $err) = run_tool('run', '--lms-url', "http://127.0.0.1:$port/jsonrpc.js", '--player', $MAC,
             '--case', "mt11-$op", '--op', $op, '--source', 'saved', '--name', 'Big Mix', '--count', 3500,
-            '--expect', 40, '--out', "$dir/run-$op", '--baseline-s', 0.5, '--tail-s', 0.5, '--max-s', 10);
+            '--expect', 40, '--out', "$dir/run-$op", '--baseline-s', 0.5, '--tail-s', 0.5, '--max-s', 10, '--allow-clear');
         is($exit, 0, "96 MT-11: saved source, op $op, exits 0 (a partial name match is not a second playlist)") or diag("stdout:\n$out\nstderr:\n$err");
         my $want = $op eq 'play' ? 'cmd:load' : 'cmd:add';
         like(slurp($cap), qr/"playlistcontrol","\Q$want\E","playlist_id:101"/, "96 MT-11: op $op sends playlistcontrol $want with playlist_id");
@@ -658,6 +664,54 @@ sub stop_fake {
 }
 
 # ============================================================
+# 96 MT-12b..e (96.1-06, review IN-04): run stops and clears a player, so it needs a named deny host
+# or --allow-clear; the deny check compares numeric addresses of both families
+# ============================================================
+{
+    my $dir = tempdir(CLEANUP => 1);
+    my $cap = "$dir/capture-guard.txt";
+    my ($pid, $port) = start_fake_lms(capture => $cap, target => 40, grow_s => 0.4, block_s => 0.1, audio_after_s => 0.2, std_menus());
+    my @run = ('--case', 'mt12b', '--op', 'add', '--source', 'spoton', '--expect', 40,
+        '--baseline-s', 0.5, '--tail-s', 0.5, '--max-s', 10);
+
+    # b: neither --deny-host nor --allow-clear -> exit 2 before any request
+    my @noflag = grep { $_ ne '--allow-clear' } menu_args($port);
+    my ($exitb, $outb, $errb) = run_tool('run', @noflag, @run, '--out', "$dir/run-b");
+    is($exitb, 2, '96 MT-12b: run with neither --deny-host nor --allow-clear exits 2');
+    like($errb, qr/--deny-host/, '96 MT-12b: stderr names --deny-host');
+    like($errb, qr/--allow-clear/, '96 MT-12b: stderr names --allow-clear');
+    ok(!-e $cap || !-s $cap, '96 MT-12b: no request reached the fake') or diag(slurp($cap));
+
+    # c: --allow-clear and no deny runs as before
+    my ($exitc, $outc, $errc) = run_tool('run', menu_args($port), @run, '--out', "$dir/run-c");
+    is($exitc, 0, '96 MT-12c: run with --allow-clear and no deny host exits 0') or diag("stdout:\n$outc\nstderr:\n$errc");
+    my (undef, $nres) = result_of($outc);
+    is($nres, 1, '96 MT-12c: one RESULT line');
+    stop_fake($pid);
+
+    # d, e: an IPv6 host against deny entries written another way; the fake listens on IPv4 only, so
+    # code that lets the url through fails to connect and exits with something other than 2.
+    my $cap6 = "$dir/capture-guard6.txt";
+    my ($pid6, $port6) = start_fake_lms(capture => $cap6, target => 40, grow_s => 0.4, block_s => 0.1, audio_after_s => 0.2, std_menus());
+    my @url6 = ('--lms-url', "http://[::1]:$port6/jsonrpc.js", '--player', $MAC,
+        '--path-name', 'My Library', '--path-name', 'Playlists', '--name', 'Big Mix', '--count', 3500);
+    my ($exitd, undef, $errd) = run_tool('run', @url6, @run, '--out', "$dir/run-d", '--deny-host', '0:0:0:0:0:0:0:1');
+    is($exitd, 2, '96 MT-12d: --lms-url [::1] with --deny-host 0:0:0:0:0:0:0:1 (the same address, written long) -> exit 2');
+    like($errd, qr/denied/i, '96 MT-12d: stderr names the refusal');
+    SKIP: {
+        require Socket;
+        my ($gerr, @res) = Socket::getaddrinfo('ip6-localhost', undef, { socktype => Socket::SOCK_STREAM() });
+        my @num = $gerr ? () : map { my ($e, $h) = Socket::getnameinfo($_->{addr}, Socket::NI_NUMERICHOST(), Socket::NIx_NOSERV()); $e ? () : $h } @res;
+        skip('ip6-localhost does not resolve to ::1 only on this machine', 2) unless @num && !grep { $_ ne '::1' } @num;
+        my ($exite, undef, $erre) = run_tool('run', @url6, @run, '--out', "$dir/run-e", '--deny-host', 'ip6-localhost');
+        is($exite, 2, '96 MT-12e: --lms-url [::1] with --deny-host ip6-localhost (a name that resolves only to ::1) -> exit 2');
+        like($erre, qr/denied/i, '96 MT-12e: stderr names the refusal');
+    }
+    ok(!-e $cap6 || !-s $cap6, '96 MT-12d/e: no request reached the fake') or diag(slurp($cap6));
+    stop_fake($pid6);
+}
+
+# ============================================================
 # 96 MT-13: the cleanup read-back
 # ============================================================
 {
@@ -700,7 +754,7 @@ sub stop_fake {
     is($r->{longest_wait_ss_ms}, 4, '96 MT-14: longest_wait_ss_ms keeps the serverstatus-only figure');
     is($r->{total_ms}, 510, '96 MT-14: total_ms is computed as before');
     is($r->{first_audio_ms}, 15000, '96 MT-14: first_audio_ms is computed as before');
-    like($out, qr/ cmd_answer_ms=\d+ longest_wait_leg=status longest_wait_ss_ms=4$/m, '96 MT-14: the two new fields follow cmd_answer_ms');
+    like($out, qr/ cmd_answer_ms=\d+ longest_wait_leg=status longest_wait_ss_ms=4/m, '96 MT-14: the two new fields follow cmd_answer_ms');
 
     # add: a slow tracks sample
     @rows = ss_grid(0, 5.0);
@@ -785,6 +839,254 @@ sub stop_fake {
     ($exit, $out, $err) = run_tool('order-check');
     is($exit, 2, '96 MT-15: no label -> exit 2');
     like($err, qr/order-check/, '96 MT-15: the usage names order-check');
+}
+
+# ============================================================
+# 96 MT-16a: a timed-out serverstatus poll censors the run (96-REVIEW WR-01)
+# ============================================================
+{
+    # canned play run: the count is reached at +0.5 s, first audio at +1.0 s, command answered
+    my $play_run = sub {
+        my (@extra) = @_;
+        my @rows = ss_grid(0, 5.0, '3.00' => 1);
+        push @rows, tracks_row(0.5, 2500), status_row(1.0, 'play', 0), @extra;
+        return mkrun(op => 'play', rows => \@rows, cmd => [ $T0, $T0 + 0.05, 1 ]);
+    };
+
+    # a serverstatus poll sent 3 s after the command that waited the full 30 s and got no answer
+    my ($exit, $r, $n, $out) = analyze_dir($play_run->([ $T0 + 3, $T0 + 33, 'ss', 0, '-', 'timeout' ]));
+    is($exit, 1, '96 MT-16a: a timed-out ss poll in the command window -> exit 1');
+    is($n, 1, '96 MT-16a: exactly one RESULT line');
+    is($r->{verdict}, 'INCOMPLETE', '96 MT-16a: verdict INCOMPLETE, not MEASURED');
+    is($r->{reason}, 'poll_timeout', '96 MT-16a: reason poll_timeout');
+    is($r->{longest_wait_ms}, 'none', '96 MT-16a: no measured wait (longest_wait_ms=none)');
+    is($r->{longest_wait_floor_ms}, 30000, '96 MT-16a: the censored wait is the lower bound longest_wait_floor_ms=30000');
+    is($r->{censored_leg}, 'ss', '96 MT-16a: censored_leg names the serverstatus leg');
+
+    # control: the same run without that row stays MEASURED and carries no bound
+    ($exit, $r, $n, $out) = analyze_dir($play_run->());
+    is($exit, 0, '96 MT-16a: the same run without the timed-out row -> exit 0');
+    is($r->{verdict}, 'MEASURED', '96 MT-16a: control stays MEASURED');
+    is($r->{longest_wait_floor_ms}, 'none', '96 MT-16a: control, longest_wait_floor_ms=none');
+    is($r->{censored_leg}, 'none', '96 MT-16a: control, censored_leg=none');
+}
+
+# canned play run for MT-16b..g: count reached at +0.5 s, first audio at +1.0 s, command answered.
+# %a: op (default play), skip (serverstatus grid offsets to leave out), header (extra header.txt lines).
+sub mt16_run {
+    my ($extra, %a) = @_;
+    my @rows = ss_grid(0, 5.0, %{ $a{skip} || { '3.00' => 1 } });
+    push @rows, tracks_row(0.5, 2500);
+    push @rows, status_row(1.0, 'play', 0) if ($a{op} // 'play') eq 'play';
+    push @rows, @{ $extra || [] };
+    my $d = mkrun(op => $a{op} // 'play', rows => \@rows, cmd => [ $T0, $T0 + 0.05, 1 ]);
+    if (defined $a{header}) {
+        open my $h, '>>', "$d/header.txt" or die $!;
+        print $h $a{header};
+        close $h;
+    }
+    return $d;
+}
+
+# ============================================================
+# 96 MT-16b: the timed-out poll on the tracks leg and on the status leg
+# ============================================================
+{
+    for my $leg ('tracks', 'status') {
+        my ($exit, $r, $n) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 33, $leg, 0, 'NA', 'timeout' ] ]));
+        is($exit, 1, "96 MT-16b: a timed-out $leg poll -> exit 1");
+        is($r->{reason}, 'poll_timeout', "96 MT-16b: $leg leg, reason poll_timeout");
+        is($r->{censored_leg}, $leg, "96 MT-16b: censored_leg names the $leg leg");
+        is($r->{longest_wait_floor_ms}, 30000, "96 MT-16b: $leg leg, the lower bound is 30000");
+        is($r->{longest_wait_ms}, 'none', "96 MT-16b: $leg leg, no measured wait");
+    }
+    # add op: the timed-out tracks poll censors an add run the same way
+    my ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 33, 'tracks', 0, 'NA', 'timeout' ] ], op => 'add'));
+    is($exit, 1, '96 MT-16b: add run, a timed-out tracks poll -> exit 1');
+    is($r->{reason}, 'poll_timeout', '96 MT-16b: add run, reason poll_timeout');
+    # a timeout row sent BEFORE the command is outside the window and does not censor
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 - 40, $T0 - 10, 'ss', 0, '-', 'timeout' ] ]));
+    is($exit, 0, '96 MT-16b: a timed-out poll sent before the command does not censor');
+    is($r->{verdict}, 'MEASURED', '96 MT-16b: and the run stays MEASURED');
+    # the larger of two censored waits is the bound, with its leg
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 2, $T0 + 32, 'ss', 0, '-', 'timeout' ], [ $T0 + 3, $T0 + 36, 'tracks', 0, 'NA', 'timeout' ] ]));
+    is($r->{longest_wait_floor_ms}, 33000, '96 MT-16b: two censored rows: the larger wait is the bound');
+    is($r->{censored_leg}, 'tracks', '96 MT-16b: and its leg is reported');
+}
+
+# ============================================================
+# 96 MT-16c: no over-censoring of answered or fast rows
+# ============================================================
+{
+    my ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 28, 'ss', 1, '-', '-' ] ]));
+    is($exit, 0, '96 MT-16c: an answered 25 s serverstatus wait -> exit 0');
+    is($r->{verdict}, 'MEASURED', '96 MT-16c: stays MEASURED');
+    is($r->{longest_wait_ms}, 25000, '96 MT-16c: longest_wait_ms 25000, a measured figure');
+    is($r->{longest_wait_floor_ms}, 'none', '96 MT-16c: no lower bound');
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 3.2, 'ss', 0, '-', '-' ] ]));
+    is($exit, 0, '96 MT-16c: a fast ok=0 reply of 0.2 s without the timeout marker -> exit 0');
+    is($r->{verdict}, 'MEASURED', '96 MT-16c: it is not censored');
+    is($r->{censored_leg}, 'none', '96 MT-16c: censored_leg none');
+}
+
+# ============================================================
+# 96 MT-16d: an aborted in-flight row censors only as a material lower bound
+# ============================================================
+{
+    my $ab = sub { my ($o, $wait) = @_; return [ $T0 + $o, $T0 + $o + $wait, 'ss', 0, 'NA', 'aborted' ]; };
+    my $done = sub { my ($o, $wait) = @_; return [ $T0 + $o, $T0 + $o + $wait, 'ss', 1, '-', '-' ]; };
+
+    my ($exit, $r) = analyze_dir(mt16_run([ $done->(1.5, 3.0), $ab->(6.0, 9.0) ]));
+    is($exit, 1, '96 MT-16d: an aborted 9 s row over a longest completed 3 s -> exit 1');
+    is($r->{reason}, 'poll_timeout', '96 MT-16d: reason poll_timeout');
+    is($r->{longest_wait_floor_ms}, 9000, '96 MT-16d: the bound is the aborted wait, 9000');
+    is($r->{censored_leg}, 'ss', '96 MT-16d: and its leg ss');
+
+    ($exit, $r) = analyze_dir(mt16_run([ $done->(1.5, 3.0), $ab->(6.0, 2.5) ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16d: an aborted row shorter than the longest completed wait does not censor');
+    is($r->{longest_wait_ms}, 3000, '96 MT-16d: longest_wait_ms stays the completed 3000');
+
+    ($exit, $r) = analyze_dir(mt16_run([ $done->(1.5, 12.0), $ab->(14.0, 12.005) ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16d: completed 12000, aborted 12005 (a few ms over, above the floor): MEASURED');
+    is($r->{longest_wait_ms}, 12000, '96 MT-16d: longest_wait_ms 12000, the aborted row is not a measured wait');
+
+    ($exit, $r) = analyze_dir(mt16_run([ $done->(1.5, 0.4), $ab->(2.0, 0.405) ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16d: completed 400, aborted 405 (a few ms over, below the floor): MEASURED');
+    is($r->{longest_wait_ms}, 400, '96 MT-16d: longest_wait_ms 400');
+
+    ($exit, $r) = analyze_dir(mt16_run([ $done->(1.5, 3.0), $ab->(6.0, 3.4) ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16d: aborted 3400 over completed 3000 is under the margin of 500: MEASURED');
+    ($exit, $r) = analyze_dir(mt16_run([ $done->(1.5, 3.0), $ab->(6.0, 3.6) ]));
+    is($r->{reason}, 'poll_timeout', '96 MT-16d: aborted 3600 over completed 3000 is over the margin of 500: censored');
+    is($r->{longest_wait_floor_ms}, 3600, '96 MT-16d: the bound is 3600');
+
+    ($exit, $r) = analyze_dir(mt16_run([ $ab->(6.0, 1.9) ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16d: an aborted 1900 row is under the floor of 2000: MEASURED');
+    ($exit, $r) = analyze_dir(mt16_run([ $ab->(6.0, 2.1) ]));
+    is($r->{reason}, 'poll_timeout', '96 MT-16d: an aborted 2100 row is over the floor and over the margin: censored');
+
+    # an aborted row sent before the command is outside the window
+    ($exit, $r) = analyze_dir(mt16_run([ $ab->(-20.0, 15.0) ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16d: an aborted row before the command does not censor');
+    # an aborted row is no serverstatus sample and no final count
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 5.5, $T0 + 5.6, 'tracks', 0, 'NA', 'aborted' ] ]));
+    is($r->{final_count}, 2500, '96 MT-16d: an aborted tracks row does not replace the last real count');
+}
+
+# ============================================================
+# 96 MT-16e: the poll timeout in the header and on the command line
+# ============================================================
+{
+    my ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 4.9, 'ss', 0, '-', '-' ] ], header => "poll_timeout_ms=2000\n"));
+    is($exit, 1, '96 MT-16e: header poll_timeout_ms=2000, an ok=0 row of 1.9 s without marker -> exit 1');
+    is($r->{reason}, 'poll_timeout', '96 MT-16e: it is censored');
+    is($r->{longest_wait_floor_ms}, 1900, '96 MT-16e: the bound is 1900');
+
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 32.6, 'ss', 0, '-', '-' ] ]));
+    is($r->{reason}, 'poll_timeout', '96 MT-16e: no header field (old run directory), an ok=0 row of 29.6 s is censored');
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 23, 'ss', 0, '-', '-' ] ]));
+    is($r->{verdict}, 'MEASURED', '96 MT-16e: no header field, an ok=0 row of 20 s is not censored');
+    is($r->{longest_wait_ms}, 20000, '96 MT-16e: its wait is a measured 20000');
+
+    my $dir = tempdir(CLEANUP => 1);
+    my $cap = "$dir/capture.txt";
+    my ($pid, $port) = start_fake_lms(capture => $cap, target => 2500, grow_s => 2.0, block_s => 0, audio_after_s => 1.0, std_menus());
+    for my $bad (0, 601) {
+        my ($ex, $out, $err) = run_tool('run', menu_args($port), '--case', "mt16e-$bad", '--op', 'add', '--source', 'spoton',
+            '--expect', 2500, '--out', "$dir/run-$bad", '--poll-timeout-s', $bad);
+        is($ex, 2, "96 MT-16e: --poll-timeout-s $bad -> exit 2");
+        like($err, qr/usage/i, "96 MT-16e: --poll-timeout-s $bad -> usage on stderr");
+    }
+    ok(!-s $cap, '96 MT-16e: no request was sent for a refused option value');
+    stop_fake($pid);
+}
+
+# ============================================================
+# 96 MT-16f: live runs against the fake LMS: the timeout marker and the aborted in-flight row
+# ============================================================
+{
+    my $dir = tempdir(CLEANUP => 1);
+
+    # the fake holds one serverstatus reply for 1.5 s, the poller gives up after 1 s
+    my ($pid, $port) = start_fake_lms(target => 2500, grow_s => 2.0, block_s => 1.5, audio_after_s => 1.0, std_menus());
+    my $t0 = time();
+    my ($exit, $stdout, $stderr) = run_tool(
+        'run', menu_args($port),
+        '--case', 'mt16f-timeout', '--op', 'add', '--source', 'spoton', '--expect', 2500,
+        '--out', "$dir/run-timeout", '--interval-ms', 250, '--baseline-s', 1, '--tail-s', 1, '--max-s', 20,
+        '--poll-timeout-s', 1,
+    );
+    my $wall = time() - $t0;
+    note(sprintf('96 MT-16f: timeout run wall time %.1f s', $wall));
+    my ($r, $n) = result_of($stdout);
+    is($exit, 1, '96 MT-16f: a live run with a timed-out poll exits 1') or diag("stdout:\n$stdout\nstderr:\n$stderr");
+    is($n, 1, '96 MT-16f: exactly one RESULT line');
+    is($r->{reason}, 'poll_timeout', '96 MT-16f: reason poll_timeout');
+    is($r->{censored_leg}, 'ss', '96 MT-16f: the blocked leg is serverstatus');
+    cmp_ok($r->{longest_wait_floor_ms} =~ /^\d+$/ ? $r->{longest_wait_floor_ms} : 0, '>=', 900, '96 MT-16f: the bound is about the poll timeout');
+    is($r->{longest_wait_ms}, 'none', '96 MT-16f: no measured wait');
+    like(slurp("$dir/run-timeout/samples.tsv"), qr/\ttimeout$/m, '96 MT-16f: samples.tsv holds a timeout row');
+    like(slurp("$dir/run-timeout/header.txt"), qr/^poll_timeout_ms=1000$/m, '96 MT-16f: header holds poll_timeout_ms');
+    cmp_ok($wall, '<', 20, '96 MT-16f: the run ends inside --max-s 20');
+    stop_fake($pid);
+
+    # the fake holds a serverstatus reply for 6 s; --max-s 4 cuts the run with that poll still in flight
+    ($pid, $port) = start_fake_lms(target => 2500, grow_s => 2.0, block_s => 6, audio_after_s => 1.0, std_menus());
+    $t0 = time();
+    ($exit, $stdout, $stderr) = run_tool(
+        'run', menu_args($port),
+        '--case', 'mt16f-abort', '--op', 'add', '--source', 'spoton', '--expect', 2500,
+        '--out', "$dir/run-abort", '--interval-ms', 250, '--baseline-s', 1, '--tail-s', 1, '--max-s', 4,
+    );
+    $wall = time() - $t0;
+    note(sprintf('96 MT-16f: abort run wall time %.1f s', $wall));
+    ($r, $n) = result_of($stdout);
+    is($exit, 1, '96 MT-16f: a run cut with a poll in flight exits 1') or diag("stdout:\n$stdout\nstderr:\n$stderr");
+    my @ab = grep { /\taborted$/ } split /\n/, slurp("$dir/run-abort/samples.tsv");
+    is(scalar @ab, 1, '96 MT-16f: samples.tsv holds exactly one aborted row');
+    is($r->{reason}, 'poll_timeout', '96 MT-16f: the cut poll censors the run');
+    is($r->{censored_leg}, 'ss', '96 MT-16f: the in-flight leg is serverstatus');
+    cmp_ok($r->{longest_wait_floor_ms} =~ /^\d+$/ ? $r->{longest_wait_floor_ms} : 0, '>=', 3000, '96 MT-16f: the lower bound is at least the 3 s the poll had waited');
+    is($r->{longest_wait_ms}, 'none', '96 MT-16f: no measured wait');
+    stop_fake($pid);
+}
+
+# ============================================================
+# 96 MT-16g: the raw per-leg figures on the RESULT line
+# ============================================================
+{
+    my $slow = sub { my ($o, $kind, $wait, @rest) = @_; return [ $T0 + $o, $T0 + $o + $wait, $kind, 1, @rest ]; };
+
+    # the MT-14 play fixture: status 12 s at +3 s, tracks 10 ms
+    my @rows = ss_grid(0, 5.0);
+    push @rows, tracks_row(0.5, 2500), $slow->(3.0, 'status', 12.0, 'play', 0);
+    my ($exit, $r, $n, $out) = analyze_dir(mkrun(op => 'play', rows => \@rows, cmd => [ $T0, $T0 + 0.05, 1 ]));
+    is($r->{longest_wait_tracks_ms}, 10, '96 MT-16g: longest_wait_tracks_ms is the tracks-only maximum');
+    is($r->{longest_wait_status_ms}, 12000, '96 MT-16g: longest_wait_status_ms is the status-only maximum');
+    is($r->{longest_wait_ss_ms}, 4, '96 MT-16g: longest_wait_ss_ms is unchanged');
+    is($r->{block_end_ms}, 15000, '96 MT-16g: block_end_ms = longest_wait_at_ms + longest_wait_ms = 3000 + 12000');
+    like($out, qr/ longest_wait_ss_ms=4 longest_wait_floor_ms=none censored_leg=none longest_wait_tracks_ms=10 longest_wait_status_ms=12000 block_end_ms=15000$/m,
+        '96 MT-16g: the fields are appended in order after longest_wait_ss_ms');
+
+    # add: no status leg
+    @rows = ss_grid(0, 5.0);
+    push @rows, $slow->(1.0, 'tracks', 8.0, 2500);
+    ($exit, $r) = analyze_dir(mkrun(op => 'add', rows => \@rows, cmd => [ $T0, $T0 + 0.05, 1 ]));
+    is($r->{longest_wait_tracks_ms}, 8000, '96 MT-16g: add run, longest_wait_tracks_ms 8000');
+    is($r->{longest_wait_status_ms}, 'none', '96 MT-16g: add run, longest_wait_status_ms=none');
+    is($r->{block_end_ms}, 9000, '96 MT-16g: add run, block_end_ms 1000 + 8000');
+
+    # INCOMPLETE runs: all three none (count short, and a censored run)
+    @rows = ss_grid(0, 3.0);
+    push @rows, tracks_row(0.5, 100), $slow->(1.0, 'status', 5.0, 'stop', 0);
+    ($exit, $r) = analyze_dir(mkrun(op => 'play', rows => \@rows, cmd => [ $T0, $T0 + 0.05, 1 ]));
+    is($r->{longest_wait_tracks_ms}, 'none', '96 MT-16g: count_short -> longest_wait_tracks_ms=none');
+    is($r->{longest_wait_status_ms}, 'none', '96 MT-16g: count_short -> longest_wait_status_ms=none');
+    is($r->{block_end_ms}, 'none', '96 MT-16g: count_short -> block_end_ms=none');
+    ($exit, $r) = analyze_dir(mt16_run([ [ $T0 + 3, $T0 + 33, 'ss', 0, '-', 'timeout' ] ]));
+    is($r->{longest_wait_tracks_ms}, 'none', '96 MT-16g: poll_timeout -> longest_wait_tracks_ms=none');
+    is($r->{longest_wait_status_ms}, 'none', '96 MT-16g: poll_timeout -> longest_wait_status_ms=none');
+    is($r->{block_end_ms}, 'none', '96 MT-16g: poll_timeout -> block_end_ms=none');
 }
 
 done_testing();

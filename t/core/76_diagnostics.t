@@ -61,6 +61,14 @@ my $R = \&Plugins::SpotOn::Diagnostics::redact;
        '79-72 T2 LAN IPv4: dotted version strings are not addresses');
 }
 
+# 96.2-02: the shim's client-request trace names the player's LAN address (peer=); a report must carry LAN-N. A pin: the
+# redactor already treats it as any LAN IPv4, this fixes the line shape so a change to the trace cannot slip past it.
+{
+    is($R->("[fakepulse 10:31:14.651] client-request: method=GET target=/stream?uri=spotify:track:4JOyMhad5dD81uGYLGgKrS&g=3 peer=192.168.4.7 verdict=dup reason=same_peer_same_target age_ms=57 old_alive=1", {}),
+       "[fakepulse 10:31:14.651] client-request: method=GET target=/stream?uri=spotify:track:4JOyMhad5dD81uGYLGgKrS&g=3 peer=LAN-1 verdict=dup reason=same_peer_same_target age_ms=57 old_alive=1",
+       '96.2-02 LAN IPv4: the peer= address of a client-request trace line becomes LAN-N');
+}
+
 # --- Test 4: LAN IPv6 ----------------------------------------------------------------------------------
 {
     is($R->("fe80::1a2b:3c4d:5e6f:7a8b%eth0 and fd12:3456::1 and 2001:db8::1", {}),

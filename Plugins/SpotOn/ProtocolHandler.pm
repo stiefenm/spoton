@@ -1160,7 +1160,8 @@ sub explodePlaylist {
             my $inCall = 1;    # true while getPlaylistItems has not returned: the page was answered synchronously
             Plugins::SpotOn::API::SpClient->getPlaylistItems($accountId, $playlistId, {
                 offset => $offset,
-                limit  => Plugins::SpotOn::API::SpClient->pageLimit('playlist_items'),
+                # 96.1-04 (D-08): pages of trackBatchSize, the same size as the playlist and Liked Songs play-all
+                limit  => Plugins::SpotOn::API::SpClient->trackBatchSize,
             }, sub {
                 my ($data, $err) = @_;
                 my $answeredSynchronously = $inCall;

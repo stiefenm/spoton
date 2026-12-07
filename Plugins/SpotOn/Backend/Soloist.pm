@@ -953,7 +953,18 @@ sub streamUrl {
             return undef;
         }
         my $host   = Slim::Utils::Network::serverAddr();
-        my $ds_url = "http://$host:" . $helper->_streamPort . "/stream";
+        # 96.2-03 WR-01 (GH #245): the same per-start g=<gen> decoration as
+        # Browse. The shim treats a second GET for the byte-equal request
+        # target from the same peer within 3 s as a repeat of the running
+        # request; without g= every Connect start had the same target, so a
+        # real restart (skip, seek) from a player that keeps its old socket
+        # open was served as a repeat and skipped the takeover.
+        my $gen = do {
+            require Plugins::SpotOn::Soloist::Control;
+            my $c = Plugins::SpotOn::Soloist::Control->for_client($client);
+            $c ? $c->nextStreamGeneration : 0;
+        };
+        my $ds_url = "http://$host:" . $helper->_streamPort . "/stream?g=$gen";
         $log->warn("[DIAG] canDirectStream: unified connect url=$ds_url") if $prefs->get('diagnosticMode');
         main::INFOLOG && $log->is_info && $log->info(
             "canDirectStream: $ds_url"

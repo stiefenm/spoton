@@ -114,6 +114,20 @@ The **Diagnostic Mode** checkbox is not needed for the download. It only turns o
 
 Then the report cannot be downloaded from the page. Use the LMS server log instead: **LMS Settings > Advanced > Logging**, open **server.log**, or call `http://<lms>:9000/server.log?lines=1000` (or `?zip=1` for a compressed copy). Paste the lines around the failure into the issue, including the lines that do not mention SpotOn.
 
+## FAQ: very large playlists
+
+**Only the first part of a very large playlist plays. Where is the rest?**
+
+LMS only queues as many titles as its setting **Maximum Playlist Length** allows (LMS Settings > Advanced > Performance) and drops the rest, with a brief message.
+
+**How do I play more titles?**
+
+On the same page, raise **Maximum Playlist Length** and set **Database Memory Config** to High or Maximum (the LMS high-memory option, `dbhighmem`; it needs an LMS restart). Without it LMS keeps details of at most 500 streamed titles in memory, whatever the limit says.
+
+**Why does such a playlist take longer to start?**
+
+LMS adds the titles one by one, which takes a few seconds longer per 1000 titles (about 3 to 4 seconds per 1000 titles on a Raspberry Pi 3B+).
+
 ## Known Issues
 
 ### Plugin update fails: "digest does not match" right after a release

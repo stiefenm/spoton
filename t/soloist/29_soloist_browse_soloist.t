@@ -780,9 +780,10 @@ our $protocol_src_84_08 = do {
     my $client = MockClient->new(synced => 0);
 
     local $Plugins::SpotOn::Unified::DaemonManager::RESOLVED = 'pcm';
+    # 96.2-03 WR-01 (GH #245): the Connect direct URL carries g=<gen> per start, like Browse
     like($pkg->canDirectStream($client, 'spoton://connect-1234567890'),
-        qr{^http://127\.0\.0\.1:39755/stream$},
-        "soloist connect: resolved 'pcm' keeps the direct /stream URL (D-06)");
+        qr{^http://127\.0\.0\.1:39755/stream\?g=\d+$},
+        "soloist connect: resolved 'pcm' keeps the direct /stream URL, decorated with g=<gen> (D-06, 96.2-03 WR-01)");
 
     $Plugins::SpotOn::Unified::DaemonManager::RESOLVED = 'flac';
     is($pkg->canDirectStream($client, 'spoton://connect-1234567890'), 0,
