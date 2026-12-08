@@ -7090,4 +7090,48 @@ subtest 'extract-run-95-1-budget' => sub {
     unlike($sl{$_}, qr/ lead=/, "95.1 X: the '$_' state line holds no field `lead=` (an outcome line is told from it by that field)") for qw(on back gone);
 };
 
+# 96.3-02 (GH #247): Connect.pm _onLmsPlay writes one INFO line when it forwards the LMS play that follows a seek while the
+# session is paused (`... - forwarding play to daemon (GH #247, <player id>)`) and one DEBUG line when it does not
+# (`... - not forwarded: <reason> (<player id>)`), and since review IN-04 a forwarded play writes a second INFO line with the outcome
+# of control(play) (`... - control(play) -> <ok|down> (<player id>)`, RR1-IN-03: three line forms). Before this category the lines were only counted (rule 4), so the rig verdict
+# of plan 96.3-02 (gate/rules/gh247.json V2) and a reader of the extract could not quote them. The pattern is the constant head
+# `LMS play on paused Connect session` the two lines share; the title carries none of it. The literals are read from Connect.pm
+# (drift guard); the line forms are SYNTHETIC, built from the two format strings of _onLmsPlay.
+subtest 'extract-run-96-3-gh247' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    my $con = _slurp("$project_dir/Plugins/SpotOn/Connect.pm");
+    ok(index($con, 'forwarding play to daemon (GH #247') >= 0, '96.3 X: Connect.pm carries the forwarded literal `forwarding play to daemon (GH #247`');
+    ok(index($con, 'not forwarded: ') >= 0, '96.3 X: Connect.pm carries the not-forwarded literal `not forwarded: `');
+    ok(index($con, 'LMS play on paused Connect session - control(play) -> ') >= 0, '96.3 X: Connect.pm carries the outcome literal `LMS play on paused Connect session - control(play) -> `');
+    ok(index($con, 'LMS play on paused Connect session') >= 0, '96.3 X: and the shared head `LMS play on paused Connect session`');
+    my $where = 'Plugins::SpotOn::Connect::_onLmsPlay (1936)';
+    my %sl = (
+        fwd   => "${pfx}1.0000] $where LMS play on paused Connect session (stream re-opened after a seek while paused, no unpause notification) - forwarding play to daemon (GH #247, $mac)",
+        nfwd  => "${pfx}2.0000] $where LMS play on paused Connect session - not forwarded: no_paused_seek ($mac)",
+        outc  => "${pfx}2.5000] $where LMS play on paused Connect session - control(play) -> ok ($mac)",
+        other => "${pfx}3.0000] Plugins::SpotOn::Soloist::Control::_dispatch (100) Control: dispatch play armed=0 ($mac)",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(
+        server => [ map { $sl{$_} } qw(fwd outc nfwd other) ],
+        daemon => [],
+    );
+    is($exit, 0, '96.3 X: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $hdr = 'server.log: LMS play after a paused seek';
+    my $sec = $p90_section->($stdout, $hdr);
+    ok(index($sec, $sl{fwd}) >= 0,  '96.3 X: the forwarded line is printed in the GH #247 section');
+    ok(index($sec, $sl{nfwd}) >= 0, '96.3 X: the not-forwarded line is printed in the GH #247 section');
+    ok(index($sec, $sl{outc}) >= 0, '96.3 X: the control(play) outcome line is printed in the GH #247 section');
+    ok(index($sec, $sl{other}) < 0, '96.3 X: an ordinary Control line stays out of the category');
+    like($stdout, qr/^--- \Q$hdr\E[^\n]*\(Anzahl: 3 im Fenster/m, '96.3 X: the section counts the three line forms');
+    unlike($hdr, qr/LMS play on paused Connect session|forwarding play|not forwarded/, '96.3 X: the category title carries none of the literals its pattern matches');
+    # the category sits in the server.log block and the last entry stays the 95-15 one
+    my $xr = _slurp($extract_run_script);
+    my ($srv_block) = $xr =~ /my \@SRV_CATS = \((.*?)\n\);/s;
+    my @names = $srv_block =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+    @names = grep { defined } @names;
+    ok((grep { /^server\.log: LMS play after a paused seek/ } @names) == 1, '96.3 X: exactly one @SRV_CATS entry names the paused-seek play');
+    unlike($names[-1], qr/LMS play after a paused seek/, '96.3 X: it is not the last @SRV_CATS entry (the last section is followed by the remainder line)');
+};
+
 done_testing();

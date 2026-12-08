@@ -674,6 +674,16 @@ my @SRV_CATS = (
       pat  => qr/Connect claim: (?:last message wins|kept )|Connect claim released by _onNewSong|D-16: new song without Connect URL/, count => 1 },
     { name => 'server.log: SpotOn LMS pause/stop handling outcome (phase 90.1)',
       pat  => qr/_onPause: control\(/,                                                count => 1 },
+    # 96.3 (GH #247): Connect.pm _onLmsPlay forwards the LMS play that follows a seek while the librespot session is paused as one
+    # /control/play and writes one INFO line for it (`LMS play on paused Connect session (...) - forwarding play to daemon (GH #247,
+    # <player id>)`) and, after the send, a second INFO line with its outcome (`LMS play on paused Connect session - control(play) ->
+    # <ok|down> (<player id>)`, review IN-04, so a forwarded play shows 2 lines in the count); when it does not forward it writes
+    # one DEBUG line with the reason (`LMS play on paused Connect session - not forwarded: <reason> (<player id>)`). Before this entry
+    # the lines were only counted (rule 4), so the gh247 rig verdict (V2) and a reader of the extract could not quote them. The
+    # pattern is the head all three share; the title carries none of its literals (RR1-IN-03: three line forms, not two).
+    # Absence reads "nicht gefunden im Fenster" (a DEBUG line exists only at debug level), never "no play was forwarded".
+    { name => 'server.log: LMS play after a paused seek (Connect.pm _onLmsPlay: forwarded / control(play) outcome / not forwarded; GH #247, phase 96.3)',
+      pat  => qr/LMS play on paused Connect session/,                                 count => 1 },
     { name => 'server.log: Soloist daemon account changes (phase 90.1)',
       pat  => qr/Control: daemon account /,                                           count => 1 },
     # 90.1-07 (FINDING_FOR_RIG of 90.1-05): the DSTM append is LMS's own `playlist addtracks` request line; the provider's log

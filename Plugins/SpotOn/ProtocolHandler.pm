@@ -1398,10 +1398,13 @@ sub getSeekData {
     # connectSeekViaControl; Soloist reports 0 and keeps the restart chain).
     #
     # Known accepted paths that still restart the stream (59-REVIEW R-2/R-3):
-    # - Pause -> seek -> unpause: _JumpPaused stores resumeTime (canSeek=1),
-    #   unpause calls _JumpToTime with restartIfNoSeek=1 which bypasses this
-    #   undef. Harmless: the binary already seeked, and the /stream reconnect
-    #   re-enters the mid-song-connect path where CON-13 adjusts startOffset.
+    # - Pause -> seek -> play: _JumpPaused stores resumeTime (canSeek=1), the
+    #   play calls _JumpToTime with restartIfNoSeek=1 which bypasses this
+    #   undef. Under librespot that restart emits no unpause notification, so
+    #   the daemon was never told to play and LMS sat at 0:00 (GH #247).
+    #   Connect.pm _onLmsPlay now forwards that play (mark connectPausedSeek,
+    #   stamped in _onSeek). The stream restart itself stays, and the CON-13
+    #   startOffset adjustment still applies on the /stream reconnect.
     #   Seek-to-0 while paused IS suppressed via canDoAction('rew').
     # - Seek beyond track duration (CLI only): LMS _Skip fires before
     #   getSeekData. No handler hook exists; accepted as known limitation.

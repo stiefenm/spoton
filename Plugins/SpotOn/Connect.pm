@@ -165,6 +165,9 @@ sub initConnectHandlers {
     # 79-70 BR4-02 (GH #151): a power-on by anyone but SpotOn inside the power-off wait means the player is in use
     # and cancels the wait. Own coderef per the CR-01 rule above.
     Slim::Control::Request::subscribe(\&_onPower, [['power']]);
+    # 96.3 (GH #247): an LMS play after a seek while the session is paused re-opens the stream with no unpause
+    # notification, so _onPause never runs. Own coderef per the CR-01 rule above.
+    Slim::Control::Request::subscribe(\&_onLmsPlay, [['play', 'pause']]);
 
     $initialized = 1;
 }
@@ -498,6 +501,7 @@ sub shutdown {
         Slim::Control::Request::unsubscribe(\&_onLmsClear);
         Slim::Control::Request::unsubscribe(\&_onLmsPlaylistChanged);
         Slim::Control::Request::unsubscribe(\&_onPower);
+        Slim::Control::Request::unsubscribe(\&_onLmsPlay);
 
         # 92-06 (84 review WR-02, closes 79 IN-02/IN-03): a pending hold's _holdCheck timer
         # must not outlive the subscribers - its cap fallback could start a title after
@@ -791,7 +795,13 @@ sub _seekPositionFromRequest {
     my $newvalue = $request->getParam('_newvalue');
     my $position;
     if (defined $newvalue && $newvalue =~ /^[+-]/) {
-        $position = (Slim::Player::Source::songTime($client) || 0) + $newvalue;
+        my $now = Slim::Player::Source::songTime($client) || 0;
+        # 96.3 (WR-01): while PAUSED LMS (_JumpPaused) has already stored old + delta as the resume time and
+        # songTime returns it, so the delta must not be added a second time. isPaused is read when the
+        # notification is DELIVERED (one per idle pass), not when `time` ran: a `time +N` executed while PLAYING and a
+        # pause executed before that delivery reads PAUSED here and forwards the old position without the delta (scripts,
+        # or an app pause landing in the same pass; RR1-IN-01). The same helper serves Soloist connect (RR1-IN-02).
+        $position = $client->isPaused ? $now : $now + $newvalue;
     } elsif (defined $newvalue) {
         $position = $newvalue;
     } else {
@@ -1650,6 +1660,11 @@ sub _onPause {
     }
     $client = $client->master;
 
+    # 96.3 (GH #247): a stop ends the paused seek (LMS's _Stop emits `playlist stop` whenever the player was
+    # PAUSED or playing; path B's own _Stop(..., 'suppressNotification') and _JumpPaused's _pauseStreaming emit
+    # none), so a play from STOPPED after a paused seek stays silent (cell A7).
+    $client->pluginData(connectPausedSeek => 0) if $isStop;   # 96.3 stop clear
+
     # Phase 82 (Befund 3, T-4): a Soloist Browse session (NOT an active
     # Connect session) forwards pause/unpause to the daemon via Control.
     # Checked BEFORE the Connect-claim gate below, same position as the
@@ -1855,11 +1870,13 @@ sub _onPause {
             # sender into Backend::Librespot::control, 84-07.)
             $client->pluginData(connectSessionPaused => 0);
             $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
+            $client->pluginData(connectPausedSeek => 0);      # 96.3: this unpause is the play the mark waits for
         }
         elsif (!$isStop) {
             # GH #219: an LMS pause pauses the Spotify session - remember it now, not only
             # when the daemon stop echo arrives (a Next inside that window must see it).
             $client->pluginData(connectSessionPaused => 1);
+            $client->pluginData(connectPausedSeek => 0);      # 96.3: a new pause starts without a paused seek
         }
     }
 
@@ -1868,6 +1885,76 @@ sub _onPause {
     main::INFOLOG && $log->is_info && $log->info(
         "_onPause: control($verb) -> $outcome for " . ($client->id // '?')
         . ($staleEject ? " (stale stream after session end, GH #159)" : '')
+    );
+}
+
+# _onLmsPlay($request) -- 96.3 (GH #247). Under librespot Connect, Play in LMS after a seek while the
+# session is paused must reach the daemon as one /control/play.
+#   Path A, pause -> play: `_Resume` (StreamingController.pm:1629) leaves PLAYING, then `playlist pause 0`
+#     reaches _onPause, which sends /control/play. Exactly once; this handler must stay silent there.
+#   Path B, pause -> `time N` -> play: _JumpPaused leaves PAUSED with the stream closed; the play is a
+#     resume -> _JumpOrResume -> _JumpToTime(restartIfNoSeek); getSeekData is undef under librespot, so
+#     _Stop(..., 'suppressNotification') + _Stream give BUFFERING and no notification at all. _onPause never
+#     runs, the daemon stays paused and LMS shows 0:00.
+# Delivery order (Request.pm:1873-1878): a command's own notification is queued BEFORE the command runs and
+# its emissions after it, delivery is FIFO, so this handler sees the post-command state and runs before any
+# `playlist pause 0`. Own coderef: LMS keys its listeners by the coderef (CR-01).
+# The mark connectPausedSeek (stamped in _onSeek, cleared by _onPause on unpause, pause and every stop) is
+# the dedupe against _onPause's play in path A: only a seek into PAUSED-IDLE sets it.
+# Limits: a player that does not report track start reads PLAYING at delivery, so the handler stays silent
+# there (squeezelite and piCorePlayer report it); a play within SEEK_DEBOUNCE (0.3 s) of the seek can reach
+# the daemon before the debounced /control/seek (human timing is above that; the daemon's resume and seek
+# events both write startOffset, the end state is the seek target). A second shape is worse: `time` and `play`
+# both executed before the `time` notification is delivered (one notification per idle pass) -> _onSeek sees
+# BUFFERING, stamps no mark, the play is not forwarded and the hang of GH #247 remains (scripts only, two
+# commands in one loop pass). Entry points that bypass the `time`, `play` and `pause` commands are not
+# covered either: `gototime` (hardware remotes, old CLI), `mode play`, and plugins calling
+# Source::gototime / playmode('resume') directly (SongScanner); Material and the default skin use `time`,
+# `play`, `pause`. Review 96.3-02 IN-01, IN-03.
+# The mark can outlive an app resume or an app pause after the paused seek (only LMS-side pause/stop clears it); the
+# session gate, the state gate (LMS neither paused, stopped nor strictly playing) and the live-entry gate are all that
+# stand behind it then (IN-02, RR1-IN-04, RR2-IN-03).
+sub _onLmsPlay {
+    my $request = shift;
+
+    return unless $request->isCommand([['play', 'pause']]);   # 96.3 isCommand gate
+
+    # SpotOn's own requests (T-05-13) and Control's browse-forward marker; the token is repeated here as a
+    # literal inside this sub, as in _onPause (t/core/37 evals sub texts on their own).
+    return if $request->source && ($request->source eq __PACKAGE__ || $request->source eq 'spoton-browse-forward');
+
+    my $client = $request->client();
+    return unless defined $client;
+    $client = $client->master;
+
+    require Plugins::SpotOn::Unified::DaemonManager;
+    my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client) or return;
+    return unless $be->capabilities->{connectClaimGate};
+    return unless __PACKAGE__->isSpotifyConnect($client);   # 96.3 connect gate
+    return unless ($client->pluginData('connectSessionPaused') // 0) == 1;   # 96.3 session gate
+
+    my $notFwd;
+    $notFwd = 'no_paused_seek' unless ($client->pluginData('connectPausedSeek') // 0) == 1;   # 96.3 mark gate
+    $notFwd //= ($client->isPaused ? 'lms_paused' : $client->isStopped ? 'lms_stopped' : 'lms_playing') if $client->isPaused || $client->isStopped || $client->isPlaying(1);   # 96.3 state gate
+    $notFwd //= 'not_live_connect' unless _songIsLiveConnect($client->playingSong);   # 96.3 live gate
+
+    if (defined $notFwd) {
+        main::DEBUGLOG && $log->is_debug && $log->debug(
+            "LMS play on paused Connect session - not forwarded: $notFwd (" . ($client->id // '?') . ")"
+        );
+        return;
+    }
+
+    $client->pluginData(connectSessionPaused => 0);
+    $client->pluginData(connectFollowUpPause => 0);
+    $client->pluginData(connectPausedSeek => 0);
+    main::INFOLOG && $log->is_info && $log->info(
+        "LMS play on paused Connect session (stream re-opened after a seek while paused, no unpause notification) - forwarding play to daemon (GH #247, " . $client->id . ")"
+    );
+    # 96.3 (IN-04): the line above is written before the send; the outcome gets its own line (`ok` or `down`)
+    my $outcome = $be->control('play', source => 'lms_play_after_paused_seek');
+    main::INFOLOG && $log->is_info && $log->info(
+        "LMS play on paused Connect session - control(play) -> " . ($outcome // 'undef') . " (" . $client->id . ")"
     );
 }
 
@@ -1946,12 +2033,16 @@ sub _onSeek {
     # The 83.1-04/83.1-07 removal of the v2.x forward left LMS seeks
     # without any effect on the app; the forward is back behind the
     # capability connectSeekViaControl. The target comes from the request
-    # (no LMS restart, so songTime still holds the OLD position for a
-    # relative seek); the daemon's Seeked event only adjusts startOffset and
+    # (no LMS restart, so while PLAYING songTime still holds the OLD position
+    # for a relative seek; while PAUSED it already holds the new one, 96.3);
+    # the daemon's Seeked event only adjusts startOffset and
     # issues no LMS request (T-79-92).
     if ($be->capabilities->{connectClaimGate}) {
         return unless __PACKAGE__->isSpotifyConnect($client);
         return unless $be->capabilities->{connectSeekViaControl};
+
+        # 96.3: a seek into PAUSED-IDLE (session paused, stream closed) is what path B of _onLmsPlay needs.
+        $client->pluginData(connectPausedSeek => ((($client->pluginData('connectSessionPaused') // 0) == 1 && _pausedStreamGone($client)) ? 1 : 0));
 
         my $position = _seekPositionFromRequest($client, $request);
         Slim::Utils::Timers::killTimers($client, \&_forwardLibrespotSeek);

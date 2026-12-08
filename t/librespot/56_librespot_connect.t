@@ -466,14 +466,15 @@ my $DISPATCH_CB = $dispatch[0][1][3];
 
 # 84.2-02: the eighth subscriber is _onLmsPlaylistChanged (CAUSE-2 prefetch wish).
 # 79-70 BR4-02: the ninth is _onPower (a manual power-on inside the power-off wait cancels it).
-is(scalar(@Slim::Control::Request::SUBSCRIBED), 9, 'initConnectHandlers subscribes nine LMS-side handlers (incl. _onLmsPlaylistChanged, _onPower)');
+# 96.3 (GH #247): the tenth is _onLmsPlay (a play after a seek while paused reaches the daemon).
+is(scalar(@Slim::Control::Request::SUBSCRIBED), 10, 'initConnectHandlers subscribes ten LMS-side handlers (incl. _onLmsPlaylistChanged, _onPower, _onLmsPlay)');
 is_deeply([ sort { $a cmp $b } map { $_->[0] } @Slim::Control::Request::SUBSCRIBED ],
           [ sort { $a cmp $b } (\&Plugins::SpotOn::Connect::_onNewSong, \&Plugins::SpotOn::Connect::_onPause,
                   \&Plugins::SpotOn::Connect::_onVolume,  \&Plugins::SpotOn::Connect::_onSeek,
                   \&Plugins::SpotOn::Connect::_onPlaylistJump, \&Plugins::SpotOn::Connect::_onLmsStop,
                   \&Plugins::SpotOn::Connect::_onLmsClear, \&Plugins::SpotOn::Connect::_onLmsPlaylistChanged,
-                  \&Plugins::SpotOn::Connect::_onPower) ],
-          'the nine subscribers are _onNewSong/_onPause/_onVolume/_onSeek/_onPlaylistJump/_onLmsStop/_onLmsClear/_onLmsPlaylistChanged/_onPower');
+                  \&Plugins::SpotOn::Connect::_onPower, \&Plugins::SpotOn::Connect::_onLmsPlay) ],
+          'the ten subscribers are _onNewSong/_onPause/_onVolume/_onSeek/_onPlaylistJump/_onLmsStop/_onLmsClear/_onLmsPlaylistChanged/_onPower/_onLmsPlay');
 
 # Drive one spottyconnect verb through the registered dispatch coderef.
 sub ev {
@@ -1180,6 +1181,32 @@ sub one_post {
         $s->{ps} = 'BUFFERING'; $s->{ss} = 'STREAMING'; $s->{song} = $newSong;
     }
     sub stop { my $s = shift; $s->{ps} = 'STOPPED'; $s->{ss} = 'IDLE'; }
+    # 96.3 (GH #247) row Jump(time N) x PAUSED: StreamingController _JumpPaused closes the stream
+    # (_pauseStreaming) and stores the resume time; the player stays PAUSED with the stream gone
+    # (PAUSED-IDLE) and no notification is queued. Only from PAUSED.
+    sub seekWhilePaused {
+        my $s = shift;
+        return unless $s->{ps} eq 'PAUSED';
+        $s->{ss} = 'IDLE';
+    }
+    # 96.3 (GH #247) row Resume x PAUSED-IDLE -> _JumpOrResume -> _JumpToTime(restartIfNoSeek): librespot's
+    # getSeekData is undef, so _Stop(..., 'suppressNotification') + _Stream open the title again: BUFFERING
+    # (or PLAYING when the player reports no track start, flag $noTrackStart), stream STREAMING, one
+    # `playlist open` notification and never a pause notification. Only from PAUSED with the stream gone.
+    sub resumeAfterSeek {
+        my ($s, $noTrackStart) = @_;
+        return unless $s->{ps} eq 'PAUSED' && $s->{ss} eq 'IDLE';
+        $s->{ps} = $noTrackStart ? 'PLAYING' : 'BUFFERING';
+        $s->{ss} = 'STREAMING';
+        push @{ $s->{notif} }, ['playlist', 'open', $s->{song}->url];
+    }
+    # 96.3 (GH #247) row Play x STOPPED: _Stream opens the title: BUFFERING, STREAMING, `playlist open`.
+    sub playFromStopped {
+        my $s = shift;
+        return unless $s->{ps} eq 'STOPPED';
+        $s->{ps} = 'BUFFERING'; $s->{ss} = 'STREAMING';
+        push @{ $s->{notif} }, ['playlist', 'open', $s->{song}->url];
+    }
 
     package ModelClient;
     our @ISA = ('MockClient');
@@ -1244,6 +1271,35 @@ sub gh219_reset_wire {
     $gh219_applied = 0;
 }
 sub gh219_post_urls { return map { $_->{url} =~ s{^http://127\.0\.0\.1:4242}{}r } posts(); }
+
+# 96.3 (GH #247) helpers.
+# the LMS `play`/`pause` command as the handler sees it (cmd [verb], _newvalue when given)
+sub gh247_req {
+    my ($verb, $value, %extra) = @_;
+    return Test::Req->new(client => $C, cmd => [$verb], params => (defined $value ? { _newvalue => $value } : {}), %extra);
+}
+# the real delivery order (Request.pm:1873-1878): the command's own notification first (the handler
+# sees the post-command state), then what the command queued (`playlist pause 0` ...). The handler
+# is called unconditionally: a renamed or removed handler must fail every cell, not pass the "posts nothing" ones.
+sub gh247_play {
+    my ($req, $transition, @arg) = @_;
+    $LMS->$transition(@arg) if $transition ne 'none';
+    Plugins::SpotOn::Connect::_onLmsPlay($req);
+    gh219_deliver();
+}
+# pause is in effect, then a seek while paused: LMS _JumpPaused, then the debounced /control/seek fires
+sub gh247_paused_seek {
+    my ($secs) = @_;
+    $LMS->seekWhilePaused;
+    Plugins::SpotOn::Connect::_onSeek(seek_req($secs));
+    my ($tm) = reverse grep { $_->[2] == \&Plugins::SpotOn::Connect::_forwardLibrespotSeek } @Slim::Utils::Timers::SET;
+    $tm->[2]->($tm->[0], $tm->[3]) if $tm;
+    return;
+}
+sub gh247_info_hits {
+    my $id = $C->id;
+    return scalar grep { index($_, 'forwarding play to daemon (GH #247, ') >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO;
+}
 
 # GH219-C1: LMS paused (daemon echo seen), then Next in LMS
 gh219_setup();
@@ -1363,6 +1419,267 @@ gh219_material_next();
 gh219_apply_sent();
 is_deeply([ gh219_post_urls() ], ['/control/next', '/control/play'],
     'GH219-C11: Next in LMS after an app pause inside the start grace: /control/next then /control/play');
+
+# ------------------------------------------------------------
+# 96.3 (GH #247): Play in LMS after a seek while the session is paused. Path B: pause -> `time N`
+# (stream closed, PAUSED-IDLE) -> play re-opens the title with no unpause notification, so the daemon
+# stays paused and LMS shows 0:00. Path A (plain pause -> play, `_Resume`) already reaches the daemon
+# through _onPause and must stay exactly once, in the real delivery order (command first).
+# ------------------------------------------------------------
+# GH247-B1: pause, daemon stop echo, seek while paused (timer fired), then LMS `play`
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    is($C->pluginData('connectSessionPaused'), 1, 'GH247-B1 precondition: the session is paused');
+    gh247_paused_seek(60);
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-B1: play after a paused seek posts exactly /control/play');
+    is_deeply([ map { $C->pluginData($_) // 0 } qw(connectSessionPaused connectFollowUpPause connectPausedSeek) ], [0, 0, 0],
+        'GH247-B1: the three marks (session paused, follow-up pause, paused seek) are cleared');
+    is(gh247_info_hits(), 1, 'GH247-B1: exactly one forwarding INFO line with the player id');
+}
+
+# GH247-A1: plain pause -> play, real order (play command delivered before `playlist pause 0`)
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh247_play(gh247_req('play'), 'resume');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-A1: plain pause -> play posts /control/play exactly once');
+    is(gh247_info_hits(), 0, 'GH247-A1: ... and writes no GH #247 INFO line');
+}
+
+# the paused-seek start state of the cells below: paused (daemon echo seen), then `time 60` while paused
+sub gh247_after_paused_seek {
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh247_paused_seek(60);
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+}
+
+# GH247-B2: `pause 0` (explicit unpause) after the paused seek
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(gh247_req('pause', 0), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-B2: pause 0 after a paused seek posts exactly /control/play');
+}
+
+# GH247-B3: the pause toggle (no value) after the paused seek
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(gh247_req('pause'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-B3: pause toggle after a paused seek posts exactly /control/play');
+}
+
+# GH247-A2: `pause 1` after the paused seek: LMS stays PAUSED, no play (mutant M3: without the state gate)
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(gh247_req('pause', 1), 'none');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-A2: pause 1 after a paused seek posts nothing');
+    is($C->pluginData('connectPausedSeek'), 1, 'GH247-A2: ... and the paused-seek mark is untouched');
+}
+
+# GH247-A3: SpotOn's own requests (source marks) never forward a play
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $LMS->resumeAfterSeek;     # the state in which an unmarked pause 0 would forward (BUFFERING, mark 1)
+    gh247_play(gh247_req('pause', 0, source => 'Plugins::SpotOn::Connect'), 'none');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-A3: a pause 0 sourced by Plugins::SpotOn::Connect posts nothing');
+    gh247_play(gh247_req('pause', 0, source => 'spoton-browse-forward'), 'none');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-A3: a pause 0 sourced spoton-browse-forward posts nothing');
+}
+
+# GH247-A6: paused session, no seek, LMS stopped, play from STOPPED (mutant M2: without the mark gate)
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    $LMS->stop;
+    is($C->pluginData('connectSessionPaused'), 1, 'GH247-A6 precondition: the session still reads paused');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh247_play(gh247_req('play'), 'playFromStopped');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-A6: play from STOPPED with a paused session posts nothing');
+    is(gh247_info_hits(), 0, 'GH247-A6: ... and writes no GH #247 INFO line');
+}
+
+# GH247-A7: pause -> seek -> stop -> play: the stop ends the mark (mutant M4: without the stop clear)
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    is($C->pluginData('connectPausedSeek'), 1, 'GH247-A7 precondition: the paused seek set the mark');
+    $LMS->stop;
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));   # the `playlist stop` LMS's _Stop emits from PAUSED
+    is($C->pluginData('connectPausedSeek'), 0, 'GH247-A7: the stop clears the paused-seek mark');
+    is($C->pluginData('connectSessionPaused'), 1, 'GH247-A7: ... while the session still reads paused');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh247_play(gh247_req('play'), 'playFromStopped');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-A7: play from STOPPED after pause -> seek -> stop posts nothing');
+    is(gh247_info_hits(), 0, 'GH247-A7: ... and writes no GH #247 INFO line');
+}
+
+# GH247-S1: a role without the Connect claim gate (Soloist) forwards nothing
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $C->pluginData(connectSessionPaused => 1);
+    $C->pluginData(connectPausedSeek => 1);
+    {
+        no warnings 'redefine';
+        local *Plugins::SpotOn::Unified::DaemonManager::backendFor = sub { NoTransferRole->new };
+        local *Plugins::SpotOn::Unified::DaemonManager::backendClass = sub { 'NoTransferRole' };
+        gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    }
+    is_deeply([ gh219_post_urls() ], [], 'GH247-S1: a role without connectClaimGate posts nothing');
+}
+
+# GH247-N1 (regression pin; _onLmsPlay is not called, there is no play command): an app-side change after
+# a paused seek posts no play
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    ev('change', 'NEWTRK', 'OLDTRK');
+    gh219_deliver();
+    is(scalar(grep { $_ eq '/control/play' } gh219_post_urls()), 0, 'GH247-N1: a change event after a paused seek posts no /control/play');
+}
+
+# GH247-P1: a player that reports no track start reads PLAYING at delivery: silent (the documented limit)
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(gh247_req('play'), 'resumeAfterSeek', 1);
+    is_deeply([ gh219_post_urls() ], [], 'GH247-P1: play that reads PLAYING at delivery posts nothing');
+    is(gh247_info_hits(), 0, 'GH247-P1: ... and writes no GH #247 INFO line');
+}
+
+# GH247-C1: _onPause ends the paused-seek mark on pause and on unpause
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    is($C->pluginData('connectPausedSeek'), 1, 'GH247-C1 precondition: the paused seek set the mark');
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 1));
+    is($C->pluginData('connectPausedSeek'), 0, 'GH247-C1: playlist pause 1 clears the paused-seek mark');
+    gh247_paused_seek(30);
+    is($C->pluginData('connectPausedSeek'), 1, 'GH247-C1 precondition: a second paused seek sets it again');
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    is($C->pluginData('connectPausedSeek'), 0, 'GH247-C1: playlist pause 0 clears the paused-seek mark');
+}
+
+# GH247-G1..G4 (review WR-02): the four gates of _onLmsPlay that no other cell pins, each from the
+# forwarding state (paused seek done, LMS BUFFERING after the re-open: B1 posts one play from exactly there).
+# Mutants M5-M8 delete one tagged line each (isCommand, connect, session, live gate).
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $CONNECT->releaseConnectClaim($C, 'test');
+    $C->pluginData(connectSessionPaused => 1);
+    $C->pluginData(connectPausedSeek => 1);
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-G1: claim released (not a Spotify Connect player any more) posts nothing');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $C->pluginData(connectSessionPaused => 0);
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-G2: session not paused (connectSessionPaused 0) posts nothing');
+    is(gh247_info_hits(), 0, 'GH247-G2: ... and writes no GH #247 INFO line');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $LMS->{song} = MockSong->new(url => 'spoton://track:0tk8p69r1Ed2OuqiXxHdAQ', info => {});
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-G3: playing song is not a live Connect entry: posts nothing');
+    is(gh247_info_hits(), 0, 'GH247-G3: ... and writes no GH #247 INFO line');
+}
+{
+    # LMS calls the listener for every `playlist pause` notification too (unanchored word match, Request.pm:2398-2415)
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(Test::Req->new(client => $C, cmd => ['playlist', 'pause'], params => { _newvalue => 0 }), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-G4: a `playlist pause 0` request handed to _onLmsPlay posts nothing');
+    is(gh247_info_hits(), 0, 'GH247-G4: ... and writes no GH #247 INFO line');
+}
+
+# GH247-O1/O2 (review IN-04): the forwarding line is written before the send; the outcome of control('play') gets its own INFO line
+# (`ok` or `down`), so a user log never reads a forward that did not leave
+sub gh247_outcome_lines {
+    my $id = $C->id;
+    return grep { index($_, 'LMS play on paused Connect session - control(play) -> ') >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO;
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    my @o = gh247_outcome_lines();
+    is(scalar(@o), 1, 'GH247-O1: the forward writes exactly one outcome INFO line');
+    like($o[0] // '', qr/control\(play\) -> ok \(/, 'GH247-O1: ... reading ok when the command was sent');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Backend::Librespot::_sendControlCommand = sub { return 0 };
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    my @o = gh247_outcome_lines();
+    like($o[0] // '', qr/control\(play\) -> down \(/, 'GH247-O2: ... reading down when the daemon could not be reached');
+}
+
+# GH247-W1 (review WR-01): a relative seek while PAUSED. LMS _JumpPaused has already stored old + N as the
+# resume time and songTime returns it while paused (StreamingController.pm:1077-1088, :1722-1724), so the
+# daemon must be seeked to songTime itself, not songTime + N again. Here: old position 15, `time +30` and
+# `time -10` leave resume times 45 and 5.
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh219_reset_wire();
+    local $Slim::Player::Source::SONGTIME = 45;
+    gh247_paused_seek('+30');
+    my @p = posts();
+    is(scalar(@p), 1, 'GH247-W1: pause -> time +30 posts exactly one control command');
+    is($p[0] && $p[0]{url}, 'http://127.0.0.1:4242/control/seek', 'GH247-W1: ... to /control/seek');
+    is($p[0] && $p[0]{rest}[2], '{"position_ms":45000}',
+        'GH247-W1: pause at 0:15 -> time +30 seeks the daemon to 0:45 (the delta is not applied twice)');
+    gh219_reset_wire();
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-W1: the play after the relative seek posts exactly /control/play');
+}
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh219_reset_wire();
+    local $Slim::Player::Source::SONGTIME = 5;
+    gh247_paused_seek('-10');
+    my @p = posts();
+    is($p[0] && $p[0]{rest}[2], '{"position_ms":5000}',
+        'GH247-W1: pause at 0:15 -> time -10 seeks the daemon to 0:05 (not clamped to 0:00)');
+}
 
 # 79-28 D-23: LMS seek -> debounced POST /control/seek (GH #129 behaviour behind the capability)
 sub seek_req {

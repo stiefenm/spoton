@@ -933,6 +933,24 @@ if ($shutdown_block_c2) {
     ok((index($shutdown_block_c2, q{unsubscribe(\&_onLmsClear)}) >= 0), "84.1-08 C2: shutdown unsubscribes _onLmsClear");
 }
 
+# ------------------------------------------------------------
+# 96.3 (GH #247): _onLmsPlay forwards the LMS play that follows a seek while
+# the session is paused (no unpause notification reaches _onPause there).
+# Own coderef (CR-01, the C3 duplicate check below covers it), unsubscribed
+# in shutdown, and its browse-forward marker literal is the one _onPause has.
+# ------------------------------------------------------------
+like($connect, qr/subscribe\(\\&_onLmsPlay, \[\['play', 'pause'\]\]\)/,
+    "96.3: subscribes _onLmsPlay to [['play', 'pause']]");
+my ($shutdown_block_963) = $connect =~ /(sub shutdown \{.*?\n\})/s;
+ok($shutdown_block_963 && index($shutdown_block_963, q{unsubscribe(\&_onLmsPlay)}) >= 0,
+    "96.3: shutdown unsubscribes _onLmsPlay");
+my ($on_lms_play_963) = $connect =~ /(sub _onLmsPlay \{.*?)\nsub /s;
+my ($on_pause_963)    = $connect =~ /(sub _onPause \{.*?)\nsub /s;
+my ($mark_play) = ($on_lms_play_963 // '') =~ /source eq '([^']+)'/;
+my ($mark_pause) = ($on_pause_963 // '') =~ /source eq '([^']+)'/;
+ok(defined $mark_play && defined $mark_pause && $mark_play eq $mark_pause,
+    "96.3: the marker literal in _onLmsPlay equals the one in _onPause (" . ($mark_play // 'undef') . " / " . ($mark_pause // 'undef') . ")");
+
 my ($init_block_c3) = $connect =~ /(sub initConnectHandlers \{.*?\n\})/s;
 ok($init_block_c3, '84.1-08 C3: initConnectHandlers block parseable');
 if ($init_block_c3) {

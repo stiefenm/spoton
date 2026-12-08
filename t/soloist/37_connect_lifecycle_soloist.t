@@ -320,6 +320,7 @@ unlike($control, qr/requestSkip not yet routed/, "83.1-04: the Task 1 stub text 
     sub id         { return $_[0]->{id}; }
     sub pluginData { my ($s, $k, $v) = @_; $s->{pd}{$k} = $v if @_ > 2; return $s->{pd}{$k}; }
     sub playingSong { return undef; }
+    sub isPaused    { return $_[0]->{paused} ? 1 : 0; }
 
     package Test::JumpRequest;
     sub new      { my ($class, %args) = @_; return bless {%args}, $class; }
@@ -460,6 +461,49 @@ if ($role_compiled) {
     my $r = role_run(Test::RoleMock->new(mode => 'browse'), '_onLmsStop');
     is_deeply($r->{calls}, [ [ 'pause', { isStop => 1, source => 'lms_stop' } ] ],
         "90.2-review3: _onLmsStop runs in this harness (browse stop -> control('pause', isStop => 1))");
+}
+# 96.3-02 RR1-IN-02: _seekPositionFromRequest is shared by librespot and Soloist connect. Since the WR-01 fix a relative `time` while the
+# player is PAUSED keeps LMS's own resume time (_JumpPaused already added the delta) instead of adding it again. For Soloist connect that
+# is a gain: paused at 0:05, `time -10` is no longer clamped to 0 (requestSkip('prev', 'time0')) but acknowledged as seek 5000 (the LMS
+# restart chain carries it). The REAL helper and the REAL _onSeek are compiled here (the role harness above stubs the helper).
+{
+    package Slim::Player::Source;
+    our $SONGTIME = 0;
+    sub songTime { return $SONGTIME; }
+}
+{
+    my ($seek_src) = $connect =~ /(sub _seekPositionFromRequest \{.*?\n\})\n/s;
+    my $seek_ok = defined $seek_src && defined $role_src{_onSeek} && eval(
+        "package Test::RoleHarnessSeek;\n"
+        . "use strict; use warnings; use Time::HiRes;\n"
+        . "use constant SEEK_DEBOUNCE => 0.3;\n"
+        . "my \$log = Test::RoleLog->new;\n"
+        . "sub isSpotifyConnect { return 1; }\n"
+        . "sub _holdCancel { return; }\n"
+        . "$seek_src\n$role_src{_onSeek}\n1;"
+    );
+    ok($seek_ok, '96.3 RR1-IN-02: the real _seekPositionFromRequest and _onSeek compile in this harness') or diag($@);
+    if ($seek_ok) {
+        my $time_cmd = sub {
+            my ($paused, $songtime, $delta) = @_;
+            my $role   = Test::RoleMock->new(mode => 'connect');
+            my $client = Test::JumpClient->new($MAC37);
+            $client->{paused} = $paused;
+            local $Slim::Player::Source::SONGTIME = $songtime;
+            local $Plugins::SpotOn::Unified::DaemonManager::ROLE = $role;
+            Test::RoleHarnessSeek::_onSeek(Test::JumpRequest->new(client => $client, params => { _newvalue => $delta }));
+            return $role->{calls};
+        };
+        is_deeply($time_cmd->(1, 5, '-10'), [ [ 'seek', { position_ms => 5000 } ] ],
+            '96.3 RR1-IN-02: Soloist connect, paused at 0:05 (LMS resume time), time -10 -> control(seek, 5000), not clamped to 0 (no skip_prev route)');
+        # RR2-IN-04: this cell is a mutant guard against "never add the delta", not a Soloist proof. It assumes songTime at delivery is the
+        # old position while PLAYING, which holds under librespot (no LMS stream restart). Under Soloist connect a `time +N/-N` while PLAYING
+        # restarts the stream (StreamingController _JumpToTime, Song::open resets startOffset to 0, Backend/Soloist.pm:354 sets it later), so
+        # songTime there may read lower than the old position (a backward seek could clamp to 0 and take the time0 skip). Source-read only,
+        # older than 96.3, not run: ruled out here, see the RR2-IN-04 evidence line.
+        is_deeply($time_cmd->(0, 5, '+10'), [ [ 'seek', { position_ms => 15000 } ] ],
+            '96.3 RR2-IN-04: mutant guard (songTime = old position, the librespot premise): PLAYING at 0:05, time +10 still adds the delta -> control(seek, 15000)');
+    }
 }
 like($control, qr/sub requestRestart \{/, "1B: Control.pm defines requestRestart");
 like($control, qr/sub consumeRestartAllowance \{/, "1B: Control.pm defines consumeRestartAllowance");
