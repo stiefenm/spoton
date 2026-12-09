@@ -10007,21 +10007,27 @@ my $authProbeTimers = sub {
         is($Slim::Player::Client::_StubController::PLAYS[0][1], undef, "96 RV-DF-01 onStream seek in connect: no seekdata from an observed position");
     }
 
-    # (8e) RR6-IN-01: the player is OFF at the login (the user switched it off while the daemon
-    # started). The direct play powers it on the way LMS's own jump does (Commands.pm:943-944):
-    # `power 1 1`, the no-play form - a bare $client->power(1) runs resumeOnPower (Player.pm:297),
-    # which can issue its own play and jump in front of this one. A player that is on gets no
-    # power command.
+    # (8e) 96.4 D-08 (turned round; it was RR6-IN-01): the player is OFF at the login (the user
+    # switched it off while the daemon started). Until 96.4 the direct play powered it on with
+    # `power 1 1`. User decision 2026-12-08 "Korrektur" and 96-REVIEW WR-02: the user's power-off
+    # wins over the deferred play - no power command, no controller play, no playmode call, the
+    # request's errorCb fires once with the reason `player switched off`. A player that is on
+    # gets no power command and the one play, unchanged.
     {
-        my ($ctl) = $defer->('aa:bb:cc:dd:96:22', 25837);
+        my @errs;
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:22', 25837, opts => { errorCb => sub { push @errs, [@_] } });
         Slim::Player::Client::getClient('aa:bb:cc:dd:96:22')->{power} = 0;
         @Slim::Player::Client::EXECUTED = ();
         @Slim::Player::Client::POWERED  = ();
         $login->($ctl);
         my @pw = grep { ref $_ eq 'ARRAY' && $_->[0] eq 'power' } @Slim::Player::Client::EXECUTED;
-        is_deeply(\@pw, [ [ 'power', 1, 1 ] ], "96 RV-DF-01 player off: powered on with LMS's own 'power 1 1' (no resumeOnPower)");
-        is_deeply(\@Slim::Player::Client::POWERED, [], "96 RV-DF-01 player off: no bare power(1) call");
-        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 player off: still one controller play");
+        is_deeply(\@pw, [], "96.4 D-08 (8e) player off at the login: no power command (the user's power-off wins)");
+        is_deeply(\@Slim::Player::Client::POWERED, [], "96.4 D-08 (8e) player off at the login: no bare power(1) call");
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 0, "96.4 D-08 (8e) player off at the login: no controller play");
+        is(scalar(@Slim::Player::Source::PLAYMODE_CALLS), 0, "96.4 D-08 (8e) player off at the login: no playmode call");
+        is_deeply(\@errs, [ [ 'PROBLEM_OPENING', 'player switched off' ] ],
+            "96.4 D-08 (8e) player off at the login: the errorCb fired exactly once with the reason 'player switched off'");
+        is($ctl->_deferredTrackRequest, undef, "96.4 D-08 (8e) player off at the login: the deferral is gone");
 
         my ($ctl2) = $defer->('aa:bb:cc:dd:96:23', 25837);
         @Slim::Player::Client::EXECUTED = ();
@@ -10029,6 +10035,81 @@ my $authProbeTimers = sub {
         my @pw2 = grep { ref $_ eq 'ARRAY' && $_->[0] eq 'power' } @Slim::Player::Client::EXECUTED;
         is(scalar(@pw2), 0, "96 RV-DF-01 player on: no power command");
         is(scalar(@Slim::Player::Client::_StubController::PLAYS), 1, "96 RV-DF-01 player on: one controller play");
+    }
+
+    # 96.4 D-08 A: an LMS stop while the deferral is open (the daemon is not logged in yet) ends
+    # the deferral at once: errorCb once with 'stopped', the field cleared; the login that
+    # follows sends no play, no playmode call and no power command, whatever the player state.
+    {
+        my @errs;
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:24', 25837, opts => { errorCb => sub { push @errs, [@_] } });
+        is($ctl->mode, 'browse', "96.4 D-08 A: setup, mode browse with an open deferral");
+        ok($ctl->_deferredTrackRequest, "96.4 D-08 A: setup, the deferral is open");
+        is($ctl->pending, undef, "96.4 D-08 A: setup, no play pending (the stop clause needs none)");
+        Slim::Player::Client::getClient('aa:bb:cc:dd:96:24')->{power} = 0;
+        { local $Slim::Player::Source::PLAYMODE = q(stop); $ctl->requestPause(1); }    # a real LMS stop reads playmode stop
+        is_deeply(\@errs, [ [ 'PROBLEM_OPENING', 'stopped' ] ], "96.4 D-08 A: the stop fired the errorCb exactly once with the reason 'stopped'");
+        is($ctl->_deferredTrackRequest, undef, "96.4 D-08 A: the deferral is cleared by the stop");
+        is($ctl->mode, 'idle', "96.4 D-08 A: the stop left browse");
+        @Slim::Player::Client::EXECUTED = ();
+        @Slim::Player::Client::POWERED  = ();
+        $login->($ctl);
+        my @pw = grep { ref $_ eq 'ARRAY' && $_->[0] eq 'power' } @Slim::Player::Client::EXECUTED;
+        is(scalar(@pw), 0, "96.4 D-08 A: the login after the stop sends no power command");
+        is(scalar(@Slim::Player::Client::_StubController::PLAYS), 0, "96.4 D-08 A: the login after the stop sends no controller play");
+        is(scalar(@Slim::Player::Source::PLAYMODE_CALLS), 0, "96.4 D-08 A: the login after the stop sends no playmode call");
+        is(scalar(@errs), 1, "96.4 D-08 A: the login does not fire the errorCb a second time");
+    }
+
+    # 96.4 D-08 re-entrant (Pitfall 4): an errorCb that asks for a track again during the release
+    # sees mode idle and wanted {} (leaveBrowse resets them before it releases) and leaves exactly
+    # one fresh deferral, no die.
+    {
+        my ($ctl, $seenMode, $seenWanted, $seenDeferral);
+        my $mac = 'aa:bb:cc:dd:96:25';
+        my $again = sub {
+            $seenMode     = $ctl->mode;
+            $seenWanted   = { %{ $ctl->wanted || {} } };
+            $seenDeferral = $ctl->_deferredTrackRequest;
+            $ctl->requestTrack($TID, 0, { source => 'getNextTrack', successCb => sub {}, errorCb => sub {}, index => 0 });
+        };
+        ($ctl) = $defer->($mac, 25837, opts => { errorCb => $again });
+        my $ok = eval { local $Slim::Player::Source::PLAYMODE = q(stop); $ctl->requestPause(1); 1 };
+        ok($ok, "96.4 D-08 re-entrant: no die" . ($ok ? '' : " ($@)"));
+        is($seenMode, 'idle', "96.4 D-08 re-entrant: the errorCb saw mode idle");
+        is_deeply($seenWanted, {}, "96.4 D-08 re-entrant: the errorCb saw wanted {}");
+        is($seenDeferral, undef, "96.4 D-08 re-entrant: the old deferral was already off the field");
+        ok($ctl->_deferredTrackRequest, "96.4 D-08 re-entrant: exactly one fresh deferral stands afterwards");
+        $ctl->_deferredTrackRequest(undef);
+    }
+
+    # 96.4 D-08 fold: a stop folded into an open play pending is LMS's own stop-before-play
+    # plumbing (requestPause's `!$self->pending` clause): it must NOT release the deferral.
+    # A deferral and a play pending cannot normally coexist (the deferral exists because the WS
+    # is not up, the pending because a play was sent), so the cell builds the pair by hand and
+    # asserts the guard, not a production path (assumption A6).
+    {
+        my @errs;
+        my ($ctl) = $defer->('aa:bb:cc:dd:96:26', 25837, opts => { errorCb => sub { push @errs, [@_] } });
+        $ctl->pending({ cmd => 'play', cb => { successCb => [], errorCb => sub {} }, sent_at => Time::HiRes::time() });
+        { local $Slim::Player::Source::PLAYMODE = q(stop); $ctl->requestPause(1); }
+        is(scalar(@errs), 0, "96.4 D-08 fold: a stop folded into an open pending does not release the deferral (errorCb silent)");
+        ok($ctl->_deferredTrackRequest, "96.4 D-08 fold: the deferral is kept");
+        $ctl->pending(undef);
+        $ctl->_deferredTrackRequest(undef);
+    }
+
+    # 96.4 D-08 no deferral: leaveBrowse without a deferral releases nothing and fires no callback.
+    {
+        my @errs;
+        my ($ctl) = fresh_control(mac => 'aa:bb:cc:dd:96:27', mode => 'browse',
+            observed => { wsConnected => 1, paired => 1, meta => {}, track => $TID, status => 'paused' });
+        is($ctl->_deferredTrackRequest, undef, "96.4 D-08 no deferral: setup, none open");
+        my $ok = eval { $ctl->leaveBrowse; 1 };
+        ok($ok, "96.4 D-08 no deferral: leaveBrowse does not die" . ($ok ? '' : " ($@)"));
+        is($ctl->mode, 'idle', "96.4 D-08 no deferral: leaveBrowse still ends browse");
+        is($ctl->_deferredTrackRequest, undef, "96.4 D-08 no deferral: still none (nothing invented)");
+        is(scalar(@errs), 0, "96.4 D-08 no deferral: no callback fired");
     }
 
     # (9) RR5-WR-02 wire level: LMS answers the play. The model of LMS: the play picks the index

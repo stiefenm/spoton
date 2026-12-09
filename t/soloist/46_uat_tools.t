@@ -7134,4 +7134,113 @@ subtest 'extract-run-96-3-gh247' => sub {
     unlike($names[-1], qr/LMS play after a paused seek/, '96.3 X: it is not the last @SRV_CATS entry (the last section is followed by the remainder line)');
 };
 
+# 96.4-05 (rule 4 of extract-run: an uncategorised line is only counted, never printed): the lines of phase 96.4 that its rig
+# sessions (plans 06, 08, 11) quote must be printed. Three server.log categories (plan 01 D-08 `Control: deferred play released (`,
+# the D-03 restart refusal of LMS and of ProtocolHandler canDoAction, plan 07 D-16 `Spotify account crossfade: `) and two daemon
+# categories (the Soloist `getAudioTransition: ` / `onPrepareTransition(` lines of D-05, the four helper diag lines of plan 03).
+# The lines are SYNTHETIC, built from the literals the plans fix (plans 01, 03, 07 run in the same wave, so their sources are not
+# read here), plus the stale INFO line of plan 04, which the existing GH #247 category (head `LMS play on paused Connect session`)
+# must print too. Daemon lines: the Soloist form `<date> <time>: <text>` and the helper form `[<UTC stamp> INFO  target] <text>`
+# of the 95-04 subtest, both inside the window of $p90_run (12:00:00-12:00:10 local, CET).
+# The five titles of the categories above and the literals each pattern matches (shared by the subtest and the static block below).
+my %p964_hdr = (
+    rel => 'server.log: 96.4 Control release of a held play (plan 96.4-01, D-08)',
+    rst => 'server.log: 96.4 LMS-side restart refusal in Connect mode (LMS player.source and ProtocolHandler canDoAction; D-03 evidence)',
+    xf  => 'server.log: 96.4 account crossfade state line (SpotOn; plan 96.4-07, D-16)',
+    gat => 'Daemon-Log: 96.4 Soloist audio transition choice and preparation (D-05 evidence)',
+    hlp => 'Daemon-Log: 96.4 helper stream diag lines (late skip, cancelled resync, relay takeover, effective settings; plan 96.4-03)',
+);
+my %p964_lit = (
+    rel => ['deferred play released'],
+    rst => ['disallowed by protocol handler', "blocking LMS-side restart for 'rew'"],
+    xf  => ['Spotify account crossfade: '],
+    gat => ['getAudioTransition: ', 'onPrepareTransition('],
+    hlp => ['/stream: late skip armed ', '/stream: relay start resync cancelled ', 'relay_active was true - taking over relay_gen ', 'effective settings: passthrough='],
+);
+
+subtest 'extract-run-96-4' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    my %sl = (
+        rel     => "${pfx}1.0000] Plugins::SpotOn::Soloist::Control::_releaseDeferredPlay (5100) Control: deferred play released (queue ready) ($mac)",
+        relnear => "${pfx}1.1000] Plugins::SpotOn::Soloist::Control::_deferPlay (5050) Control: deferred play armed, waiting for the queue ($mac)",
+        rst_lms => "${pfx}2.0000] Slim::Player::Source::playmode (310) Restart for spotify://track:AAAAAAAAAAAAAAAAAAAAAA disallowed by protocol handler",
+        rst_sp  => "${pfx}2.1000] Plugins::SpotOn::ProtocolHandler::canDoAction (700) Connect mode: blocking LMS-side restart for 'rew'",
+        rstnear => "${pfx}2.2000] Plugins::SpotOn::ProtocolHandler::canDoAction (702) Connect mode: allowing LMS-side action for 'pause'",
+        xf      => "${pfx}3.0000] Plugins::SpotOn::Soloist::Control::_accountCrossfade (3000) Spotify account crossfade: on (5 s) ($mac)",
+        xfnear  => "${pfx}3.1000] Plugins::SpotOn::Soloist::Control::_accountCrossfade (3010) Spotify account setting: gapless on ($mac)",
+        stale   => "${pfx}4.0000] Plugins::SpotOn::Connect::_onLmsPlay (2010) LMS play on paused Connect session after the session left this player (stale stream, paused-seek mark set) - sending play to daemon for eject and pull-back (GH #159/#247 stale, $mac)",
+    );
+    my %dl = (
+        gat     => "2026-11-20 12:00:03.000: getAudioTransition: crossfade (crossfade setting < length)",
+        gat_none => "2026-11-20 12:00:03.500: getAudioTransition: none (no conditions matched)",
+        prep    => "2026-11-20 12:00:03.600: onPrepareTransition(crossfade)",
+        dnear   => "2026-11-20 12:00:03.700: audio transition finished",
+        late    => "[2026-11-20T11:00:04Z INFO  spoton::unified] [spoton/unified] /stream: late skip armed relay_gen=5 gen=2 s0=1234",
+        cancel  => "[2026-11-20T11:00:05Z INFO  spoton::unified] [spoton/unified] /stream: relay start resync cancelled relay_gen=5 reason=late_skip",
+        take    => "[2026-11-20T11:00:06Z INFO  spoton::unified] [spoton/unified] /stream: relay_active was true - taking over relay_gen 4 -> 5 (old relay likely stale)",
+        eff     => "[2026-11-20T11:00:07Z INFO  spoton::unified] [spoton/unified] effective settings: passthrough=on bitrate=320 normalisation=off",
+        hnear   => "[2026-11-20T11:00:08Z INFO  spoton::unified] [spoton/unified] /stream: relay start resync done relay_gen=5",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(
+        server => [ map { $sl{$_} } qw(rel relnear rst_lms rst_sp rstnear xf xfnear stale) ],
+        daemon => [ map { $dl{$_} } qw(gat gat_none prep dnear late cancel take eff hnear) ],
+    );
+    is($exit, 0, '96.4 X: extract-run runs (exit 0)') or diag("stderr: $stderr");
+
+    my %hdr = %p964_hdr;
+    my %sec = map { $_ => $p90_section->($stdout, $hdr{$_}) } keys %hdr;
+
+    ok(index($sec{rel}, $sl{rel}) >= 0,      '96.4 X: the deferred-play release line is printed in its own section');
+    ok(index($sec{rel}, $sl{relnear}) < 0,   '96.4 X: a deferred-play line that is no release stays out of it');
+    ok(index($sec{rst}, $sl{rst_lms}) >= 0 && index($sec{rst}, $sl{rst_sp}) >= 0,
+                                             '96.4 X: both restart-refusal lines (LMS and ProtocolHandler) are printed in one section');
+    ok(index($sec{rst}, $sl{rstnear}) < 0,   '96.4 X: a ProtocolHandler line that allows the action stays out of the refusal section');
+    ok(index($sec{xf}, $sl{xf}) >= 0,        '96.4 X: the account-crossfade line is printed in its own section');
+    ok(index($sec{xf}, $sl{xfnear}) < 0,     '96.4 X: another account setting line stays out of the crossfade section');
+    ok(index($sec{gat}, $dl{gat}) >= 0 && index($sec{gat}, $dl{gat_none}) >= 0 && index($sec{gat}, $dl{prep}) >= 0,
+                                             '96.4 X: the Soloist getAudioTransition lines and the prepare line are printed in one section');
+    ok(index($sec{gat}, $dl{dnear}) < 0,     '96.4 X: an ordinary daemon transition line stays out of the Soloist transition section');
+    ok(index($sec{hlp}, substr($dl{late}, index($dl{late}, '[spoton/unified]'))) >= 0
+        && index($sec{hlp}, substr($dl{cancel}, index($dl{cancel}, '[spoton/unified]'))) >= 0
+        && index($sec{hlp}, substr($dl{take}, index($dl{take}, '[spoton/unified]'))) >= 0
+        && index($sec{hlp}, substr($dl{eff}, index($dl{eff}, '[spoton/unified]'))) >= 0,
+                                             '96.4 X: the four helper diag lines of plan 03 are printed verbatim in one section');
+    ok(index($sec{hlp}, 'relay start resync done') < 0, '96.4 X: a helper resync line that is not one of the four stays out');
+    like($stdout, qr/^--- \Q$hdr{rst}\E[^\n]*\(Anzahl: 2 im Fenster/m, '96.4 X: the restart-refusal section counts its two lines');
+    like($stdout, qr/^--- \Q$hdr{hlp}\E[^\n]*\(Anzahl: 4 im Fenster/m,  '96.4 X: the helper section counts its four lines');
+
+    # the stale INFO line of plan 04 shares the head of the GH #247 category and is printed in that section
+    my $gh247 = $p90_section->($stdout, 'server.log: LMS play after a paused seek');
+    ok(index($gh247, $sl{stale}) >= 0,       '96.4 X: the stale line of plan 04 is printed in the GH #247 section');
+    ok(index($sec{rel} . $sec{rst} . $sec{xf}, $sl{stale}) < 0, '96.4 X: and in none of the new server.log sections');
+};
+
+# 96.4-05 static pins (top level on purpose: the subtest lines of `prove -v` are indented, these are the plain `ok N - 96.4 X: ` lines
+# the plan's gate counts). Read from the SOURCE of extract-run.pl, not from a run: the title carries none of its pattern's literals
+# (an empty block prints the title too), the pattern literal is in code (not only in a comment), the server.log categories sit in
+# @SRV_CATS and the daemon ones in @DMN_CATS, exactly once each, and none is the last entry (the last section is followed by the
+# remainder line).
+{
+    my $xr = _slurp($extract_run_script);
+    my $code = join("\n", grep { !/^\s*#/ } split(/\n/, $xr));
+    my %names;
+    for my $pair ([ SRV => qr/my \@SRV_CATS = \((.*?)\n\);/s ], [ DMN => qr/my \@DMN_CATS = \((.*?)\n\);/s ]) {
+        my ($blk) = $xr =~ $pair->[1];
+        $blk //= '';
+        my @n = $blk =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+        $names{ $pair->[0] } = [ grep { defined } @n ];
+    }
+    my %list = (rel => 'SRV', rst => 'SRV', xf => 'SRV', gat => 'DMN', hlp => 'DMN');
+    my %src = (rel => 'deferred play released', rst => 'disallowed by protocol handler', xf => 'Spotify account crossfade',
+               gat => 'getAudioTransition', hlp => 'late skip armed');
+    for my $k (qw(rel rst xf gat hlp)) {
+        ok((grep { index($p964_hdr{$k}, $_) >= 0 } @{ $p964_lit{$k} }) == 0, "96.4 X: the '$k' category title carries none of its pattern's literals");
+        ok(index($code, $src{$k}) >= 0, "96.4 X: the '$k' pattern is in the code of extract-run.pl, not only in a comment");
+        my $l = $list{$k};
+        is(scalar(grep { $_ eq $p964_hdr{$k} } @{ $names{$l} }), 1, "96.4 X: exactly one \@${l}_CATS entry carries the '$k' title");
+        isnt($names{$l}[-1], $p964_hdr{$k}, "96.4 X: the '$k' entry is not the last \@${l}_CATS entry");
+    }
+}
+
 done_testing();

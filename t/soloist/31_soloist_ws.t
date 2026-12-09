@@ -167,7 +167,10 @@ END
 write_stub($stub_dir, 'Plugins::SpotOn::Soloist::Quality', <<'END');
 package Plugins::SpotOn::Soloist::Quality;
 our @FLANK;
+our @CROSSFADE;
+our $crossfade_dies = 0;
 sub onLoginFlank { push @FLANK, $_[1] }
+sub checkCrossfade { push @CROSSFADE, $_[1]; die "stub: checkCrossfade died\n" if $crossfade_dies; }
 1;
 END
 
@@ -515,6 +518,48 @@ sub write_port_file {
     my $ws2 = Plugins::SpotOn::Unified::SoloistWS->new(daemon => $daemon, mac => 'aa:bb:cc:dd:ee:ff', port => 45678);
     $ws2->_onMessage('{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"Someone Else"}');
     is(scalar(@Plugins::SpotOn::Soloist::Quality::FLANK), 0, "ca5-flank: a device_name mismatch frame records no onLoginFlank call");
+}
+
+# ============================================================
+# 96.4 D-16: the same flank also reads the account's crossfade state, through
+# its own can() guard and its own eval (a failing read must not stop onLoginFlank
+# and a Quality without the method must not stop it either).
+# ============================================================
+{
+    @Plugins::SpotOn::Soloist::Quality::FLANK = ();
+    @Plugins::SpotOn::Soloist::Quality::CROSSFADE = ();
+    my $ws = new_ws();
+
+    $ws->_onMessage('{"type":"auth_state","logged_in":false,"is_active":false,"device_name":"Living Room"}');
+    is(scalar(@Plugins::SpotOn::Soloist::Quality::CROSSFADE), 0, "96.4 D-16 flank: logged_in:false calls no checkCrossfade");
+
+    $ws->_onMessage('{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"Living Room"}');
+    is_deeply(\@Plugins::SpotOn::Soloist::Quality::CROSSFADE, ['aa:bb:cc:dd:ee:ff'],
+        "96.4 D-16 flank: logged_in false->true calls checkCrossfade exactly once with the mac");
+
+    $ws->_onMessage('{"type":"auth_state","logged_in":true,"is_active":true,"device_name":"Living Room"}');
+    is(scalar(@Plugins::SpotOn::Soloist::Quality::CROSSFADE), 1, "96.4 D-16 flank: logged_in true->true calls it no further time");
+
+    # a checkCrossfade that dies does not stop onLoginFlank
+    @Plugins::SpotOn::Soloist::Quality::FLANK = ();
+    $Plugins::SpotOn::Soloist::Quality::crossfade_dies = 1;
+    my $ws3 = new_ws();
+    ok(eval { $ws3->_onMessage('{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"Living Room"}'); 1 },
+        "96.4 D-16 flank: a dying checkCrossfade is caught, the frame handler does not die");
+    is(scalar(@Plugins::SpotOn::Soloist::Quality::FLANK), 1, "96.4 D-16 flank: and onLoginFlank was still called");
+    $Plugins::SpotOn::Soloist::Quality::crossfade_dies = 0;
+
+    # a Quality without checkCrossfade (can() false) still calls onLoginFlank
+    @Plugins::SpotOn::Soloist::Quality::FLANK = ();
+    @Plugins::SpotOn::Soloist::Quality::CROSSFADE = ();
+    {
+        local *Plugins::SpotOn::Soloist::Quality::checkCrossfade;
+        ok(!Plugins::SpotOn::Soloist::Quality->can('checkCrossfade'), "96.4 D-16 flank: precondition - the Quality stub has no checkCrossfade now");
+        my $ws4 = new_ws();
+        $ws4->_onMessage('{"type":"auth_state","logged_in":true,"is_active":false,"device_name":"Living Room"}');
+        is(scalar(@Plugins::SpotOn::Soloist::Quality::FLANK), 1, "96.4 D-16 flank: without checkCrossfade onLoginFlank is still called");
+        is(scalar(@Plugins::SpotOn::Soloist::Quality::CROSSFADE), 0, "96.4 D-16 flank: and no crossfade call is recorded");
+    }
 }
 
 # ============================================================

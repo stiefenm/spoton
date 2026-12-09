@@ -3983,6 +3983,22 @@ sub _releasePendingTrackRequest {
     return $pending;
 }
 
+# releaseTrackRequestOnStop($class, $clientId) -- 96.4-09 WR-01 (Fable review): an LMS stop (Connect::_onLmsStop) frees a
+# title request that still waits BEFORE Control exists - in the package store (%pendingTrackRequests) or as the daemon
+# object's own deferral (SoloistDaemon::_pendingTrackRequest). Control releases only its own deferral (leaveBrowse), so
+# without this a Play, Stop inside the cold start let the login that followed start the title. Reason `stopped`, the same
+# errorCb path as every release (the lazy resume record is re-armed, D-09). A no-op when nothing waits.
+sub releaseTrackRequestOnStop {
+    my ($class, $clientId) = @_;
+    return unless defined $clientId;
+    $clientId = $clientId->id if blessed $clientId;
+
+    _releasePendingTrackRequest($clientId, 'stopped');
+    my $h = $helperInstances{$clientId};
+    $h->releasePendingTrackRequest('stopped') if $h && $h->can('releasePendingTrackRequest');
+    return;
+}
+
 # _pendingTrackRequestTimeout($clientId)
 # Phase 82 Plan 44 (Revision 1): EXACTLY ONE parameter, not two -- setTimer
 # above passes $clientId as the FIRST (objRef) argument and no further

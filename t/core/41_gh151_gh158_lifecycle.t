@@ -191,6 +191,8 @@ END
 
 write_stub($stub_dir, 'Plugins::SpotOn::Unified::DaemonManager', <<'END');
 package Plugins::SpotOn::Unified::DaemonManager;
+# 96.4-09 WR-01: Connect::_onLmsStop frees a track request that waits before Control exists.
+sub releaseTrackRequestOnStop { return; }
 our $UPTIME = 30;   # well past RESTART_START_GRACE -- these tests are about
                     # GH-151/GH-158, not the restart gate (covered by t/38).
 sub uptime { return $UPTIME; }

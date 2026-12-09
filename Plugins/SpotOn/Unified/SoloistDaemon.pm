@@ -935,6 +935,20 @@ sub deferTrackRequest {
 	Slim::Utils::Timers::setTimer($self, $deadline, \&_pendingTrackTimeout);
 }
 
+# releasePendingTrackRequest($self, $reason) -- 96.4-09 WR-01: the release of a still-pending deferTrackRequest by an
+# outside event (an LMS stop while Control does not exist yet). Same shape as the release in _shutdownExistingControl:
+# kill the TTL timer, clear the field, fire the errorCb with $reason once (the lazy resume wrap re-arms on it, D-09).
+# Returns 1 when a request was released.
+sub releasePendingTrackRequest {
+	my ($self, $reason) = @_;
+
+	my $pending = $self->_pendingTrackRequest or return 0;
+	Slim::Utils::Timers::killTimers($self, \&_pendingTrackTimeout);
+	$self->_pendingTrackRequest(undef);
+	$pending->{opts}{errorCb}->('PROBLEM_OPENING', $reason) if $pending->{opts}{errorCb};
+	return 1;
+}
+
 # _pendingTrackTimeout($self) -- 260914-qn1: TTL fallback for a
 # deferTrackRequest that never got resolved by on_found (Control never came
 # up). Mirrors Control::_wsRetryTimeout's shape exactly: read+clear the

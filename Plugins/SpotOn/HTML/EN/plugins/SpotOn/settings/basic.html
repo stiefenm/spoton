@@ -145,6 +145,10 @@
 			[% END %]
 		[% END %]
 
+		[%# 96.4 D-16 (GH #245): the account's Crossfade reads on. Own template key,
+		    never the account-pairing banner (warning); both show together. #%]
+		[% IF crossfadeNotice %]<p id="soloist-crossfade-notice" style="color: orange; margin-top:10px">&#9679; [% crossfadeNotice | html %]</p>[% END %]
+
 		[% WRAPPER setting title="PLUGIN_SPOTON_SOLOIST_RENEW_NOW" desc="PLUGIN_SPOTON_SOLOIST_RENEW_NOW_DESC" %]
 			<button type="button" id="soloistRenewBtn" class="submit" onclick="spotonSoloistRenew()"
 				data-started-text="[% 'PLUGIN_SPOTON_SOLOIST_RENEWAL_STARTED' | string | html %]"

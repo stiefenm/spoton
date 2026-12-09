@@ -1317,8 +1317,15 @@ sub isRepeatingStream {
 # connect before the first Connect title is dispatched (0). Connect to Connect
 # keeps the mode (0). Connect to Browse: a title the daemon does not report
 # turns the mode to browse in requestTrack before successCb, and a request
-# deferred before Control exists sees mode undef (both undef, the player's
-# transition applies).
+# deferred before Control exists is replayed through requestTrack once Control
+# is up and reads the mode decided there (browse); both give undef, the
+# player's transition applies.
+# One case needs its own note: a start or change Control emits from a
+# playback_state frame (the case RR1-WR-01 of the 95.1-04 review names).
+# Until 96.4-01 (D-10) it was emitted BEFORE observed.track was written, so the
+# requestTrack it caused saw a title the daemon did not report and turned the
+# mode to browse. Now observed.track is written first: requestTrack sees the
+# uri the daemon reports and the mode stays connect.
 #
 # A rule (a) entry that getNextTrack translated to Browse carries streamUrl
 # spoton://track:<id> (the exact form new() accepts); it plays as Browse and
@@ -1405,7 +1412,9 @@ sub getSeekData {
     #   Connect.pm _onLmsPlay now forwards that play (mark connectPausedSeek,
     #   stamped in _onSeek). The stream restart itself stays, and the CON-13
     #   startOffset adjustment still applies on the /stream reconnect.
-    #   Seek-to-0 while paused IS suppressed via canDoAction('rew').
+    #   Seek-to-0 while paused IS suppressed via canDoAction('rew'), except
+    #   right after a paused seek (session paused, mark connectPausedSeek
+    #   set): that restart is allowed so the first Play plays (96.4 D-03).
     # - Seek beyond track duration (CLI only): LMS _Skip fires before
     #   getSeekData. No handler hook exists; accepted as known limitation.
 
@@ -1477,7 +1486,24 @@ sub canDoAction {
         # undef -> blocked, as before.
         require Plugins::SpotOn::Unified::DaemonManager;
         my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
-        unless ($be && $be->query('consumeRestartAllowance', url => $url)) {
+        my $pausedSeekToZero = 0;
+        # 96.4 D-03 BEGIN
+        # GH #247 family: a relative seek to 0:00 while the session is paused. _JumpPaused stores resumeTime 0
+        # without asking us; the Play then runs _JumpToTime(0), which asks 'rew' and, vetoed, leaves LMS PAUSED
+        # (Connect.pm _onLmsPlay: not forwarded, lms_paused) - the first Play did nothing. Session paused AND the
+        # paused-seek mark set (stamped by _onSeek) allows that one restart: it ends in BUFFERING, the state the
+        # _onLmsPlay forward handles. The one-shot allowance of `jump +0` is not consumed here. Without the mark,
+        # or with the session not paused, the veto below stays (Previous while paused stays paused, GH219-C5).
+        my $master = $client->can('master') ? $client->master : $client;
+        if (($master->pluginData('connectSessionPaused') // 0) == 1
+            && ($master->pluginData('connectPausedSeek') // 0) == 1) {
+            $pausedSeekToZero = 1;
+            main::DEBUGLOG && $log->is_debug && $log->debug(
+                "Connect mode: LMS-side restart for 'rew' allowed - paused seek landed on 0:00, the play is forwarded by _onLmsPlay (GH #247, D-03)"
+            );
+        }
+        # 96.4 D-03 END
+        unless ($pausedSeekToZero || ($be && $be->query('consumeRestartAllowance', url => $url))) {
             main::DEBUGLOG && $log->is_debug && $log->debug(
                 "Connect mode: blocking LMS-side restart for 'rew' (seek-to-0 handled by requestSkip, D-B2)"
             );
@@ -1485,7 +1511,7 @@ sub canDoAction {
         }
         main::DEBUGLOG && $log->is_debug && $log->debug(
             "Connect mode: LMS-side restart for 'rew' allowed -- jump +0 from the start via the seek path (1B)"
-        );
+        ) unless $pausedSeekToZero;
     }
 
     # Phase 82 (D-04, Befund 1/3): 'rew' sets only a marker; the consumer is

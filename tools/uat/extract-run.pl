@@ -752,6 +752,24 @@ my @SRV_CATS = (
       pat  => qr/Slim::Player::Playlist::modifyPlaylistCallback \(\d+\) Saving client playlist for: /,                    count => 0 },
     { name => 'server.log: 96.1 stretch persist check (LMS Playlist notification round starts, player.playlist INFO; the first one after the write start bounds its end)',
       pat  => qr/Slim::Player::Playlist::modifyPlaylistCallback \(\d+\) Checking if persistPlaylists is set\.\./,        count => 0 },
+    # 96.4-05 (rule 4: uncategorised lines are only counted, never printed): three groups of server.log lines the phase-96.4 rig
+    # sessions (plans 06, 08, 11) quote. They sit before the 90.1-07 next-title entry, which stays last (its section is followed by
+    # the remainder line). The TITLES carry none of the literals the patterns match, because an empty block prints the title too.
+    # (a) plan 96.4-01, D-08: Control.pm releases a play it held back (`Control: deferred play released (<reason>) (<mac>)`, one
+    #     line per release). Absence reads "nicht gefunden im Fenster" (no held play was released in the window), never "the play
+    #     was never held".
+    { name => 'server.log: 96.4 Control release of a held play (plan 96.4-01, D-08)',
+      pat  => qr/Control: deferred play released \(/,                                 count => 1 },
+    # (b) D-03 evidence: LMS's own refusal of a restart by the protocol handler (player.source DEBUG, `Restart for <url> disallowed by
+    #     protocol handler`) and SpotOn's canDoAction DEBUG line that causes it in Connect mode (`Connect mode: blocking LMS-side
+    #     restart for 'rew'`, ProtocolHandler.pm). Both are DEBUG lines: absence reads "nicht gefunden im Fenster" (the category is not
+    #     raised to DEBUG, or no restart was asked), never "LMS did not try a restart".
+    { name => 'server.log: 96.4 LMS-side restart refusal in Connect mode (LMS player.source and ProtocolHandler canDoAction; D-03 evidence)',
+      pat  => qr/Restart for .* disallowed by protocol handler|Connect mode: blocking LMS-side restart for 'rew'/, count => 1 },
+    # (c) plan 96.4-07, D-16: the account crossfade state SpotOn reads and logs (`Spotify account crossfade: <state>`, WARN or INFO).
+    #     Absence reads "nicht gefunden im Fenster", never "crossfade is off".
+    { name => 'server.log: 96.4 account crossfade state line (SpotOn; plan 96.4-07, D-16)',
+      pat  => qr/Spotify account crossfade: /,                                       count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -968,6 +986,21 @@ my @DMN_CATS = (
     # the lines were only counted, never printed (rule 4). The title carries none of the literals the pattern matches.
     { name => 'Daemon-Log: phase-95 stream opening anatomy (request, backlog drain, serial switch, position resync; helper)',
       pat  => qr/\[spoton\/unified\] \/stream: GET request received|\[spoton\/unified\] \/stream: relay starting, drained |\[spoton\/unified\] OGG serial change: \d+ -> \d+|\[spoton\] \/stream relay start \S+ resyncing LMS position/, count => 1 },
+    # 96.4-05 (D-05 evidence, Soloist daemon with diagnosticMode 1 / -v): the audio-transition decision the daemon takes for the
+    # title end (`getAudioTransition: <kind> (<reason>)`, e.g. `gapless (album)`, `crossfade (crossfade setting < length)`, `none (no
+    # conditions matched)`) and the preparation it starts for it (`onPrepareTransition(<kind>)`). Before this entry the lines were
+    # only counted (rule 4). Absence reads "nicht gefunden im Fenster" (daemon not run verbose, or no title end in the window),
+    # never "no transition was chosen". The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 96.4 Soloist audio transition choice and preparation (D-05 evidence)',
+      pat  => qr/getAudioTransition: |onPrepareTransition\(/,                        count => 1 },
+    # 96.4-05 (plan 96.4-03): the four helper diag lines of the stream relay, message text only (`[spoton/unified]`): `/stream: late
+    # skip armed ..` (a skip that arrived after the relay start left its mark), `/stream: relay start resync cancelled ..` (the GH
+    # #128 position resync dropped), `/stream: relay_active was true - taking over relay_gen ..` (a new GET found the old relay
+    # still active) and `effective settings: passthrough=..` (the settings the helper runs with). Before this entry the lines
+    # were only counted (rule 4). Absence reads "nicht gefunden im Fenster", never "the helper did not do it". The title carries
+    # none of the literals the pattern matches.
+    { name => 'Daemon-Log: 96.4 helper stream diag lines (late skip, cancelled resync, relay takeover, effective settings; plan 96.4-03)',
+      pat  => qr/\[spoton\/unified\] \/stream: late skip armed |\[spoton\/unified\] \/stream: relay start resync cancelled |\[spoton\/unified\] \/stream: relay_active was true - taking over relay_gen |\[spoton\/unified\] effective settings: passthrough=/, count => 1 },
     # 95-04 (D-95-03, CONN-03, GH #236): the helper's old-serial drop after a skip-driven relay start, four INFO lines
     # (`[spoton/unified]`, message text only): `/control/next|prev: skip mark armed gen=.. s0=.. ttl_ms=3000` (a next/prev that
     # reached a live Spirc left the mark), `/stream: skip filter armed relay_gen=.. gen=.. s0=.. at=start|loop` (the relay now drops

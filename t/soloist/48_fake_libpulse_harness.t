@@ -227,7 +227,7 @@ fail("harness: $_") for @fail;
 
 is($run_rc, 0, 'harness exits 0') or diag($out);
 like($out, qr/^All fake-libpulse HTTP mode tests passed$/m, 'harness reports all tests passed');
-cmp_ok(scalar(@ok), '>=', 161, 'harness ran at least the 161 known checks') or diag($out);
+cmp_ok(scalar(@ok), '>=', 163, 'harness ran at least the 163 known checks') or diag($out);
 note("harness main run took ${elapsed}s (wrapper timeout ${limit}s)");
 if ($timeout) {
     cmp_ok($elapsed, '<=', $limit - 15, 'harness main run leaves at least 15 s under the wrapper timeout')
@@ -398,6 +398,8 @@ for my $want (
     qr/^ok: dup: DUP-C26 when the promoted follower fails on the rewrite of the chunk, the second follower is promoted and gets the chunk: it is not closed with the client \(/m,
     qr/^ok: dup: DUP-C27 with an attached client and no audio, a request for a new title is not closed unanswered by its own repeat 57 ms later: in twelve starts at different loop phases the first request always gets its header \(/m,
     qr/^ok: dup: DUP-C28 a connection that sent nothing and is reset in the slot does not take the next request with it: in twelve starts the title request always gets its header \(/m,
+    qr/^ok: dup: DUP-C29 a title request whose head arrives after its repeat connected is answered, not closed: in four settings of six starts \(head 1 ms or 20 ms after the repeat's connect, client attached or not\) the first request always gets its header \(/m,
+    qr/^ok: dup: DUP-C30 with the slot and the parking place taken, a third request for the same title waits and is answered: the two repeats are kept as followers, at most one connection is parked, and connections that never send a head are dropped after the request timeout, not earlier \(/m,
     qr/^ok: connect top-up: an ff above NEAR_END_FF_MS_MAX is asked as the cap \(asked=10000\)/m,
     qr/^ok: connect top-up: a stream younger than EARLY_END_MIN_STREAM_MS is refused \(refused reason=young_stream\), the sink keeps its audio/m,
     qr/^ok: connect top-up: without an attached client the request is refused \(refused reason=no_client\)/m,
@@ -546,10 +548,64 @@ for my $want (
         or diag("connect-only exit=$crc ok=$cok output:\n$cout");
 }
 
-# 96.2 (GH #245): the three repeat-request mutants, in dup-only mode (FAKE_LIBPULSE_TEST_DUP_ONLY=1). Each cuts one marked block: `96.2 DUP`
+# 96.4-09 (IN-01, Fable review): the takeover mutant must still be caught when the test or the machine stalls between the flush and the
+# attach (a loaded full-suite run). The cell used a 1000 ms window and a 120 ms attach: a stall of about 880 ms let the window close the
+# old client first, the mutant's line then behaved like the real block, and the mutant exited 0. The hook FAKE_LIBPULSE_TEST_C11_STALL_MS
+# (test code only) adds that stall; the mutant MUST fail R2-C11 with a 1100 ms stall, the real binary MUST pass it.
+{
+    open(my $sfh, '<', $src) or die "cannot read $src: $!";
+    my $code = do { local $/; <$sfh> };
+    close $sfh;
+    my $cut  = $code;
+    my $nrep = ($cut =~ s{/\* D-34 R2_TAKEOVER_BEGIN \*/.*?/\* D-34 R2_TAKEOVER_END \*/}{if (!was_supersede && g_flush_disconnect) g_flush_disconnect = 0;\n}s) || 0;
+    is($nrep, 1, '96.4-09 IN-01: the takeover mutant source differs at exactly the marked block');
+    my ($mcompiled, $mout, $mrc) = (0, '', 0);
+    if ($nrep == 1) {
+        my $msrc = "$tmp/fake-libpulse-c11-stall-mutant.c";
+        my $mbin = "$tmp/fake-libpulse-c11-stall-mutant";
+        open(my $mfh, '>', $msrc) or die "cannot write $msrc: $!";
+        print $mfh $cut;
+        close $mfh;
+        my $mbuild = `"$cc" -O2 -Wall -Wextra -DFAKE_LIBPULSE_TEST -o "$mbin" "$msrc" -lpthread -lm 2>&1`;
+        $mcompiled = (($? >> 8) == 0 && -x $mbin) ? 1 : 0;
+        diag($mbuild) unless $mcompiled;
+        if ($mcompiled) {
+            $mout = `FAKE_LIBPULSE_TEST_C11_STALL_MS=1100 FAKE_LIBPULSE_TEST_CONNECT_ONLY=1 $timeout"$mbin" 2>&1`;
+            $mrc  = $? >> 8;
+        }
+    }
+    ok($mcompiled, '96.4-09 IN-01: the takeover mutant (with the stall hook) compiles');
+    ok(($mcompiled && $mrc != 0 && $mout =~ /^FAIL: connect: R2-C11 /m) ? 1 : 0,
+       '96.4-09 IN-01: the takeover mutant still fails R2-C11 when the attach lands 1100 ms late')
+        or diag("mutant exit=$mrc output:\n$mout");
+
+    my $sout = `FAKE_LIBPULSE_TEST_C11_STALL_MS=1100 FAKE_LIBPULSE_TEST_CONNECT_ONLY=1 $timeout"$bin" 2>&1`;
+    my $src_rc = $? >> 8;
+    ok(($src_rc == 0 && $sout =~ /^ok: connect: R2-C11 /m && $sout !~ /^FAIL: /m) ? 1 : 0,
+       '96.4-09 IN-01: the real binary passes every connect cell with the same 1100 ms stall')
+        or diag("stalled connect-only exit=$src_rc output:\n$sout");
+}
+
+# 96.4-02 (D-15, 96.2-REVIEW WR-03): the stream socket's listen backlog is 16 (a burst of connects waits in the kernel queue instead of
+# a dropped SYN and its one second retry), and the loop still takes ONE connection per pass: the accept block holds a single
+# _pending_accept call, guarded by the hold. A backlog of one must not come back.
+{
+    open(my $pfh, '<', $src) or die "cannot read $src: $!";
+    my $psrc = do { local $/; <$pfh> };
+    close $pfh;
+    my $l16 = () = $psrc =~ /listen\(fd, 16\)/g;
+    is($l16, 1, '96.4 D-15 the stream socket listens with backlog 16 (listen(fd, 16), once)');
+    unlike($psrc, qr/listen\(fd, 1\)/, '96.4 D-15 no listen backlog of one remains');
+    my $acc = () = $psrc =~ /_pending_accept\(&pending, client_fd, "preempt"\)/g;
+    is($acc, 1, '96.4 D-15 the loop accepts through one _pending_accept call per pass (the accept block stays single)');
+    like($psrc, qr/if \(!hold_newcomer\) \{\s*_pending_accept\(&pending, client_fd, "preempt"\);\s*\}/,
+         '96.4 D-15 that one accept sits under the hold (a taken slot and park keep the newcomer in the backlog)');
+}
+
+# 96.2 (GH #245) and 96.4-02 (D-14): the repeat-request mutants (three from 96.2, MUT_PARK from 96.4, each row with its marker prefix), in dup-only mode (FAKE_LIBPULSE_TEST_DUP_ONLY=1). Each cuts one marked block: `96.2 DUP`
 # (a repeat and a HEAD take the stream over again) MUST fail C1, `96.2 FOLLOW_CLOSE` (the follower stays open when the client is closed by
 # the shim) C9, `96.2 FOLLOW_PROMOTE` (the follower is not promoted when the client goes) C8. The unmutated binary MUST pass all twenty dup
-# cells in that mode. Each check also proves that the source differs from the real one at exactly one marked block.
+# cells in that mode. `96.4 PARK` (a stream newcomer is parked instead of closing the occupant) MUST fail C29. Each check also proves that the source differs from the real one at exactly one marked block.
 {
     open(my $sfh, '<', $src) or die "cannot read $src: $!";
     my $code = do { local $/; <$sfh> };
@@ -559,14 +615,17 @@ for my $want (
         [ 'MUT_DUP',            'DUP',            qr/^FAIL: dup: DUP-C1 /m, 'the repeat rule (a repeat takes the stream over again and cuts the first client)' ],
         [ 'MUT_FOLLOW_CLOSE',   'FOLLOW_CLOSE',   qr/^FAIL: dup: DUP-C9 /m, 'the follower close (the follower outlives a bounded EOF of the client)' ],
         [ 'MUT_FOLLOW_PROMOTE', 'FOLLOW_PROMOTE', qr/^FAIL: dup: DUP-C8 /m, 'the promotion (the follower is lost when the first client goes)' ],
+        [ 'MUT_PARK',           'PARK',           qr/^FAIL: dup: DUP-C29 /m, 'the parking place (a late stream head is settled closed again)', '96\.4' ],
     ) {
-        my ($label, $tag, $want, $what) = @$m;
-        my $begins = () = $code =~ /96\.2 ${tag}_BEGIN/g;
-        my $ends   = () = $code =~ /96\.2 ${tag}_END/g;
+        my ($label, $tag, $want, $what, $pfx) = @$m;
+        $pfx //= '96\.2';                      # 96.4-02: each row carries its own marker prefix (the phase that wrote the block)
+        (my $ph = $pfx) =~ s/\\//g;               # '96\.4' -> '96.4' for the test names
+        my $begins = () = $code =~ /${pfx} ${tag}_BEGIN/g;
+        my $ends   = () = $code =~ /${pfx} ${tag}_END/g;
         my $cut    = $code;
-        my $nrep   = ($cut =~ s{/\* 96\.2 ${tag}_BEGIN \*/.*?/\* 96\.2 ${tag}_END \*/}{}s) || 0;
+        my $nrep   = ($cut =~ s{/\* ${pfx} ${tag}_BEGIN \*/.*?/\* ${pfx} ${tag}_END \*/}{}s) || 0;
         my $one    = ($begins == 1 && $ends == 1 && $nrep == 1 && $cut ne $code) ? 1 : 0;
-        ok($one, "96.2 dup: the $label mutant source differs from the real source at exactly one marked block")
+        ok($one, "$ph dup: the $label mutant source differs from the real source at exactly one marked block")
             or diag("begin markers=$begins end markers=$ends replaced=$nrep");
 
         my ($mcompiled, $mout, $mrc) = (0, '', 0);
@@ -585,17 +644,17 @@ for my $want (
                 $mrc  = $? >> 8;
             }
         }
-        ok($mcompiled, "96.2 dup: the $label mutant compiles");
+        ok($mcompiled, "$ph dup: the $label mutant compiles");
         ok(($mcompiled && $mrc != 0 && $mout =~ $want) ? 1 : 0,
-           "96.2 dup: the $label mutant fails its cell: $what")
+           "$ph dup: the $label mutant fails its cell: $what")
             or diag("mutant exit=$mrc output:\n$mout");
     }
 
     my $dout = `FAKE_LIBPULSE_TEST_DUP_ONLY=1 $timeout"$bin" 2>&1`;
     my $drc  = $? >> 8;
     my $dok  = () = $dout =~ /^ok: dup: DUP-C\d+ /mg;
-    ok(($drc == 0 && $dok == 28 && $dout !~ /^FAIL: /m) ? 1 : 0,
-       '96.2 dup: the unmutated harness passes all twenty-eight dup cells in dup-only mode')
+    ok(($drc == 0 && $dok == 30 && $dout !~ /^FAIL: /m) ? 1 : 0,
+       '96.2 dup: the unmutated harness passes all thirty dup cells in dup-only mode')
         or diag("dup-only exit=$drc ok=$dok output:\n$dout");
 }
 

@@ -702,6 +702,13 @@ sub leaveBrowse {
     delete @{ $self->observed }{qw(hangPre hangReplays playingSince)};
     $self->mode('idle');
     $self->wanted({});
+    # 96.4 D-08 (96-REVIEW WR-02): LMS left the title while a requestTrack is still deferred behind
+    # the daemon's login - the stop (or the loss of control) wins, the login must not start it
+    # afterwards. Released LAST, after mode idle and wanted {}: the errorCb can re-enter
+    # requestTrack (LMS asks for the next title), and that call must see the idle state (Pitfall 4).
+    # The queue keeps its place; the lazy resume record is re-armed by the wrapped errorCb
+    # (DaemonManager::_lazyResumeWrapCbs, every reason except `superseded`, D-09).
+    $self->_releaseDeferredTrackRequest('stopped');
 }
 
 # _forgetOwnQueue($self, $why) -- 84.2-01 (CAUSE-3, D-04): SpotOn forgets
@@ -908,6 +915,10 @@ sub _releaseDeferredTrackRequest {
     if (my $deferred = $self->_deferredTrackRequest) {
         Slim::Utils::Timers::killTimers($self, \&_wsRetryTimeout);
         $self->_deferredTrackRequest(undef);
+        # 96.4 D-08: one line per release - the user's stop or power-off ending a deferred play must be readable
+        main::INFOLOG && $log->is_info && $log->info(
+            "Control: deferred play released (" . ($reason // '?') . ") (" . ($self->mac // '?') . ")"
+        );
         $self->_fireCbs($deferred->{opts}, 'errorCb', 'PROBLEM_OPENING', $reason);
     }
 }
@@ -7547,6 +7558,15 @@ sub _onFramePlaybackState {
             }
             $self->_noteLoadState($uri, $msg->{status});    # 79-52: AFTER the keep decision of this frame
 
+            # 96.4 D-10 (95.1-04 RR1-WR-01): the new title is recorded BEFORE the emission below.
+            # _emitStart reads observed.track for startEmittedFor and for the Connect watchdog it
+            # arms; written after the emission both named the title the daemon had BEFORE this frame.
+            # The start-vs-change decision and prevId below keep reading the lexical $prev.
+            # 95-15 IN-02: the Connect top-up latch belongs to a title end; a new observed title drops it, so the same title
+            # coming round again (A, B, A) decides its next end afresh. Nothing else resets it at a title change.
+            delete $self->observed->{connectLeadFor} if !defined $prev || $prev ne $uri;
+            $self->observed->{track} = $uri;
+
             # Phase 82-03 flagged assumption (T-1, "Reconnect mitten in
             # einer Connect-Session"): mirrors track_changed's start-vs-
             # change branch exactly, so a WS reconnect mid-session (a prior
@@ -7570,10 +7590,6 @@ sub _onFramePlaybackState {
             }
 
             $self->_noteItemKind($uri);    # 79-68
-            # 95-15 IN-02: the Connect top-up latch belongs to a title end; a new observed title drops it, so the same title
-            # coming round again (A, B, A) decides its next end afresh. Nothing else resets it at a title change.
-            delete $self->observed->{connectLeadFor} if !defined $prev || $prev ne $uri;
-            $self->observed->{track} = $uri;
             $self->_clearAutoplayPausedUnless($uri);    # 84-26 R2 clear (b)
 
             # 83.1-04 (D-B1, Fall-3): learn the track's length the moment a
@@ -7915,7 +7931,18 @@ sub _onFrameAuthState {
             # burn the one retry shot against a still-unpaired daemon
             # (Runde 2, Warning 1) -- this hook fires only once `paired`
             # is genuinely true.
-            if (my $deferred = $self->_deferredTrackRequest) {
+            # 96.4 D-08 (96-REVIEW WR-02, user decision 2026-12-08 "Korrektur"): a player found OFF at
+            # the login was switched off by the user while the daemon started - that wins over the
+            # deferred play. The deferral ends through the one release path (reason `player switched
+            # off`, one INFO line, the errorCb fires): no power command, no controller play, no playmode
+            # call (playmode's own bare power(1), Source.pm:79, would switch it on too) and no
+            # _reconcile. The queue keeps its place and the lazy resume record is re-armed by the
+            # wrapped errorCb (D-09).
+            my $offClient = $self->_deferredTrackRequest ? Slim::Player::Client::getClient($self->mac) : undef;
+            if ($offClient && $offClient->can('power') && !$offClient->power) {
+                $self->_releaseDeferredTrackRequest('player switched off');
+            }
+            elsif (my $deferred = $self->_deferredTrackRequest) {
                 Slim::Utils::Timers::killTimers($self, \&_wsRetryTimeout);
                 $self->_deferredTrackRequest(undef);
                 # get-state-statt-play.md "## Direction (ii) Investigation
@@ -7979,11 +8006,8 @@ sub _onFrameAuthState {
                     my $idx  = $same ? $self->_deferredIndex($client, $deferred) : undef;
                     if (defined $idx) {
                         my $posMs = $deferred->{position_ms} // 0;
-                        # RR6-IN-01: power on the way LMS's own jump does (Commands.pm:943-944), the
-                        # no-play form. playmode's bare $client->power(1) (Source.pm:79) runs
-                        # resumeOnPower (Player.pm:297), which can issue its own play and jump in
-                        # front of this one; the command also does the Jive refresh (Commands.pm:2620).
-                        $client->execute([ 'power', 1, 1 ]) if $client->can('power') && !$client->power;
+                        # 96.4 D-08: no power-on here any more. A player that was off at the login ends the
+                        # deferral above (`player switched off`); this branch only runs for a player that is on.
                         $client->controller->play($idx, ($posMs > 0 ? { timeOffset => $posMs / 1000 } : undef));
                     }
                     else {

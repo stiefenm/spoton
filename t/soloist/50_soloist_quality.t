@@ -60,6 +60,7 @@ package Slim::Utils::Log;
 use parent 'Exporter';
 our @EXPORT_OK = qw(logger);
 our @logged = ();
+our @warned = ();    # 96.4 D-16: only warn() fills it, so a test can tell a WARN from an INFO
 sub import {
     my $class = shift;
     my $caller = caller;
@@ -69,7 +70,7 @@ sub import {
 sub addLogCategory { return bless {}, 'Slim::Utils::Log' }
 sub logger { return bless {}, 'Slim::Utils::Log' }
 sub info  { push @logged, $_[1] if defined $_[1]; }
-sub warn  { push @logged, $_[1] if defined $_[1]; }
+sub warn  { push @logged, $_[1] if defined $_[1]; push @warned, $_[1] if defined $_[1]; }
 sub error { push @logged, $_[1] if defined $_[1]; }
 sub debug { push @logged, $_[1] if defined $_[1]; }
 sub is_info  { 1 }
@@ -506,6 +507,8 @@ unshift @INC, $stub_dir, $project_dir;
     our (@scheduled, @hooks, $hold_min, @held, @killed);
     package Time::HiRes;
     our $clock;
+    package Slim::Utils::Log;
+    our @warned;
 }
 
 # Force-load the controllable stubs up front (Quality.pm runtime-requires
@@ -568,6 +571,8 @@ sub reset_all {
     $Plugins::SpotOn::API::Login5::mock_fail_detail = undef;
     $Plugins::SpotOn::API::Login5::mock_token ='mock-login5-bearer-token-should-never-be-logged';
     @Slim::Utils::Log::logged = ();
+    @Slim::Utils::Log::warned = ();
+    $Q->_resetCrossfade if $Q->can('_resetCrossfade');
     %Slim::Player::Client::clients = ();
     %Plugins::SpotOn::Soloist::paired_unknown = ();
     Slim::Utils::Timers::reset_timers();
@@ -2742,6 +2747,228 @@ subtest 'ca5-36: (R4 WR-02) a token failure that is NOT transient stays no_token
         is($Q->_unreachableTriesFor($mac), undef, "$label: no retry budget used");
         is($Q->noticeFor($mac)->{kind}, 'no_token', "$label: the notice stays no_token");
     }
+};
+
+# ============================================================
+# 96.4 D-16 (SC3, GH #245): the account's crossfade state is read read-only on
+# the Soloist login flank (GetSettingsDeviceSelection through the gate), decoded
+# (field 3 -> field 10), cached per account and reported once per change.
+# ============================================================
+
+# The request body usersettings-read.pl:44 sends: field 2 = packed 9,10,11, field 5 = 1.
+sub cf_request_body { return f(2, 2, pack('C*', 9, 10, 11)) . f(5, 0, 1); }
+# The server's answer shapes (field 3 = user_settings; 10 = crossfade, 11 = duration).
+# ON sample of 96.4-06-FINDINGS.md: crossfade=1 duration_ms=10000; OFF reads field 10 absent, duration 5000.
+sub cf_on_sample  { return f(3, 2, f(10, 0, 1) . f(11, 0, 10000)); }
+sub cf_off_sample { return f(3, 2, f(11, 0, 5000)); }
+sub cf_reset {
+    reset_all();
+    $prefs->set('activeAccount', 'acct-A');
+}
+sub cf_reads  { return grep { $_->{url} =~ m{/GetSettingsDeviceSelection$} } @Slim::Networking::SimpleAsyncHTTP::requests; }
+sub cf_writes { return grep { $_->{url} =~ m{/WriteDeviceValue$} } @Slim::Networking::SimpleAsyncHTTP::requests; }
+sub cf_set_answer { $Slim::Networking::SimpleAsyncHTTP::read_content = $_[0]; }
+
+subtest '96.4 D-16 account crossfade read: decoder and request shape' => sub {
+    cf_reset();
+
+    # decoder table (proto3 default omission like W30; Pitfall 2: field 11 alone never reads on)
+    is($Q->_decodeCrossfade(cf_on_sample()), 'on', '96.4 D-16 decode: the ON sample (field 10 = 1, duration 10000) reads on');
+    is($Q->_decodeCrossfade(f(3, 2, f(9, 0, 1) . f(10, 0, 1))), 'on', '96.4 D-16 decode: field 10 = 1 beside the gapless field reads on');
+    is($Q->_decodeCrossfade(cf_off_sample()), 'off', '96.4 D-16 decode: only field 11 = 5000 (OFF sample, field 10 absent) reads off');
+    is($Q->_decodeCrossfade(f(3, 2, f(10, 0, 0) . f(11, 0, 10000))), 'off', '96.4 D-16 decode: field 10 = 0 reads off even with a 10 s duration stored');
+    is($Q->_decodeCrossfade(f(3, 2, '')), 'off', '96.4 D-16 decode: an empty user_settings message (all defaults) reads off');
+    is($Q->_decodeCrossfade(f(1, 2, 'x')), 'unknown', '96.4 D-16 decode: field 3 absent reads unknown');
+    is($Q->_decodeCrossfade(f(3, 2, f(10, 0, 2))), 'unknown', '96.4 D-16 decode: field 10 = 2 reads unknown');
+    is($Q->_decodeCrossfade("\xff\xff\xff"), 'unknown', '96.4 D-16 decode: garbage bytes read unknown');
+    is($Q->_decodeCrossfade(''), 'unknown', '96.4 D-16 decode: an empty answer reads unknown');
+
+    is($Q->_encodeUserSettingsRead, cf_request_body(), '96.4 D-16 encode: the body is the exact bytes of usersettings-read.pl (field 2 = 9,10,11; field 5 = 1)');
+
+    # request shape: one gated read, no write anywhere
+    my $mac = '00:AA:D1:00:00:01';
+    MockClient->new($mac, 'player-d16-a');
+    cf_set_answer(cf_on_sample());
+    $Q->checkCrossfade($mac);
+    assert_cb_ok('96.4 D-16 request shape');
+    my @reads = cf_reads();
+    is(scalar(@reads), 1, '96.4 D-16 request: exactly one GetSettingsDeviceSelection request');
+    is($reads[0]{body}, cf_request_body(), '96.4 D-16 request: the posted body equals the usersettings-read.pl bytes');
+    like($reads[0]{headers}{Authorization} // '', qr/^Bearer /, '96.4 D-16 request: Authorization header is a Bearer token');
+    is_deeply(\@Plugins::SpotOn::API::SpClient::gate_calls, ['playback-settings GetSettingsDeviceSelection'],
+        '96.4 D-16 request: it went through SpClient->gate, once');
+    is(scalar(cf_writes()), 0, '96.4 D-16 request: no WriteDeviceValue request at all (never an account write)');
+    is($Q->crossfadeState, 'on', '96.4 D-16 request: crossfadeState reads on afterwards');
+};
+
+subtest '96.4 D-16 account crossfade read: WARN once per change, cache, in-flight guard' => sub {
+    cf_reset();
+    my ($mac1, $mac2) = ('00:AA:D2:00:00:01', '00:AA:D2:00:00:02');
+    MockClient->new($mac1, 'player-d16-b1');
+    MockClient->new($mac2, 'player-d16-b2');
+    my $token = $Plugins::SpotOn::API::Login5::mock_token;
+
+    # off -> on: one WARN
+    cf_set_answer(cf_on_sample());
+    $Q->checkCrossfade($mac1);
+    my @on = grep { /^Spotify account crossfade: on/ } @Slim::Utils::Log::warned;
+    is(scalar(@on), 1, '96.4 D-16 warn: off -> on writes one WARN line starting "Spotify account crossfade: on"');
+    like($on[0] // '', qr/GH #245/, '96.4 D-16 warn: the WARN names GH #245');
+    like($on[0] // '', qr/Crossfade off in the Spotify app/, '96.4 D-16 warn: the WARN names the fix');
+    unlike($on[0] // '', qr/[\x{2013}\x{2014}]/, '96.4 D-16 warn: plain hyphens only');
+
+    # a second flank (another player) while on and inside the TTL: no request, no second WARN
+    $Q->checkCrossfade($mac2);
+    is(scalar(cf_reads()), 1, '96.4 D-16 warn: a further flank inside CROSSFADE_TTL sends no request');
+    is(scalar(grep { /^Spotify account crossfade: on/ } @Slim::Utils::Log::warned), 1, '96.4 D-16 warn: and writes no second WARN');
+
+    # TTL over, still on: re-read, no repeated WARN
+    $Time::HiRes::clock += 601;
+    $Q->checkCrossfade($mac1);
+    is(scalar(cf_reads()), 2, '96.4 D-16 warn: after CROSSFADE_TTL the account is read again');
+    is(scalar(grep { /^Spotify account crossfade: on/ } @Slim::Utils::Log::warned), 1, '96.4 D-16 warn: still on writes no further WARN');
+
+    # on -> off: one INFO, no WARN
+    $Time::HiRes::clock += 601;
+    cf_set_answer(cf_off_sample());
+    $Q->checkCrossfade($mac1);
+    is(scalar(grep { $_ eq 'Spotify account crossfade: off' } @Slim::Utils::Log::logged), 1, '96.4 D-16 warn: on -> off writes one INFO "Spotify account crossfade: off"');
+    is(scalar(@Slim::Utils::Log::warned), 1, '96.4 D-16 warn: the change back is not a WARN');
+    is($Q->crossfadeState, 'off', '96.4 D-16 warn: crossfadeState reads off');
+
+    # off -> on again: a new WARN
+    $Time::HiRes::clock += 601;
+    cf_set_answer(cf_on_sample());
+    $Q->checkCrossfade($mac1);
+    is(scalar(grep { /^Spotify account crossfade: on/ } @Slim::Utils::Log::warned), 2, '96.4 D-16 warn: a new change to on warns again');
+    is(scalar(cf_writes()), 0, '96.4 D-16 warn: no write request in the whole run');
+    ok(!(grep { index($_, $token) >= 0 } @Slim::Utils::Log::logged), '96.4 D-16 warn: the bearer token is in no logged line');
+    ok(!(grep { /acct-A/ } @Slim::Utils::Log::logged), '96.4 D-16 warn: no logged line names the account');
+
+    # in-flight guard: two players flank before the answer -> one request, one WARN
+    cf_reset();
+    MockClient->new($mac1, 'player-d16-b1');
+    MockClient->new($mac2, 'player-d16-b2');
+    cf_set_answer(cf_on_sample());
+    $Slim::Networking::SimpleAsyncHTTP::defer = 1;
+    $Q->checkCrossfade($mac1);
+    $Q->checkCrossfade($mac2);
+    is(scalar(cf_reads()), 1, '96.4 D-16 in-flight: two flanks before the answer send one request');
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::pending), 1, '96.4 D-16 in-flight: and exactly one is open');
+    Slim::Networking::SimpleAsyncHTTP::complete_next();
+    $Q->checkCrossfade($mac2);
+    is(scalar(cf_reads()), 1, '96.4 D-16 in-flight: after the answer the cached state serves the next flank');
+    is(scalar(grep { /^Spotify account crossfade: on/ } @Slim::Utils::Log::warned), 1, '96.4 D-16 in-flight: one WARN for both players');
+
+    # backend librespot: nothing is sent
+    cf_reset();
+    MockClient->new($mac1, 'player-d16-b1');
+    $prefs->set('backend', 'librespot');
+    $Q->checkCrossfade($mac1);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, '96.4 D-16 backend: librespot sends nothing');
+    is_deeply(\@Plugins::SpotOn::API::SpClient::gate_calls, [], '96.4 D-16 backend: and passes no gate');
+};
+
+subtest '96.4-09 WR-03 account crossfade: the last known state outlives the freshness window' => sub {
+    cf_reset();
+    my $mac = '00:AA:D2:00:00:09';
+    MockClient->new($mac, 'player-wr03');
+    my @sets;
+    my $orig = \&Slim::Utils::Cache::set;
+    no warnings 'redefine';
+    local *Slim::Utils::Cache::set = sub { push @sets, [ $_[1], $_[3] ]; goto &$orig; };
+    use warnings 'redefine';
+
+    cf_set_answer(cf_on_sample());
+    $Q->checkCrossfade($mac);
+    is($Q->crossfadeState, 'on', '96.4-09 WR-03: the read answered on');
+    ok($Q->can('crossfadeFresh') && $Q->crossfadeFresh, '96.4-09 WR-03: right after the read the state is fresh');
+    my ($ttl) = map { $_->[1] } grep { $_->[0] =~ /crossfade/ } @sets;
+    cmp_ok($ttl // 0, '>=', 3600, '96.4-09 WR-03: the cache keeps the entry far beyond the 600 s freshness window');
+
+    # the usual case: the page is opened long after the login flank
+    $Time::HiRes::clock += 700;
+    is($Q->crossfadeState, 'on', '96.4-09 WR-03: past the window the last known state is still reported (notice and diagnostic line)');
+    ok(!($Q->can('crossfadeFresh') && $Q->crossfadeFresh), '96.4-09 WR-03: ... but it is no longer fresh');
+
+    # a re-read that fails does not blank it either
+    $Slim::Networking::SimpleAsyncHTTP::read_mode  = 'error';
+    $Slim::Networking::SimpleAsyncHTTP::read_error = 'Connection refused';
+    my $before = scalar(cf_reads());
+    $Q->checkCrossfade($mac);
+    is(scalar(cf_reads()), $before + 1, '96.4-09 WR-03: the stale state triggers one re-read');
+    is($Q->crossfadeState, 'on', '96.4-09 WR-03: a failed re-read keeps the last known state');
+    $Slim::Networking::SimpleAsyncHTTP::read_mode  = 'success';
+    $Slim::Networking::SimpleAsyncHTTP::read_error = '';
+
+    # a successful re-read replaces it
+    $Time::HiRes::clock += 301;
+    cf_set_answer(cf_off_sample());
+    $Q->checkCrossfade($mac);
+    is($Q->crossfadeState, 'off', '96.4-09 WR-03: a successful re-read replaces the state');
+    ok($Q->can('crossfadeFresh') && $Q->crossfadeFresh, '96.4-09 WR-03: ... and it is fresh again');
+};
+
+subtest '96.4 D-16 account crossfade read: failure never reads on, negative cache (P-01)' => sub {
+    cf_reset();
+    my ($mac1, $mac2) = ('00:AA:D3:00:00:01', '00:AA:D3:00:00:02');
+    MockClient->new($mac1, 'player-d16-c1');
+    MockClient->new($mac2, 'player-d16-c2');
+    my $token = $Plugins::SpotOn::API::Login5::mock_token;
+
+    # an unreachable answer: unknown, one INFO with the class, no WARN
+    $Slim::Networking::SimpleAsyncHTTP::read_mode  = 'error';
+    $Slim::Networking::SimpleAsyncHTTP::read_error = 'Connection refused';
+    $Q->checkCrossfade($mac1);
+    assert_cb_ok('96.4 D-16 unreachable');
+    is(scalar(cf_reads()), 1, '96.4 D-16 failure: the first flank sends one request');
+    ok(!defined $Q->crossfadeState, '96.4 D-16 failure: an unreachable answer leaves the state unknown, never on');
+    is(scalar(@Slim::Utils::Log::warned), 0, '96.4 D-16 failure: no WARN');
+    is(scalar(grep { /^Spotify account crossfade: read failed \(unreachable\)$/ } @Slim::Utils::Log::logged), 1,
+        '96.4 D-16 failure: one INFO with the error class');
+    ok(!(grep { index($_, $token) >= 0 } @Slim::Utils::Log::logged), '96.4 D-16 failure: the bearer token is in no logged line');
+
+    # negative cache: a flank and the settings-render path inside CROSSFADE_FAIL_TTL send nothing
+    $Time::HiRes::clock += 299;
+    $Q->checkCrossfade($mac2);
+    $Q->checkCrossfade($mac1);
+    is(scalar(cf_reads()), 1, '96.4 D-16 negative cache: a flank and a direct call 299 s after a failed read send no request');
+
+    # another account is not blocked by this one's failure
+    $prefs->set('activeAccount', 'acct-B');
+    $Slim::Networking::SimpleAsyncHTTP::read_mode = 'success';
+    cf_set_answer(cf_off_sample());
+    $Q->checkCrossfade($mac1);
+    is(scalar(cf_reads()), 2, '96.4 D-16 negative cache: the bound is per account (another account reads at once)');
+    $prefs->set('activeAccount', 'acct-A');
+
+    # 301 s after the failure: one request, and a second flank during that read sends none
+    $Time::HiRes::clock += 2;
+    $Slim::Networking::SimpleAsyncHTTP::defer = 1;
+    cf_set_answer(cf_on_sample());
+    $Q->checkCrossfade($mac1);
+    $Q->checkCrossfade($mac2);
+    is(scalar(cf_reads()), 3, '96.4 D-16 negative cache: at +301 s exactly one flank sends one request, a second during that read none');
+    Slim::Networking::SimpleAsyncHTTP::complete_next();
+    is($Q->crossfadeState, 'on', '96.4 D-16 negative cache: the retry answers on');
+
+    # a garbage answer (unknown) is bounded the same way
+    cf_reset();
+    MockClient->new($mac1, 'player-d16-c1');
+    cf_set_answer("\xff\xff\xff");
+    $Q->checkCrossfade($mac1);
+    is(scalar(cf_reads()), 1, '96.4 D-16 unknown: a garbage answer was requested once');
+    ok(!defined $Q->crossfadeState, '96.4 D-16 unknown: and reads unknown, never on');
+    is(scalar(@Slim::Utils::Log::warned), 0, '96.4 D-16 unknown: no WARN');
+    $Time::HiRes::clock += 299;
+    $Q->checkCrossfade($mac1);
+    is(scalar(cf_reads()), 1, '96.4 D-16 unknown: no second request inside CROSSFADE_FAIL_TTL');
+    $Time::HiRes::clock += 2;
+    cf_set_answer(cf_off_sample());
+    $Q->checkCrossfade($mac1);
+    is(scalar(cf_reads()), 2, '96.4 D-16 unknown: one request after CROSSFADE_FAIL_TTL');
+    is($Q->crossfadeState, 'off', '96.4 D-16 unknown: the retry reads off');
+    is(scalar(cf_writes()), 0, '96.4 D-16 unknown: no write request');
 };
 
 $Time::HiRes::clock = undef;

@@ -860,6 +860,159 @@ sub onLoginFlank {
     });
 }
 
+# 96.4 CROSSFADE_BEGIN
+# D-16 / D-06 route (2), GH #245: the Spotify account's Crossfade setting makes
+# Soloist fade out a title about 10 s early when the next title in the LMS queue
+# is from another album. SpotOn only READS the account state here (never writes
+# it, D-06) and tells the user: log line, diagnostic report, settings notice.
+#
+# Read: GetSettingsDeviceSelection, body = field 2 (packed ids 9,10,11) + field
+# 5 = 1 (the bytes of tools/vm-rig/usersettings-read.pl). Answer: user_settings is
+# field 3, crossfade is field 10 inside it (1 = on; present-but-absent or 0 =
+# off, proto3 default omission like W30); field 11 (the duration, default 5000)
+# alone never reads on (Pitfall 2). Anything else is unknown.
+#
+# Rate (P-01): through _request, i.e. SpClient->gate. One read per account per
+# CROSSFADE_TTL; one request serves every player flanking at once (in-flight
+# guard); a failed or unknown read is not repeated for CROSSFADE_FAIL_TTL, equal
+# to UNREACHABLE_RATE_MIN_S so a 429-class failure is never retried inside the
+# lock, whoever asks (login flank or settings render).
+use constant CROSSFADE_TTL      => 600;
+use constant CROSSFADE_FAIL_TTL => 300;
+use constant CROSSFADE_STALE_S  => 120;    # an in-flight read whose answer never came is released after this
+use constant CROSSFADE_KEEP_S   => 86400;  # 96.4-09 WR-03: the last read state is kept this long for display and the report
+
+my %CROSSFADE_INFLIGHT;    # account => start time of the read in flight
+my %CROSSFADE_FAIL_AT;     # account => time of the last failed or unknown attempt
+my %CROSSFADE_LAST;        # account => last state read (on|off), for the once-per-change log lines
+
+sub _resetCrossfade {
+    %CROSSFADE_INFLIGHT = ();
+    %CROSSFADE_FAIL_AT  = ();
+    %CROSSFADE_LAST     = ();
+}
+
+sub _encodeUserSettingsRead {
+    require Plugins::SpotOn::API::ProtobufLite;
+    return Plugins::SpotOn::API::ProtobufLite::encode_field(2, 2, pack('C*', 9, 10, 11))
+         . Plugins::SpotOn::API::ProtobufLite::encode_field(5, 0, 1);
+}
+
+# _decodeCrossfade($class, $content) -> 'on' | 'off' | 'unknown'. Pure.
+sub _decodeCrossfade {
+    my ($class, $content) = @_;
+    require Plugins::SpotOn::API::ProtobufLite;
+
+    my $top = Plugins::SpotOn::API::ProtobufLite::parse_fields($content);
+    return 'unknown' unless $top;
+
+    my $settings = Plugins::SpotOn::API::ProtobufLite::field_first($top, 3);
+    return 'unknown' unless defined $settings;
+
+    my $inner = Plugins::SpotOn::API::ProtobufLite::parse_fields($settings);
+    return 'unknown' unless $inner;
+
+    my $value = Plugins::SpotOn::API::ProtobufLite::field_first($inner, 10);
+    return 'off' unless defined $value;    # proto3 omits a default (false) field
+    return 'unknown' unless $value =~ /^\d+$/;
+    return 'on'  if $value == 1;
+    return 'off' if $value == 0;
+    return 'unknown';
+}
+
+sub _crossfadeKey {
+    my ($class, $account) = @_;
+    return 'spoton_soloist_crossfade_' . ($account // '');
+}
+
+# _crossfadeEntry($class) -> the cached read of the active account ({ state, at }) or undef.
+sub _crossfadeEntry {
+    my ($class) = @_;
+    my $entry = $cache->get($class->_crossfadeKey($prefs->get('activeAccount') || ''));
+    return (ref $entry eq 'HASH' && defined $entry->{state} && defined $entry->{at}) ? $entry : undef;
+}
+
+# crossfadeState($class) -> 'on' | 'off' of the active account: the LAST READ state, whatever its age (undef when
+# the account was never read, or only failed or unknown). 96.4-09 WR-03 (Fable review): the settings notice and the
+# diagnostic line show this, so a page opened more than CROSSFADE_TTL after the login flank still shows what was read;
+# the age only decides whether to read again (crossfadeFresh).
+sub crossfadeState {
+    my ($class) = @_;
+    my $entry = $class->_crossfadeEntry or return undef;
+    return $entry->{state};
+}
+
+# crossfadeFresh($class) -> 1 while the last read is younger than CROSSFADE_TTL, else 0.
+sub crossfadeFresh {
+    my ($class) = @_;
+    my $entry = $class->_crossfadeEntry or return 0;
+    return (Time::HiRes::time() - $entry->{at} < CROSSFADE_TTL) ? 1 : 0;
+}
+
+# checkCrossfade($class, $mac) -- fire-and-forget read of the account's
+# crossfade state (login flank, settings render). Reads nothing unless the
+# backend is Soloist, the cached state is older than CROSSFADE_TTL, no read of
+# this account is in flight and the last failed or unknown attempt is older than
+# CROSSFADE_FAIL_TTL.
+sub checkCrossfade {
+    my ($class, $mac) = @_;
+
+    return unless (($prefs->get('backend') || 'librespot') eq 'soloist');
+
+    my $account = $prefs->get('activeAccount') || '';
+    my $now     = Time::HiRes::time();
+
+    return if $class->crossfadeFresh;
+    return if defined $CROSSFADE_INFLIGHT{$account} && $now - $CROSSFADE_INFLIGHT{$account} < CROSSFADE_STALE_S;
+    return if defined $CROSSFADE_FAIL_AT{$account}  && $now - $CROSSFADE_FAIL_AT{$account}  < CROSSFADE_FAIL_TTL;
+
+    $CROSSFADE_INFLIGHT{$account} = $now;
+    $CROSSFADE_FAIL_AT{$account}  = $now;    # the attempt stamp; a successful answer clears it
+
+    my $failed = sub {
+        my ($why) = @_;
+        delete $CROSSFADE_INFLIGHT{$account};
+        $CROSSFADE_FAIL_AT{$account} = Time::HiRes::time();
+        main::INFOLOG && $log->info("Spotify account crossfade: read failed ($why)");
+    };
+
+    my $answer = sub {
+        my ($content, $err) = @_;
+        if ($err) {
+            $failed->($err->{class} || 'error');
+            return;
+        }
+        my $state = $class->_decodeCrossfade($content);
+        if ($state eq 'unknown') {
+            $failed->('unknown_answer');
+            return;
+        }
+
+        delete $CROSSFADE_INFLIGHT{$account};
+        delete $CROSSFADE_FAIL_AT{$account};
+        $cache->set($class->_crossfadeKey($account), { state => $state, at => Time::HiRes::time() }, CROSSFADE_KEEP_S);
+
+        my $last = $CROSSFADE_LAST{$account} // '';
+        $CROSSFADE_LAST{$account} = $state;
+        if ($state eq 'on' && $last ne 'on') {
+            $log->warn('Spotify account crossfade: on - Soloist fades out titles about 10 s early when the next title in the LMS queue is from another album (GH #245). '
+                . 'Switch Crossfade off in the Spotify app (Settings - Playback). Spotify Connect playback is not changed by SpotOn.');
+        }
+        elsif ($state eq 'off' && $last eq 'on') {
+            main::INFOLOG && $log->info('Spotify account crossfade: off');
+        }
+    };
+
+    eval {
+        $class->_request('GetSettingsDeviceSelection', $class->_encodeUserSettingsRead, $answer);
+        1;
+    } or do {
+        $failed->('died');
+    };
+    return;
+}
+# 96.4 CROSSFADE_END
+
 # _attemptReconcile($class, $mac) -- queue one reconcile attempt, unless the
 # player is gone, the backend changed, the reconcile closed meanwhile, or the
 # player has no logged-in daemon of its own any more (a write would reach

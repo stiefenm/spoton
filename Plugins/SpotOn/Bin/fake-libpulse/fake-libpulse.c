@@ -2773,6 +2773,67 @@ static void _pending_settle(pending_conn_t *p, int client_fd, const char *via) {
     p->len = 0;
 }
 
+/* 96.4-02 (D-14, 96.2-REVIEW WR-01): the parking place. A stream newcomer that arrives while the
+ * slot's occupant is not a control request used to settle the occupant CLOSED (a FIN and no header),
+ * so a title request whose head came late was lost to its own repeat. Now the newcomer waits in this
+ * one extra slot (same struct, so from_loopback, peer_ip and its own start time travel with it):
+ *   - the slot frees      -> the parked connection moves in (_park_service);
+ *   - the parked head is complete and the occupant's is not -> they swap, so a silent occupant
+ *     (a port scanner, a player whose head is late) cannot hold a request that is ready;
+ *   - each connection is bounded by HTTP_REQUEST_TIMEOUT_MS from its own accept (a head that never
+ *     comes is dropped, slot and park alike);
+ *   - slot and park both taken -> a further newcomer is not accepted at all (the hold in the main
+ *     loop) and waits in the kernel listen backlog.
+ * Only the HTTP thread touches it. */
+static pending_conn_t g_park = { .fd = -1 };
+
+static void _park_trace(const char *what, int fd) {
+    if (g_debug_trace) {
+        char _ts[32];
+        _trace_ts(_ts, sizeof(_ts));
+        fprintf(stderr, "[fakepulse %s] client-park: %s fd=%d\n", _ts, what, fd);
+    }
+}
+
+static void _park_clear(void) {
+    g_park.fd = -1;
+    g_park.len = 0;
+    g_park.buf[0] = '\0';
+}
+
+/* Called once per loop pass of the HTTP thread and once per tick of the write helper. */
+static void _park_service(pending_conn_t *p) {
+    if (g_park.fd < 0) {
+        return;
+    }
+    _pending_try_read(&g_park);
+    if (g_park.fd < 0) {
+        _park_clear();      /* the parked connection went away before it sent a head */
+        return;
+    }
+    if (p->fd >= 0) {
+        _pending_try_read(p);   /* the occupant may have gone away or completed meanwhile */
+    }
+    if (p->fd < 0) {
+        *p = g_park;        /* the slot is free: the parked connection moves in */
+        _park_trace("moved in", p->fd);
+        _park_clear();
+        return;
+    }
+    if (_pending_head_complete(&g_park) && !_pending_head_complete(p)) {
+        pending_conn_t tmp = *p;    /* the parked request is ready and the occupant's head is not */
+        *p = g_park;
+        g_park = tmp;
+        _park_trace("swapped in", p->fd);
+        return;
+    }
+    if (!_pending_head_complete(&g_park) && _elapsed_ms(&g_park.started) >= HTTP_REQUEST_TIMEOUT_MS) {
+        _park_trace("timed out", g_park.fd);
+        close(g_park.fd);
+        _park_clear();
+    }
+}
+
 /* Accepts one queued connection into the pending slot (settling any
  * current occupant first, see _pending_settle). Returns 1 if a
  * connection was accepted. */
@@ -2832,6 +2893,18 @@ static int _pending_accept(pending_conn_t *p, int client_fd, const char *via) {
             (void)_pending_serve_control(&nc, client_fd, via);
             return 1;
         }
+        /* 96.4 PARK_BEGIN */
+        /* D-14: a stream newcomer does not cost the occupant its request. The occupant is read once
+         * more (its head may have arrived during the newcomer wait above); unless it is a complete
+         * control request (settled below as before) the newcomer is parked and nobody is closed. With
+         * the parking place taken the old order stands. */
+        _pending_try_read(p);
+        if (p->fd >= 0 && g_park.fd < 0 && !_pending_is_any_control(p)) {
+            g_park = nc;
+            _park_trace("parked", g_park.fd);
+            return 1;
+        }
+        /* 96.4 PARK_END */
         _pending_settle(p, client_fd, via);
         p->fd = nc.fd;
         p->len = nc.len;
@@ -3353,7 +3426,8 @@ static int _http_write_client(int client_fd, const unsigned char *data, size_t n
         fds[0].events = POLLOUT;
         fds[0].revents = 0;
         fds[1].revents = 0;
-        if (pending->fd < 0) {
+        _park_service(pending);   /* 96.4-02: a parked stream connection moves in, swaps or times out */
+        if (pending->fd < 0 && g_park.fd < 0) {
             fds[1].fd = g_http_listen_fd;
             fds[1].events = POLLIN;
             lidx = 1;
@@ -3560,15 +3634,32 @@ static void *_http_thread_fn(void *arg) {
             }
         }
 
-        struct pollfd fds[2];
+        /* 96.4-02 (D-14): the parked stream connection moves into a free slot, swaps with an occupant
+         * whose head is not there yet when its own is complete, or times out (see g_park). */
+        _park_service(&pending);
+
+        struct pollfd fds[3];
+        int nfds = 1;
         fds[0].fd = g_http_listen_fd;
-        fds[0].events = POLLIN;
+        /* with slot and parking place both taken a newcomer waits in the kernel backlog; polling the
+         * listen socket then would return at once on every pass (a spin) */
+        fds[0].events = (g_park.fd >= 0) ? 0 : POLLIN;
+        fds[0].revents = 0;
         int pending_idx = -1;
         int polled_fd_closed = 0;   /* RR3-WR-01: the accept-block read closed the polled occupant */
         if (pending.fd >= 0) {
-            pending_idx = 1;
-            fds[1].fd = pending.fd;
-            fds[1].events = POLLIN;
+            pending_idx = nfds;
+            fds[nfds].fd = pending.fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (g_park.fd >= 0 && !_pending_head_complete(&g_park)) {
+            /* wake when the parked head arrives (or the peer goes away) */
+            fds[nfds].fd = g_park.fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
         }
 
         /* 96.2-03 (WR-04): a request that is already complete (the write helper read
@@ -3577,7 +3668,7 @@ static void *_http_thread_fn(void *arg) {
          * verdict: the old client was gone by then). */
         int tick_ms = (pending.fd >= 0
                        && (_pending_head_complete(&pending) || pending.len >= sizeof(pending.buf) - 1)) ? 0 : 50;
-        int rc = poll(fds, pending_idx >= 0 ? 2 : 1, tick_ms); /* 50ms tick: keep
+        int rc = poll(fds, nfds, tick_ms); /* 50ms tick: keep
             servicing the ring even with no incoming/pending activity */
 
         if (rc > 0 && (fds[0].revents & POLLIN)) {
@@ -3606,6 +3697,9 @@ static void *_http_thread_fn(void *arg) {
                 }
                 hold_newcomer = (pending.fd >= 0 && _pending_head_complete(&pending) && !_pending_is_any_control(&pending));
             }
+            /* 96.4-02 (D-14): while a stream connection is parked the slot is taken as well, a further
+             * newcomer waits in the listen backlog (neither accepted nor closed) */
+            hold_newcomer = hold_newcomer || (g_park.fd >= 0);
             if (!hold_newcomer) {
                 _pending_accept(&pending, client_fd, "preempt");
             }
@@ -4189,7 +4283,9 @@ static void _http_start_server(const char *portFilePath) {
         close(fd);
         return;
     }
-    if (listen(fd, 1) < 0) {
+    /* 96.4-02 (D-15, 96.2-REVIEW WR-03): a burst of connects waits in the kernel queue instead of a dropped
+     * SYN and its one second retry; the loop still takes one connection per pass */
+    if (listen(fd, 16) < 0) {
         close(fd);
         return;
     }
@@ -8005,12 +8101,14 @@ static void _test_connect_c10(pa_stream *s, int port, int *failures) {
     _test_connect_cleanup(port);
 }
 
-/* C11 (M1): a GET /stream taking over inside the window closes the old client and the new one is never closed by the old window. */
+/* C11 (M1): a GET /stream taking over inside the window closes the old client and the new one is never closed by the old window.
+ * 96.4-09 IN-01: the window is 3000 ms (it was 1000 ms): a stall of about 880 ms between the flush and the attach let the window
+ * close the old client first, and the takeover mutant then passed. Now a stall of about 2.9 s is needed. */
 static void _test_connect_c11(pa_stream *s, int port, int *failures) {
     const char *name = "connect: R2-C11 a takeover inside the decision window ends the window: the new client gets audio and is not closed at the deadline";
     const size_t lenC = 32768;
     _test_hc_t c;
-    _test_connect_open(s, port, "1000", &c);
+    _test_connect_open(s, port, "3000", &c);
     int fd2 = -1, a_eof = 0, eof = 0, eof_late = 0;
     size_t got = 0, got_late = 0;
     long first = -1, first_late = -1, bad = -1, bad_late = -1;
@@ -8019,6 +8117,12 @@ static void _test_connect_c11(pa_stream *s, int port, int *failures) {
         gettimeofday(&t0, NULL);
         _test_connect_flush(s);
         usleep(120000);
+        /* 96.4-09 IN-01: a test-only stall between the flush and the attach (a loaded machine); the harness gate proves that the
+         * takeover mutant is still caught when the attach lands late. Unset: no stall. */
+        const char *stall_ms = getenv("FAKE_LIBPULSE_TEST_C11_STALL_MS");
+        if (stall_ms && atol(stall_ms) > 0) {
+            usleep((useconds_t)atol(stall_ms) * 1000);
+        }
         fd2 = _test_hold_attach(port);
         a_eof = _test_saw_eof(c.fd, 300);
         if (fd2 >= 0) {
@@ -8027,7 +8131,7 @@ static void _test_connect_c11(pa_stream *s, int port, int *failures) {
             got = _test_hold_collect(fd2, 1500, lenC, buf, &first, &eof);
             bad = buf ? _test_hold_bad_samples(buf, got, 0.75f) : -1;
             free(buf);
-            long wait_ms = 1500 - (long)_elapsed_ms(&t0);   /* the deadline (1000 ms) plus 500 ms */
+            long wait_ms = 3500 - (long)_elapsed_ms(&t0);   /* the deadline (3000 ms) plus 500 ms */
             if (wait_ms > 0) {
                 usleep((useconds_t)wait_ms * 1000);
             }
@@ -11017,6 +11121,165 @@ static void _test_dup_c28(pa_stream *s, int port, int *failures) {
     _test_dup_end(port);
 }
 
+/* DUP-C29 (96.4-02, D-14; 96.2-REVIEW WR-01): a title request whose head arrives after its repeat has
+ * connected is answered, not closed. X connects, the repeat Y connects 57 ms later, and only then do
+ * the heads follow. The shim used to accept Y onto the slot and settle X closed (a FIN and no header),
+ * because the occupant's head was not there yet and the hold of RR2-WR-01 only keeps a newcomer back
+ * for an occupant whose head is complete. Four settings, six starts each (the review measured 12 to 20
+ * lost of 24 per setting before the fix): X's head 1 ms or 20 ms after Y's connect, Y's head 1 ms after
+ * X's, a client attached or not. X must get its header every time. */
+static void _test_dup_c29(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C29 a title request whose head arrives after its repeat connected is answered, not closed: in four settings of six starts (head 1 ms or 20 ms after the repeat's connect, client attached or not) the first request always gets its header";
+    static const struct { int attach; int x_after_ms; } sets[4] = {
+        { 1, 1 }, { 0, 1 }, { 1, 20 }, { 0, 20 },
+    };
+    char trace[65536];
+    trace[0] = '\0';
+    (void)s;   /* no audio is pushed: the question is only whether the request is answered */
+    _test_dup_start(port);
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int lost[4] = { 0, 0, 0, 0 };
+    int tried = 0, ahs = 1, y_ok = 0;
+    char reqx[600];
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i < 6; i++) {
+            int ah = 1;
+            int prev = -1;
+            if (sets[k].attach) {
+                prev = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
+                if (!ah) {
+                    ahs = 0;
+                }
+            }
+            usleep((useconds_t)((i * 17) % 50) * 1000);   /* a different phase of the shim's 50 ms loop each time */
+            snprintf(reqx, sizeof(reqx), "GET /stream?uri=spotify:track:T&g=%d HTTP/1.0\r\n\r\n", 500 + k * 10 + i);
+            int x = _test_connect_from_rcv(port, "127.0.0.2", 0);
+            usleep(57000);
+            int y = _test_connect_from_rcv(port, "127.0.0.2", 0);
+            usleep((useconds_t)sets[k].x_after_ms * 1000);
+            int wx = (x >= 0 && write(x, reqx, strlen(reqx)) == (ssize_t)strlen(reqx));
+            usleep(1000);
+            if (y >= 0 && write(y, reqx, strlen(reqx)) != (ssize_t)strlen(reqx)) {
+                close(y);
+                y = -1;
+            }
+            tried++;
+            if (!wx || _test_read_header(x, 600) != 0) {
+                lost[k]++;
+            }
+            if (y >= 0 && _test_read_header(y, 600) == 0) {
+                y_ok++;   /* the repeat is kept as a follower: its header follows X's */
+            }
+            if (x >= 0) close(x);
+            if (y >= 0) close(y);
+            if (prev >= 0) close(prev);
+            _test_dup_end(port);   /* no client left for the next start */
+        }
+    }
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int kept = _test_dup_count(trace, "client-dup: kept");
+    int total_lost = lost[0] + lost[1] + lost[2] + lost[3];
+    char facts[512];
+    snprintf(facts, sizeof(facts), "a_hdr=%d starts=%d (want 24) first_request_lost=%d (want 0) per setting: head+1ms attached=%d, head+1ms no client=%d, head+20ms attached=%d, head+20ms no client=%d (want 0 each) kept_lines=%d repeat_hdr=%d",
+             ahs, tried, total_lost, lost[0], lost[1], lost[2], lost[3], kept, y_ok);
+    int ok = ahs && tried == 24 && total_lost == 0;
+    _test_hold_verdict(failures, ok, name, facts);
+}
+
+/* Milliseconds from *t0 until fd reads EOF (or a reset); -1 when that does not happen within max_ms of t0. */
+static long _test_c30_eof_ms(int fd, const struct timeval *t0, long max_ms) {
+    for (;;) {
+        if (_elapsed_ms(t0) >= max_ms) {
+            return -1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 50) > 0) {
+            char b[64];
+            ssize_t n = read(fd, b, sizeof(b));
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                return _elapsed_ms(t0);
+            }
+        }
+    }
+}
+
+/* DUP-C30 (96.4-02, D-14; SC1 concurrency): one parking place, the next connection waits in the backlog,
+ * everything is bounded. Three connections for one title (X, then Y 57 ms later, then Z 10 ms after Y), no
+ * head yet: X holds the slot, Y is parked, Z is not accepted (it waits in the kernel listen backlog, neither
+ * accepted nor closed). Then the three heads: X gets its header and the two repeats are kept as followers
+ * (two client-dup: kept lines), nobody is closed without a header, and all three are answered within
+ * HTTP_REQUEST_TIMEOUT_MS plus 500 ms; exactly one connection was ever parked. Second part, the bounds: three
+ * connections that never send a head are dropped after HTTP_REQUEST_TIMEOUT_MS from their own accept (the
+ * occupant and the parked connection after about 2 s, the third, accepted only when the parking place frees
+ * up, after at most about 4 s) and not closed early by their newcomers. */
+static void _test_dup_c30(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C30 with the slot and the parking place taken, a third request for the same title waits and is answered: the two repeats are kept as followers, at most one connection is parked, and connections that never send a head are dropped after the request timeout, not earlier";
+    char trace[16384];
+    trace[0] = '\0';
+    (void)s;
+    _test_dup_start(port);
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    char req[600];
+    snprintf(req, sizeof(req), "GET /stream?uri=spotify:track:T&g=700 HTTP/1.0\r\n\r\n");
+    int x = _test_connect_from_rcv(port, "127.0.0.2", 0);
+    usleep(57000);
+    int y = _test_connect_from_rcv(port, "127.0.0.2", 0);
+    usleep(10000);
+    int z = _test_connect_from_rcv(port, "127.0.0.2", 0);
+    usleep(100000);   /* the shim has had its passes: X in the slot, Y parked, Z in the backlog */
+    int wrote = (x >= 0 && y >= 0 && z >= 0
+                 && write(x, req, strlen(req)) == (ssize_t)strlen(req)
+                 && write(y, req, strlen(req)) == (ssize_t)strlen(req)
+                 && write(z, req, strlen(req)) == (ssize_t)strlen(req));
+    struct timeval th;
+    gettimeofday(&th, NULL);
+    long x_ms = -1, y_ms = -1, z_ms = -1;
+    if (wrote) {
+        if (_test_read_header(x, 2500) == 0) x_ms = _elapsed_ms(&th);
+        if (_test_read_header(y, 2500) == 0) y_ms = _elapsed_ms(&th);
+        if (_test_read_header(z, 2500) == 0) z_ms = _elapsed_ms(&th);
+    }
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int parked = _test_dup_count(trace, "client-park: parked");
+    int kept = _test_dup_count(trace, "client-dup: kept");
+    if (x >= 0) close(x);
+    if (y >= 0) close(y);
+    if (z >= 0) close(z);
+    _test_dup_end(port);
+
+    /* the bounds: three connections that never send a head */
+    struct timeval t0;
+    gettimeofday(&t0, NULL);
+    int sx = _test_connect_from_rcv(port, "127.0.0.2", 0);
+    usleep(57000);
+    int sy = _test_connect_from_rcv(port, "127.0.0.2", 0);
+    usleep(10000);
+    int sz = _test_connect_from_rcv(port, "127.0.0.2", 0);
+    long sx_ms = (sx >= 0) ? _test_c30_eof_ms(sx, &t0, 2700) : -1;
+    long sy_ms = (sy >= 0) ? _test_c30_eof_ms(sy, &t0, 2700) : -1;
+    long sz_ms = (sz >= 0) ? _test_c30_eof_ms(sz, &t0, 4800) : -1;
+    if (sx >= 0) close(sx);
+    if (sy >= 0) close(sy);
+    if (sz >= 0) close(sz);
+
+    char facts[640];
+    snprintf(facts, sizeof(facts), "heads sent=%d x_hdr_ms=%ld y_hdr_ms=%ld z_hdr_ms=%ld (want each 0..2500) parked_lines=%d (want 1) kept_lines=%d (want 2); silent: x_eof_ms=%ld y_eof_ms=%ld (want 1500..2700 each) z_eof_ms=%ld (want 1500..4800)",
+             wrote, x_ms, y_ms, z_ms, parked, kept, sx_ms, sy_ms, sz_ms);
+    int ok = wrote && x_ms >= 0 && y_ms >= 0 && z_ms >= 0 && parked == 1 && kept == 2
+          && sx_ms >= 1500 && sy_ms >= 1500 && sz_ms >= 1500;
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+}
+
 /* DUP-C13: the window setting. */
 static void _test_dup_c13(pa_stream *s, int port, int *failures) {
     (void)s;
@@ -11194,6 +11457,8 @@ static void _test_dup_cases(pa_stream *s, int port, int *failures) {
     _test_dup_c26(s, port, failures);
     _test_dup_c27(s, port, failures);
     _test_dup_c28(s, port, failures);
+    _test_dup_c29(s, port, failures);
+    _test_dup_c30(s, port, failures);
 }
 
 int main(void) {

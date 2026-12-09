@@ -1063,6 +1063,8 @@ struct BurstArm {
     // 95-10 (L5): (mark generation, pre-skip serial) of a relay start inside the skip mark;
     // None for a plain arm.
     skip: std::sync::Mutex<Option<(u64, u32)>>,
+    // D-11 (GH #237): PCM bytes the relay sent since its start or the last track boundary.
+    relay_bytes: AtomicU64,
 }
 
 impl BurstArm {
@@ -1071,6 +1073,7 @@ impl BurstArm {
             armed: AtomicBool::new(false),
             at: std::sync::Mutex::new(None),
             skip: std::sync::Mutex::new(None),
+            relay_bytes: AtomicU64::new(0),
         }
     }
 
@@ -1121,6 +1124,17 @@ impl BurstArm {
         true
     }
 
+    /// D-11 (GH #237): the relay adds the PCM bytes it sent (reset at each relay start).
+    fn add_relay_bytes(&self, n: u64) {
+        self.relay_bytes.fetch_add(n, Ordering::AcqRel);
+    }
+
+    /// D-11 (GH #237): the sink takes (and zeroes) the bytes the relay sent, at a track
+    /// generation boundary: the next boundary counts from there.
+    fn take_relay_bytes(&self) -> u64 {
+        self.relay_bytes.swap(0, Ordering::AcqRel)
+    }
+
     /// Sink side: consume the arm. None when there was none or it is older than `max_age` (a
     /// stale arm is consumed, i.e. dropped, too); otherwise Some(the skip tag), None inside
     /// for a plain arm.
@@ -1143,6 +1157,95 @@ fn relay_start_arm(burst: &BurstArm, mark: Option<(u64, u32)>, passthrough: bool
         Some((gen, s0)) if passthrough && s0 != 0 => burst.arm_skip(gen, s0),
         _ => burst.arm(),
     }
+}
+
+/// Phase 96.4 D-11 (GH #236): how long after a relay start a skip (`/control/next` or `/control/prev`)
+/// still counts for that relay. A LAN player's `/stream` GET can beat LMS's localhost POST by a
+/// few ms (findings: 1-57 ms); 250 ms sits inside the decided 150-300 ms and leaves room for a
+/// slow LMS. Inclusive at the window, exclusive one millisecond after it.
+const LATE_SKIP_WINDOW: Duration = Duration::from_millis(250);
+
+/// D-11: whether a skip that reaches the relay at `now` arms the burst credit retroactively:
+/// inside `LATE_SKIP_WINDOW` of the relay start (inclusive) and while the relay has not yet
+/// served audio of a new serial.
+fn late_skip_arms(relay_started: Instant, now: Instant, new_serial_served: bool) -> bool {
+    !new_serial_served && now.saturating_duration_since(relay_started) <= LATE_SKIP_WINDOW
+}
+
+/// D-11: whether the GH #128 position resync of a relay start is still sent once
+/// `LATE_SKIP_WINDOW` has passed. `mark_after_window` is the skip mark newer than the start's,
+/// read after the wait: a skip changes the track, so the old track's position must not be sent.
+fn late_resync_proceeds(mark_after_window: Option<(u64, u32)>) -> bool {
+    mark_after_window.is_none()
+}
+
+/// The `/stream` line of a late skip that armed the burst credit (D-11).
+fn late_skip_armed_line(relay_gen: u64, gen: u64, s0: u32, after_ms: u128) -> String {
+    format!(
+        "[spoton/unified] /stream: late skip armed relay_gen={} gen={} s0={} after_ms={}",
+        relay_gen, gen, s0, after_ms
+    )
+}
+
+/// The `/stream` line of a position resync dropped because a skip mark arrived in the
+/// window (D-11).
+fn resync_cancelled_line(relay_gen: u64, gen: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: relay start resync cancelled (late skip) relay_gen={} gen={}",
+        relay_gen, gen
+    )
+}
+
+/// D-11 (GH #236/#237): the takeover line. Since the M15 generation takeover this is the normal
+/// path of every skip (the old relay is still alive when the next GET arrives), so it is INFO.
+fn relay_takeover_line(old_relay_gen: u64, new_relay_gen: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: relay_active was true - taking over relay_gen {} -> {} (old relay likely stale)",
+        old_relay_gen, new_relay_gen
+    )
+}
+
+/// D-11 (GH #237): the `/stream` GET line with the monotonic ms (the origin of `diag_mono_ms`,
+/// the same as the D-04 lines) and the claimed relay generation, plus (96.4-09 IN-03) the ms of the
+/// arrival of the request: the line itself is written after the Spirc wait (up to 5 s) and the relay
+/// claim, so for the arrival against `/control/next` read `arrived_mono_ms`. The prefix is read by
+/// extract-run, skip95_eval and the resume-reopen rule: keep it.
+fn get_received_line(mono_ms: u64, relay_gen: u64, arrived_mono_ms: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: GET request received mono_ms={} relay_gen={} arrived_mono_ms={}",
+        mono_ms, relay_gen, arrived_mono_ms
+    )
+}
+
+/// 96.4-09 IN-03 (GH #236): a GET answered 503 because Spirc stayed inactive after the wait. The line
+/// does not start with `GET request received`: extract-run, skip95_eval and the resume-reopen rule read
+/// that as a stream opening. `arrived_mono_ms` is when the request came in, before the Spirc wait.
+fn get_refused_line(arrived_mono_ms: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms={}",
+        arrived_mono_ms
+    )
+}
+
+/// D-11 (GH #237): the sink's track generation line with the monotonic ms and the bytes the
+/// relay sent for the old track (PCM; 0 in OGG mode, where the relay does not count).
+fn track_generation_line(old_gen: u64, new_gen: u64, mono_ms: u64, old_track_bytes: u64) -> String {
+    format!(
+        "[spoton/unified] Connect track generation {} -> {} mono_ms={} old_track_bytes={}",
+        old_gen, new_gen, mono_ms, old_track_bytes
+    )
+}
+
+/// D-11 (GH #237): the effective settings at daemon start (what the daemon runs with after
+/// every default and override, not what the plugin meant to send).
+fn start_settings_line(passthrough: bool, bitrate_kbps: u32, normalisation: bool, device_name: &str) -> String {
+    format!(
+        "[spoton/unified] effective settings: passthrough={} bitrate={} normalisation={} device_name=\"{}\"",
+        passthrough,
+        bitrate_kbps,
+        if normalisation { "on" } else { "off" },
+        device_name
+    )
 }
 
 /// The INFO line of a granted skip-driven credit (95-10, L5). Diagnostic only, pinned by
@@ -2094,9 +2197,19 @@ struct SkipFilter {
     armed_at: Option<Instant>,
     gen: u64,
     relay_gen: u64,
+    /// D-11: when this relay started (None = no late-skip credit, e.g. test cursors).
+    relay_started: Option<Instant>,
+    /// D-11: the sink's burst arm, for the retroactive skip credit.
+    burst: Option<Arc<BurstArm>>,
 }
 
 impl SkipFilter {
+    /// D-11: lets the loop arm hand the sink a skip credit (see `late_skip_arms`).
+    fn with_burst(mut self, burst: Arc<BurstArm>) -> SkipFilter {
+        self.burst = Some(burst);
+        self
+    }
+
     /// The filter of a new relay, from the relay-start decision.
     fn at_start(mark: Arc<SkipMark>, start: &RelayStartSkip, relay_gen: u64, now: Instant) -> SkipFilter {
         SkipFilter {
@@ -2109,6 +2222,8 @@ impl SkipFilter {
             armed_at: start.drop_serial.map(|_| now),
             gen: start.gen,
             relay_gen,
+            relay_started: Some(now),
+            burst: None,
         }
     }
 
@@ -2144,12 +2259,32 @@ impl SkipFilter {
             }
             (None, Some((gen, s0))) if gen > self.seen_gen => {
                 self.seen_gen = gen;
-                if s0 != 0 && s0 == last_serial {
+                // D-11: the relay has served audio of a serial other than the pre-skip one
+                // (or none yet); then there is nothing to drop and no credit to arm.
+                let new_serial_served = last_serial != s0;
+                if s0 != 0 && !new_serial_served {
                     self.drop_serial = Some(s0);
                     self.gen = gen;
                     self.dropped = 0;
                     self.armed_at = Some(now);
                     log::info!("{}", skip_filter_armed_line(self.relay_gen, gen, s0, "loop"));
+                    // D-11 (GH #236): the skip lost the race against the relay start by a few ms;
+                    // the start armed plainly, so give the sink the skip credit now (replaces the
+                    // plain arm, rules d to f above). Outside the window it stays at 1x.
+                    if let (Some(started), Some(burst)) = (self.relay_started, self.burst.as_ref()) {
+                        if late_skip_arms(started, now, new_serial_served) {
+                            burst.arm_skip(gen, s0);
+                            log::info!(
+                                "{}",
+                                late_skip_armed_line(
+                                    self.relay_gen,
+                                    gen,
+                                    s0,
+                                    now.saturating_duration_since(started).as_millis(),
+                                )
+                            );
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2364,10 +2499,16 @@ impl Sink for UnifiedHttpStreamSink {
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         let current_track_gen = self.track_gen.load(Ordering::Acquire);
         if current_track_gen != self.last_track_gen {
+            // D-11 (GH #237): mono_ms and the PCM bytes the relay sent for the old track
+            // (0 in OGG mode, where the relay does not count).
             log::info!(
-                "[spoton/unified] Connect track generation {} -> {}",
-                self.last_track_gen,
-                current_track_gen
+                "{}",
+                track_generation_line(
+                    self.last_track_gen,
+                    current_track_gen,
+                    diag_mono_ms(),
+                    self.burst.take_relay_bytes(),
+                )
             );
             self.last_track_gen = current_track_gen;
             if self.passthrough {
@@ -2769,8 +2910,8 @@ async fn unified_http_server(
 
                             let overflow = connect_overflow.unwrap_or_default();
                             let burst = connect_burst;
-
-                            log::debug!("[spoton/unified] /stream: GET request received");
+                            // 96.4-09 IN-03: the arrival of the request, before the Spirc wait (GH #236 compares it with /control/next).
+                            let diag_arrived_mono_ms = diag_mono_ms();
 
                             // Wait up to 5s for Spirc to become active (Pitfall 2 / T-05-06).
                             let mut waited = 0u32;
@@ -2779,6 +2920,7 @@ async fn unified_http_server(
                                 waited += 1;
                             }
                             if !spirc_active.load(Ordering::Acquire) {
+                                log::debug!("{}", get_refused_line(diag_arrived_mono_ms));
                                 let body = Full::new(Bytes::new())
                                     .map_err(|e| match e {})
                                     .boxed();
@@ -2805,9 +2947,7 @@ async fn unified_http_server(
 
                             // Connection takeover: if relay_active is true, the old relay
                             // is likely stale. Force-clear and accept the new connection.
-                            if relay_active.swap(true, Ordering::AcqRel) {
-                                log::warn!("[spoton/unified] /stream: relay_active was true — taking over (old relay likely stale)");
-                            }
+                            let relay_was_active = relay_active.swap(true, Ordering::AcqRel);
 
                             // M15: claim a new relay generation. The old relay (if any)
                             // observes the mismatch and exits within one loop iteration;
@@ -2815,6 +2955,13 @@ async fn unified_http_server(
                             let my_relay_gen = relay_gen.fetch_add(1, Ordering::AcqRel) + 1;
                             // Phase 95 D-04 (GH #236): when this GET claimed the relay.
                             let diag_get_mono_ms = diag_mono_ms();
+                            // D-11: the normal path of every skip, so INFO; written after the claim
+                            // so it names old and new. The >60 s stuck branch above stays WARN.
+                            if relay_was_active {
+                                log::info!("{}", relay_takeover_line(my_relay_gen - 1, my_relay_gen));
+                            }
+                            // D-11 (GH #237): same level as before, now with mono_ms and relay_gen.
+                            log::debug!("{}", get_received_line(diag_get_mono_ms, my_relay_gen, diag_arrived_mono_ms));
 
                             // Reset browse_preempting flag for this new relay session.
                             browse_preempting.store(false, Ordering::Release);
@@ -2882,6 +3029,9 @@ async fn unified_http_server(
                             // credit (rules d to f there).
                             if let Some(ref burst) = burst {
                                 relay_start_arm(burst, skip_mark_now, passthrough);
+                                // D-11 (GH #237): the old-track byte count of the PCM generation
+                                // line counts from this relay start.
+                                let _ = burst.take_relay_bytes();
                             }
 
                             // GH #128: the relay is now actually about to serve audio.
@@ -2892,12 +3042,24 @@ async fn unified_http_server(
                             // 5s timeout) can never delay the relay itself.
                             // D-95-03: not for a start inside a skip mark (the position LMS
                             // would get is the old track's); every other start keeps it.
+                            // D-11 (GH #236): a skip that lands just after this start (the GET beat
+                            // LMS's POST) changes the track too, so the resync waits LATE_SKIP_WINDOW
+                            // and is dropped when a skip mark arrived meanwhile. The GET itself never
+                            // waits: this is a spawned task.
+                            let relay_started_at = Instant::now();
                             if !skip_start.resync {
                                 log::info!("{}", relay_start_no_resync_line(my_relay_gen, skip_start.gen));
                             } else if let Some(ref lms) = lms_notify {
                                 let lms = lms.clone();
+                                let resync_mark = Arc::clone(&transfer_state.skip_mark);
                                 tokio::spawn(async move {
-                                    lms.resync_position_at_relay_start().await;
+                                    tokio::time::sleep(LATE_SKIP_WINDOW).await;
+                                    let mark = resync_mark.active(Instant::now());
+                                    if late_resync_proceeds(mark) {
+                                        lms.resync_position_at_relay_start().await;
+                                    } else if let Some((gen, _s0)) = mark {
+                                        log::info!("{}", resync_cancelled_line(my_relay_gen, gen));
+                                    }
                                 });
                             }
 
@@ -2942,6 +3104,11 @@ async fn unified_http_server(
                                 if conn_tx.try_send(chunk.clone()).is_err() {
                                     break;
                                 }
+                                if !passthrough {
+                                    if let Some(ref b) = burst {
+                                        b.add_relay_bytes(chunk.len() as u64);
+                                    }
+                                }
                                 for ev in relay_diag.observe(chunk, DiagSource::Kept, diag_mono_ms()) {
                                     log::info!("{}", ev.line());
                                 }
@@ -2977,12 +3144,19 @@ async fn unified_http_server(
                                     }),
                                     _ => None,
                                 },
-                                skip: SkipFilter::at_start(
-                                    Arc::clone(&transfer_state.skip_mark),
-                                    &skip_start,
-                                    my_relay_gen,
-                                    Instant::now(),
-                                ),
+                                skip: {
+                                    let f = SkipFilter::at_start(
+                                        Arc::clone(&transfer_state.skip_mark),
+                                        &skip_start,
+                                        my_relay_gen,
+                                        relay_started_at,
+                                    );
+                                    // D-11: the loop arm may hand the sink a late skip credit.
+                                    match burst {
+                                        Some(ref b) => f.with_burst(Arc::clone(b)),
+                                        None => f,
+                                    }
+                                },
                             };
 
                             let pcm_rx_clone = Arc::clone(&pcm_rx);
@@ -2993,6 +3167,8 @@ async fn unified_http_server(
                             let last_data_time_clone = Arc::clone(&last_data_time);
                             let browse_preempting_clone = Arc::clone(&browse_preempting);
                             let last_activity_relay = Arc::clone(&last_activity);
+                            // D-11 (GH #237): PCM bytes the relay sends feed the sink's old-track count.
+                            let relay_bytes_burst = if passthrough { None } else { burst.as_ref().map(Arc::clone) };
                             tokio::spawn(async move {
                                 // M15: the guard clears relay_active only if this relay is
                                 // still the current generation — a superseded relay's guard
@@ -3071,9 +3247,13 @@ async fn unified_http_server(
                                             for ev in relay_diag.observe(&bytes, DiagSource::Live, diag_mono_ms()) {
                                                 log::info!("{}", ev.line());
                                             }
+                                            let sent_len = bytes.len() as u64;
                                             if conn_tx.send(bytes).await.is_err() {
                                                 log::debug!("[spoton/unified] /stream: relay client disconnected");
                                                 break;
+                                            }
+                                            if let Some(ref b) = relay_bytes_burst {
+                                                b.add_relay_bytes(sent_len);
                                             }
                                             *last_data_time_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                                             *last_activity_relay.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
@@ -3718,6 +3898,11 @@ pub async fn run_unified(
         _ => Bitrate::Bitrate320,
     };
     log::info!("[spoton/unified] Bitrate: {} kbps", bitrate_kbps);
+    // D-11 (GH #237): what the daemon actually runs with.
+    log::info!(
+        "{}",
+        start_settings_line(passthrough, bitrate_kbps, enable_normalisation, device_name)
+    );
     log::info!(
         "[spoton/unified] --buffer-latency-ms {} accepted but inert: the Connect sink \
          paces at 1x and no longer holds the first page after start() back",
@@ -6078,6 +6263,126 @@ mod sink_burst_credit_tests {
         let took = t.elapsed();
         assert!(took >= Duration::from_millis(700), "PCM skip start took {took:?}, a credit leaked");
     }
+
+    // ---- Phase 96.4 D-11 (GH #236): a skip just after the relay start ----
+    //
+    // The player's GET can beat LMS's /control/next by a few ms: the relay then starts without
+    // the mark (plain arm, resync to the old position). A skip inside LATE_SKIP_WINDOW arms the
+    // skip credit retroactively from the relay loop (SkipFilter::poll, at=loop).
+
+    /// A relay cursor filter of a GET-first start (no mark at the start) with the sink's arm.
+    fn late_skip_filter(r: &Rig, mark: &Arc<SkipMark>, t0: Instant) -> SkipFilter {
+        let start = relay_start_skip(None, SERIAL);
+        SkipFilter::at_start(Arc::clone(mark), &start, 1, t0).with_burst(Arc::clone(&r.burst))
+    }
+
+    /// Pure decision, pinned at window-1 ms, window and window+1 ms (SC5 boundary).
+    #[test]
+    fn gh236_late_skip_inside_window_arms() {
+        let t0 = Instant::now();
+        let w = LATE_SKIP_WINDOW.as_millis() as u64;
+        for ms in [1, w - 1, w] {
+            assert!(
+                late_skip_arms(t0, t0 + Duration::from_millis(ms), false),
+                "a skip {ms} ms after the relay start must arm (window {w} ms, inclusive)"
+            );
+        }
+    }
+
+    #[test]
+    fn gh236_late_skip_boundary_plus_one_ms_does_not_arm() {
+        let t0 = Instant::now();
+        let w = LATE_SKIP_WINDOW.as_millis() as u64;
+        assert!(
+            !late_skip_arms(t0, t0 + Duration::from_millis(w + 1), false),
+            "a skip {} ms after the relay start is outside the window",
+            w + 1
+        );
+    }
+
+    #[test]
+    fn gh236_late_skip_after_new_serial_audio_does_not_arm() {
+        let t0 = Instant::now();
+        assert!(
+            !late_skip_arms(t0, t0 + Duration::from_millis(10), true),
+            "new-serial audio was already served: the skip must not arm"
+        );
+    }
+
+    /// RED before the fix: the relay started without the mark (plain arm on a mid-track sink),
+    /// the skip arrives 10 ms later. The new serial must get the credit like a skip-driven start.
+    #[test]
+    fn gh236_late_skip_gives_burst_credit() {
+        let mut r = mid_track_rig();
+        let mark = Arc::new(SkipMark::default());
+        let t0 = Instant::now();
+        relay_start_arm(&r.burst, None, true); // GET first: plain arm
+        let mut f = late_skip_filter(&r, &mark, t0);
+        let at = t0 + Duration::from_millis(10);
+        let _gen = mark.arm(SERIAL, at);
+        assert_eq!(f.poll(at, SERIAL), None);
+        drive(&mut r, 13..=13); // in-flight page of the pre-skip serial
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30)); // new serial headers
+        drive_serial(&mut r, S1, 1..=12);
+        let took = t.elapsed();
+        assert!(
+            took < Duration::from_millis(300),
+            "late skip: the first 2.2 s of the new serial took {took:?} (no credit, bound 300 ms)"
+        );
+        assert_eq!(count_serial(&mut r.rx, S1), 13, "S1 header + 12 audio pages all delivered");
+    }
+
+    /// Guard (green before and after): a skip after the window gets no credit, 1x as today.
+    #[test]
+    fn gh236_skip_after_window_gets_no_credit() {
+        let mut r = mid_track_rig();
+        let mark = Arc::new(SkipMark::default());
+        let t0 = Instant::now();
+        relay_start_arm(&r.burst, None, true);
+        let mut f = late_skip_filter(&r, &mark, t0);
+        let at = t0 + LATE_SKIP_WINDOW + Duration::from_millis(1);
+        let _gen = mark.arm(SERIAL, at);
+        assert_eq!(f.poll(at, SERIAL), None);
+        drive(&mut r, 13..=13);
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        // S1 page 3: timeline 105840 + 26460 - credit 98440 = 33860 frames = 768 ms since start
+        drive_serial(&mut r, S1, 1..=3);
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(450),
+            "a skip {} ms after the relay start took {took:?}, expected ~600 ms (credit leaked)",
+            LATE_SKIP_WINDOW.as_millis() + 1
+        );
+    }
+
+    /// RED before the fix: a mark inside the window cancels the old-position resync.
+    #[test]
+    fn gh236_resync_cancelled_when_mark_arrives_in_window() {
+        assert!(!late_resync_proceeds(Some((2, SERIAL))));
+    }
+
+    #[test]
+    fn gh236_resync_proceeds_without_mark() {
+        assert!(late_resync_proceeds(None));
+    }
+
+    #[test]
+    fn gh236_late_skip_line_form() {
+        assert_eq!(
+            late_skip_armed_line(7, 3, 21845, 12),
+            "[spoton/unified] /stream: late skip armed relay_gen=7 gen=3 s0=21845 after_ms=12"
+        );
+    }
+
+    #[test]
+    fn gh236_resync_cancelled_line_form() {
+        assert_eq!(
+            resync_cancelled_line(7, 3),
+            "[spoton/unified] /stream: relay start resync cancelled (late skip) relay_gen=7 gen=3"
+        );
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -8228,6 +8533,8 @@ mod skip95_tests {
                 armed_at: Some(armed_at),
                 gen,
                 relay_gen: 1,
+                relay_started: None,
+                burst: None,
             },
         }
     }
@@ -8781,5 +9088,95 @@ mod skip95_tests {
             relay_start_no_resync_line(3, 2),
             "[spoton/unified] /stream: relay start without position resync relay_gen=3 reason=skip gen=2"
         );
+    }
+}
+
+// -------------------------------------------------------------------------
+// Phase 96.4 D-11 (GH #236/#237): diagnostic line forms
+// -------------------------------------------------------------------------
+
+#[cfg(test)]
+mod gh237_diag_tests {
+    use super::*;
+
+    #[test]
+    fn gh237_takeover_line_form() {
+        let line = relay_takeover_line(3, 4);
+        assert_eq!(
+            line,
+            "[spoton/unified] /stream: relay_active was true - taking over relay_gen 3 -> 4 (old relay likely stale)"
+        );
+        assert!(!line.contains('\u{2014}') && !line.contains('\u{2013}'), "only the plain hyphen");
+    }
+
+    #[test]
+    fn gh237_get_line_form() {
+        let line = get_received_line(12345, 7, 12000);
+        assert!(line.starts_with("[spoton/unified] /stream: GET request received"));
+        // 96.4-09 IN-03: the arrival of the request (before the Spirc wait) rides on the line; the prefix is unchanged
+        assert!(line.ends_with("mono_ms=12345 relay_gen=7 arrived_mono_ms=12000"), "got {line}");
+    }
+
+    #[test]
+    fn in03_refused_line_form() {
+        let line = get_refused_line(12000);
+        assert_eq!(
+            line,
+            "[spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms=12000"
+        );
+        // not a stream-opening line: extract-run, skip95_eval and the resume-reopen rule match `GET request received`
+        assert!(!line.contains("GET request received"));
+        assert!(!line.contains('\u{2014}') && !line.contains('\u{2013}'), "only the plain hyphen");
+    }
+
+    #[test]
+    fn in03_arrival_is_taken_before_the_spirc_wait() {
+        let src = include_str!("unified.rs");
+        let handler = src
+            .split("// ---- GET /stream")
+            .nth(1)
+            .expect("the /stream handler");
+        let arrived = handler.find("let diag_arrived_mono_ms = diag_mono_ms();").expect("arrival stamp");
+        let wait = handler.find("Wait up to 5s for Spirc").expect("the Spirc wait");
+        assert!(arrived < wait, "the arrival is stamped before the Spirc wait");
+        let refused = handler.find("get_refused_line(diag_arrived_mono_ms)").expect("the 503 branch writes its line");
+        assert!(refused > wait, "the refused line belongs to the 503 branch after the wait");
+        assert!(
+            handler.contains("get_received_line(diag_get_mono_ms, my_relay_gen, diag_arrived_mono_ms)"),
+            "the received line carries the arrival"
+        );
+    }
+
+    #[test]
+    fn gh237_generation_line_form() {
+        let line = track_generation_line(1, 2, 500, 65536);
+        assert!(line.starts_with("[spoton/unified] Connect track generation 1 -> 2"));
+        assert!(line.ends_with("mono_ms=500 old_track_bytes=65536"), "got {line}");
+        // u64, not u32: a count above u32::MAX is printed unchanged.
+        let big = u64::from(u32::MAX) + 7;
+        assert!(track_generation_line(1, 2, 500, big).ends_with(&format!("old_track_bytes={big}")));
+    }
+
+    #[test]
+    fn gh237_start_settings_line_form() {
+        assert_eq!(
+            start_settings_line(true, 320, false, "vm-flac"),
+            "[spoton/unified] effective settings: passthrough=true bitrate=320 normalisation=off device_name=\"vm-flac\""
+        );
+        assert_eq!(
+            start_settings_line(false, 160, true, "kitchen"),
+            "[spoton/unified] effective settings: passthrough=false bitrate=160 normalisation=on device_name=\"kitchen\""
+        );
+    }
+
+    /// The relay adds, the sink takes and zeroes: the next boundary counts from there.
+    #[test]
+    fn gh237_relay_bytes_counter_is_taken_at_the_boundary() {
+        let b = BurstArm::new();
+        assert_eq!(b.take_relay_bytes(), 0);
+        b.add_relay_bytes(100);
+        b.add_relay_bytes(50);
+        assert_eq!(b.take_relay_bytes(), 150);
+        assert_eq!(b.take_relay_bytes(), 0, "taken once");
     }
 }

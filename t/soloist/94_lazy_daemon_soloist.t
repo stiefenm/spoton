@@ -1750,6 +1750,70 @@ sub rr_handed_off {
     is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, '96.1 RESUME-REARM f: going back to the title right away resumes it');
 }
 {
+    # 96.4 D-09 (96-REVIEW WR-02): Soloist Control releases a deferred request with the reasons `stopped` (an LMS stop
+    # during the deferred login) and `player switched off` (the player was off at the login). The queue keeps its place,
+    # so the lazy resume record must be re-armed for both; `superseded` is the only reason that is not. Pinned here
+    # without a DaemonManager change: its wrapped errorCb (_lazyResumeWrapCbs) decides by reason alone.
+    for my $case ([ 'stopped', 'a', 1 ], [ 'player switched off', 'b', 1 ], [ 'superseded', 'c', 0 ]) {
+        my ($reason, $n, $rearm) = @$case;
+        my $mac = 'aa:96:11:00:09:0' . ($n eq 'a' ? 1 : $n eq 'b' ? 2 : 3);
+        my ($c, $taken) = rr_world($mac);
+        is($taken, 42.5, "96.4 D-09 $n setup: the take applied the record");
+        my ($oks, $errs) = rr_demand($mac);
+        my $h = rr_handed_off($mac, "96.4 D-09 $n");
+        $h->_pendingTrackRequest->{opts}->{errorCb}->('PROBLEM_OPENING', $reason);
+        is_deeply($errs->[0], [ 'PROBLEM_OPENING', $reason ], "96.4 D-09 $n: the original errorCb got the reason '$reason' unchanged");
+        my $rec = $c->pluginData('lazyResume');
+        if ($rearm) {
+            is(ref $rec, 'HASH', "96.4 D-09 $n: '$reason' re-arms - the owner holds the record again");
+            is(ref $rec eq 'HASH' ? $rec->{pos} : undef, 42.5, "96.4 D-09 $n: ... with the original position");
+            is(take($c, Test::Song->new($CR_URL, 3), $CR_URL), 42.5, "96.4 D-09 $n: going back to the title resumes it");
+        }
+        else {
+            ok(!$rec, "96.4 D-09 $n: '$reason' re-arms nothing");
+        }
+    }
+}
+{
+    # 96.4-09 WR-01 (Fable review): an LMS stop in the first seconds of a cold start finds the title request still
+    # waiting in the daemon store (before Control exists). Control's own release (leaveBrowse) never sees it, so the
+    # login that follows started the play. DaemonManager->releaseTrackRequestOnStop releases it at both earlier levels
+    # with the reason `stopped`, through the same errorCb path (so the lazy resume record is re-armed, D-09).
+    ok($DM->can('releaseTrackRequestOnStop'), '96.4-09 WR-01: DaemonManager has releaseTrackRequestOnStop');
+    my $mac = 'aa:96:11:00:0a:01';
+    my ($c, $taken) = rr_world($mac);
+    is($taken, 42.5, '96.4-09 WR-01 daemon level setup: the take applied the record');
+    my ($oks, $errs) = rr_demand($mac);
+    my $h = rr_handed_off($mac, '96.4-09 WR-01 daemon level');
+    is(scalar(grep { $_->[2] == \&Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout } @Slim::Utils::Timers::TIMERS), 1,
+        '96.4-09 WR-01 daemon level setup: the daemon TTL timer is armed');
+    eval { $DM->releaseTrackRequestOnStop($mac); 1 };
+    is_deeply($errs, [ [ 'PROBLEM_OPENING', 'stopped' ] ], "96.4-09 WR-01 daemon level: the stop fired the errorCb once with the reason 'stopped'");
+    ok(!$h->_pendingTrackRequest, '96.4-09 WR-01 daemon level: the daemon holds no request any more (the login replays nothing)');
+    my $dcb = \&Plugins::SpotOn::Unified::SoloistDaemon::_pendingTrackTimeout;
+    is(scalar(grep { $_->[2] == $dcb } @Slim::Utils::Timers::TIMERS), 0, '96.4-09 WR-01 daemon level: the daemon TTL timer is gone');
+    my $rec = $c->pluginData('lazyResume');
+    is(ref $rec, 'HASH', '96.4-09 WR-01 daemon level: the lazy resume record is re-armed (D-09)');
+    eval { $DM->releaseTrackRequestOnStop($mac); 1 };
+    is(scalar(@$errs), 1, '96.4-09 WR-01 daemon level: a second stop releases nothing more');
+}
+{
+    # the package-level store (before any daemon object exists)
+    clear_world();
+    my $mac = 'aa:96:11:00:0a:02';
+    Test::Client->new($mac);
+    connect_on($mac);
+    my $errs = demand_request($mac);
+    is(timers_of('_pendingTrackRequestTimeout'), 1, '96.4-09 WR-01 package level setup: the request waits in the package store with its timer');
+    eval { $DM->releaseTrackRequestOnStop($mac); 1 };
+    is_deeply($errs, [ [ 'PROBLEM_OPENING', 'stopped' ] ], "96.4-09 WR-01 package level: the stop fired the errorCb once with the reason 'stopped'");
+    is(timers_of('_pendingTrackRequestTimeout'), 0, '96.4-09 WR-01 package level: the outer timer is gone');
+    eval { $DM->releaseTrackRequestOnStop($mac); 1 };
+    is(scalar(@$errs), 1, '96.4-09 WR-01 package level: a second stop releases nothing more');
+    # a player with nothing waiting: no effect, no die
+    ok(eval { $DM->releaseTrackRequestOnStop('aa:96:11:00:0a:03'); 1 }, '96.4-09 WR-01: a stop for a player with no request and no daemon is a no-op');
+}
+{
     # 96.1-08 WR-02 (Fable review): while the demand start is open the owner's lazyResume is 0 and the record lives only
     # in the wrapped errorCb. A metadata refetch that finishes meanwhile writes LMS's playlist stamp
     # (bumpPlaylistUpdateTime); the record in flight must follow it like the one on the owner (96 RV-RR1-WR-02), or the

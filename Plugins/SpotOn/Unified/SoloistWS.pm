@@ -372,6 +372,12 @@ sub _onMessage {
 				$log->warn("SoloistWS: quality onLoginFlank failed (" . ($self->mac // '?') . "): $@");
 			};
 		}
+
+		# 96.4 D-16 (GH #245): same flank, account Crossfade read; own can() guard and own eval.
+		if (!$wasLoggedIn && $msg->{logged_in} && Plugins::SpotOn::Soloist::Quality->can('checkCrossfade')) {
+			eval { Plugins::SpotOn::Soloist::Quality->checkCrossfade($self->mac); 1 }
+				or $log->warn("SoloistWS: crossfade check failed (" . ($self->mac // '?') . "): $@");
+		}
 	}
 	elsif ($type eq 'error') {
 		# T-73-09: names which command failed via lastCommand. Still

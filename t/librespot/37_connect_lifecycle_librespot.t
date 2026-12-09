@@ -211,6 +211,8 @@ my ($on_pause_block_03) = $connect =~ /(sub _onPause \{.*?\nsub )/s;
     # Stand-ins (never the real modules in this file): the handlers'
     # `require`s must find them in %INC; the side-effect channels count.
     package Plugins::SpotOn::Unified::DaemonManager;
+    # 96.4-09 WR-01: Connect::_onLmsStop frees a track request that waits before Control exists.
+    sub releaseTrackRequestOnStop { return; }
     our $ROLE;
     # 84-08 Task 3: per-client roles (bindConnectClaim asks the OLD player's
     # role) and the running-daemon probe _liveCaps reads.
@@ -259,7 +261,7 @@ $INC{'Plugins/SpotOn/Soloist/Control.pm'}       = __FILE__;
 my %role_src;
 # _songIsLiveConnect: _onPause calls it inside the connectClaimGate chain (the D-16 cases below
 # run that chain with gate => 1; without the real sub they would die instead of classifying).
-for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _songIsLiveConnect)) {
+for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _songIsLiveConnect _clearPausedSeekMark)) {
     ($role_src{$name}) = $connect =~ /(sub \Q$name\E \{.*?\n\})\n/s;
 }
 my $role_compiled = !grep { !defined } values %role_src;

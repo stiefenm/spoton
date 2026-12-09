@@ -352,6 +352,8 @@ unlike($control, qr/requestSkip not yet routed/, "83.1-04: the Task 1 stub text 
     # Stand-ins (never the real modules in this file): the handlers'
     # `require`s must find them in %INC; the side-effect channels count.
     package Plugins::SpotOn::Unified::DaemonManager;
+    # 96.4-09 WR-01: Connect::_onLmsStop frees a track request that waits before Control exists.
+    sub releaseTrackRequestOnStop { return; }
     our $ROLE;
     # 84-08 Task 3: per-client roles (bindConnectClaim asks the OLD player's
     # role) and the running-daemon probe _liveCaps reads.

@@ -4534,6 +4534,19 @@ PLUGIN_SPOTON_ACCOUNT_NEEDS_PAIRING
 	PL	Sparuj konto jednorazowo
 	SV	Koppla kontot en gång
 
+PLUGIN_SPOTON_CROSSFADE_ON_NOTICE
+	CS	Crossfade (prolínání skladeb) je pro tento účet Spotify zapnuté. Se Soloistem přehrávání přes LMS ukončuje skladby asi o 10 sekund dříve, pokud další skladba pochází z jiného alba. Vypněte prosím Crossfade v aplikaci Spotify (Nastavení - Přehrávání). Spotify Connect to neovlivňuje.
+	DA	Crossfade (overtoning) er slået til for denne Spotify-konto. Med Soloist slutter afspilningen via LMS numre cirka 10 sekunder for tidligt, når det næste nummer er fra et andet album. Slå venligst Crossfade fra i Spotify-appen (Indstillinger - Afspilning). Spotify Connect er ikke påvirket.
+	DE	Überblendung ist für dieses Spotify-Konto eingeschaltet. Mit Soloist endet die Wiedergabe über LMS etwa 10 Sekunden zu früh, wenn der nächste Titel von einem anderen Album kommt. Bitte Überblendung in der Spotify-App ausschalten (Einstellungen - Wiedergabe). Spotify Connect ist nicht betroffen.
+	EN	Crossfade is switched on for this Spotify account. With Soloist, LMS playback ends titles about 10 seconds early when the next title is from another album. Please switch Crossfade off in the Spotify app (Settings - Playback). Spotify Connect playback is not affected.
+	ES	El fundido cruzado (Crossfade) está activado para esta cuenta de Spotify. Con Soloist, la reproducción a través de LMS termina las canciones unos 10 segundos antes cuando la siguiente es de otro álbum. Desactive el fundido cruzado en la app de Spotify (Ajustes - Reproducción). Spotify Connect no se ve afectado.
+	FR	Le fondu enchaîné (Crossfade) est activé pour ce compte Spotify. Avec Soloist, la lecture via LMS se termine environ 10 secondes trop tôt lorsque le titre suivant provient d'un autre album. Veuillez désactiver le fondu enchaîné dans l'application Spotify (Paramètres - Lecture). Spotify Connect n'est pas concerné.
+	IT	La dissolvenza incrociata (Crossfade) è attivata per questo account Spotify. Con Soloist, la riproduzione tramite LMS termina i brani circa 10 secondi in anticipo quando il brano successivo proviene da un altro album. Disattiva la dissolvenza incrociata nell'app Spotify (Impostazioni - Riproduzione). Spotify Connect non è interessato.
+	NL	Crossfade is ingeschakeld voor dit Spotify-account. Met Soloist eindigen nummers bij afspelen via LMS ongeveer 10 seconden te vroeg als het volgende nummer van een ander album komt. Schakel Crossfade uit in de Spotify-app (Instellingen - Afspelen). Spotify Connect wordt niet beïnvloed.
+	NO	Crossfade er slått på for denne Spotify-kontoen. Med Soloist slutter avspillingen via LMS låter omtrent 10 sekunder for tidlig når neste låt er fra et annet album. Slå av Crossfade i Spotify-appen (Innstillinger - Avspilling). Spotify Connect påvirkes ikke.
+	PL	Crossfade (płynne przejścia) jest włączony dla tego konta Spotify. W Soloist odtwarzanie przez LMS kończy utwory około 10 sekund za wcześnie, gdy następny utwór pochodzi z innego albumu. Wyłącz Crossfade w aplikacji Spotify (Ustawienia - Odtwarzanie). Spotify Connect nie jest objęty.
+	SV	Crossfade är påslaget för det här Spotify-kontot. Med Soloist avslutas spår vid uppspelning via LMS cirka 10 sekunder för tidigt när nästa spår är från ett annat album. Stäng av Crossfade i Spotify-appen (Inställningar - Uppspelning). Spotify Connect påverkas inte.
+
 PLUGIN_SPOTON_DISCOVER_IMPORTED
 	CS	Účet byl převzat ze složky __DISCOVER__.
 	DA	Konto importeret fra mappen __DISCOVER__.

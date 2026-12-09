@@ -522,6 +522,24 @@ local $Slim::Utils::Prefs::FAKE_VALUES{enableSpotifyConnect} = 1;
     is($ctl->observed->{startEmittedFor}, 'spotify:track:tid9', "_emitStart sets startEmittedFor after firing");
 }
 
+# --- 96.4 D-10 (95.1-04 RR1-WR-01): a playback_state frame in connect mode writes observed.track
+# BEFORE it emits start or change, so _emitStart's startEmittedFor and the Connect watchdog it arms
+# name the NEW title. At the phase base the write stood after the emission: startEmittedFor read the
+# title the daemon had BEFORE this frame (tidP below), the watchdog was armed for the wrong title. ---
+{
+    my ($ctl, $daemon, $ws) = new_control(mode => 'connect', observed => { track => 'spotify:track:tidP' });
+    ok(!defined $ctl->observed->{startEmittedFor}, "96.4 D-10 start: setup, no start emitted yet");
+    my $got = run_fixtures($ctl, '{"type":"playback_state","status":"playing","is_active":true,"item":{"uri":"spotify:track:tidN"}}');
+    is(scalar(grep { $_->[1] eq 'start' } @$got), 1, "96.4 D-10 start: the playback_state frame emits exactly one start");
+    is($ctl->observed->{startEmittedFor}, 'spotify:track:tidN',
+        "96.4 D-10 start: startEmittedFor names the NEW title (not the one observed before the frame)");
+    is($ctl->observed->{track}, 'spotify:track:tidN', "96.4 D-10 start: observed.track is the new title");
+
+    $got = run_fixtures($ctl, '{"type":"playback_state","status":"playing","is_active":true,"item":{"uri":"spotify:track:tidM"}}');
+    is_deeply($got, [ [ 'spottyconnect', 'change', 'tidM', 'tidN' ] ],
+        "96.4 D-10 change: the next playback_state frame emits change with the new id tidM and the previous id tidN, no second start");
+}
+
 # --- device_changed: redundant is_active=true for an already-started
 # session (startEmittedFor set, but no position) emits resume at 0. ---
 # Bugfix (getnexttrack-url-seek-position, 2026-09-22): this assertion used

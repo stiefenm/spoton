@@ -5,6 +5,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.0-beta.6] - 2026-12-09
+
+**Installing this beta.** This is the sixth beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta6 as an update over 4.2.0beta5 and the earlier betas, and over 4.1.0. Restart LMS after the update.
+
+### Fixed
+- **Soloist: a player that opens a title twice no longer loses the first request** - when a second request for the same title arrives while the first one is still being read, the late request is now answered instead of closed. Reported in https://github.com/stiefenm/spoton/issues/245.
+- **Soloist with Crossfade on for the Spotify account: SpotOn now detects and reports it** - with Crossfade on, titles played from SpotOn's menus can end about 10 seconds early. SpotOn now shows a notice on its settings page and a line in the diagnostic report. You have to switch Crossfade off in the Spotify app; SpotOn does not change your account setting. Reported in https://github.com/stiefenm/spoton/issues/245.
+- **Soloist: a stop or power-off while the first title is still being prepared wins** - when you stop the player or switch it off right after starting a title, before Soloist is ready, the title no longer starts afterwards and the player is no longer switched on again.
+- **Spotify Connect with librespot: Next right after a title started no longer plays a piece of the previous title** - a skip that arrives shortly after the new stream started now counts. The daemon also writes new diagnostic lines for title changes and stream requests. The librespot helper in this beta is version 4.1.1. Reported in https://github.com/stiefenm/spoton/issues/236 and https://github.com/stiefenm/spoton/issues/237.
+- **Spotify Connect with librespot: Play after a paused seek also works when the session had moved away** - when the Connect session left the player while it was paused, Play in LMS now still reaches the daemon and Spotify continues. Play after moving back to 0:00 while paused now also continues instead of doing nothing. Reported in https://github.com/stiefenm/spoton/issues/247.
+
+### Known issues
+- **Soloist with Spotify Connect: a title that ends less than 12 seconds after you moved the position in LMS can still be followed by the short silence.** SpotOn does not hand the player its reserve for such a title end.
+- **Soloist with Spotify Connect: on a player that does not report its buffered audio correctly, the short silence can come back after about 30 titles in a row.** On such a player SpotOn limits the reserve it hands over, and every title end takes some of it away. The silence can then return until the next start, skip or seek in LMS.
+- **Soloist with Spotify Connect: after a real loss of the reserve the next title end can still be followed by the short silence.** When the player loses its reserve right after SpotOn has filled it (a drop-out of the audio output, a reconnect to Spotify), SpotOn cannot tell that from a wrong report of the player. The next title end then gets only a small reserve, so the short silence can occur once, and the full reserve is back as soon as the report of the player shows the reserve again. When the reserve was lost completely, or a part of it is lost at every title end, SpotOn holds the reserve back until the next start, skip or seek in LMS. A seek in the Spotify app may do the same; that was not measured.
+- **Soloist with Spotify Connect: a player that resamples its output gets no reserve.** SpotOn reads the buffer of such a player as fuller than it is, so the short silence can remain there.
+- **Soloist with Spotify Connect: the progress display of the Spotify app runs ahead of the sound.** With the reserve the display runs about 3 seconds ahead of the sound as a rule, and up to about 4.5 seconds ahead after a jump in the title; on a player whose wrong buffer report SpotOn does not detect, it can be ahead by more.
+
 ## [4.2.0-beta.5] - 2026-12-08
 
 **Installing this beta.** This is the fifth beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta5 as an update over 4.2.0beta4, over 4.2.0beta3, over 4.2.0beta2, over 4.2.0beta1 and over 4.1.0. Restart LMS after the update.

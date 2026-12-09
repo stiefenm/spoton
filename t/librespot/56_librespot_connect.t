@@ -216,6 +216,8 @@ END
 # the assertions themselves are unchanged.
 write_stub($stub_dir, 'Plugins::SpotOn::Unified::DaemonManager', <<'END');
 package Plugins::SpotOn::Unified::DaemonManager;
+# 96.4-09 WR-01: Connect::_onLmsStop frees a track request that waits before Control exists.
+sub releaseTrackRequestOnStop { return; }
 our $HELPER;
 our $PORT   = 4242;
 our $UPTIME = 0;
@@ -1200,6 +1202,19 @@ sub one_post {
         $s->{ss} = 'STREAMING';
         push @{ $s->{notif} }, ['playlist', 'open', $s->{song}->url];
     }
+    # 96.4 (D-03, GH #247 family) row Play x PAUSED-IDLE with the resume time 0 (a relative seek that clamped
+    # to 0:00): _JumpOrResume -> _JumpToTime(0) asks the protocol handler canDoAction('rew') (the callback $ask)
+    # BEFORE it restarts. Refused: it returns, LMS stays PAUSED with the stream gone and queues nothing.
+    # Allowed: _Stop(suppressNotification) + _Stream open the title again, as resumeAfterSeek. Only from
+    # PAUSED with the stream gone.
+    sub resumeAfterSeekToZero {
+        my ($s, $ask) = @_;
+        return unless $s->{ps} eq 'PAUSED' && $s->{ss} eq 'IDLE';
+        return unless $ask->();
+        $s->{ps} = 'BUFFERING';
+        $s->{ss} = 'STREAMING';
+        push @{ $s->{notif} }, ['playlist', 'open', $s->{song}->url];
+    }
     # 96.3 (GH #247) row Play x STOPPED: _Stream opens the title: BUFFERING, STREAMING, `playlist open`.
     sub playFromStopped {
         my $s = shift;
@@ -1299,6 +1314,11 @@ sub gh247_paused_seek {
 sub gh247_info_hits {
     my $id = $C->id;
     return scalar grep { index($_, 'forwarding play to daemon (GH #247, ') >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO;
+}
+# 96.4 D-01: the stale forward (session left this player) writes its own INFO line, never the GH #247 one
+sub gh247_stale_hits {
+    my $id = $C->id;
+    return scalar grep { index($_, 'sending play to daemon for eject and pull-back (GH #159/#247 stale, ') >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO;
 }
 
 # GH219-C1: LMS paused (daemon echo seen), then Next in LMS
@@ -1586,7 +1606,35 @@ sub gh247_after_paused_seek {
 
 # GH247-G1..G4 (review WR-02): the four gates of _onLmsPlay that no other cell pins, each from the
 # forwarding state (paused seek done, LMS BUFFERING after the re-open: B1 posts one play from exactly there).
-# Mutants M5-M8 delete one tagged line each (isCommand, connect, session, live gate).
+# Mutants M5-M8 delete one tagged line each (isCommand, connect, session, live gate); M9 (96.4 D-01) is run by
+# the cell at the end of this file (a mutated copy of Connect.pm in a child run).
+# GH247-G1 was one cell "claim released posts nothing" (96.3). User decision 2026-12-08 (96.3-REVIEW WR-01, 96.4 D-01)
+# turned it around: with the Connect claim gone and the paused-seek mark set, LMS re-opened the stream (BUFFERING) and
+# the daemon is the authority (409 -> Backend::Librespot ejects and pulls the session back, as for GH #159/#223), so
+# the play is sent once. Without the mark nothing is sent (G1b); LMS still PAUSED sends nothing.
+# G1a: session ended (connectSessionPaused 0), G1c: session moved away (flag still 1), G1b: no mark.
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $CONNECT->releaseConnectClaim($C, 'test');
+    $C->pluginData(connectSessionPaused => 0);
+    $C->pluginData(connectPausedSeek => 1);
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], '96.4 D-01 G1a: claim released, session ended, paused-seek mark set: play posts exactly /control/play');
+    is(gh247_info_hits(), 0, '96.4 D-01 G1a: ... and writes no GH #247 forwarding INFO line');
+    is(gh247_stale_hits(), 1, '96.4 D-01 G1a: ... but exactly one stale INFO line with the player id');
+    is($C->pluginData('connectPausedSeek'), 0, '96.4 D-01 G1a: ... and the paused-seek mark is cleared');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $CONNECT->releaseConnectClaim($C, 'test');
+    $C->pluginData(connectSessionPaused => 0);
+    $C->pluginData(connectPausedSeek => 0);
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], [], '96.4 D-01 G1b: claim released, no paused-seek mark: posts nothing');
+    is(gh247_stale_hits(), 0, '96.4 D-01 G1b: ... and writes no stale INFO line');
+}
 {
     local $main::INFO_ON = 1;
     gh247_after_paused_seek();
@@ -1594,7 +1642,18 @@ sub gh247_after_paused_seek {
     $C->pluginData(connectSessionPaused => 1);
     $C->pluginData(connectPausedSeek => 1);
     gh247_play(gh247_req('play'), 'resumeAfterSeek');
-    is_deeply([ gh219_post_urls() ], [], 'GH247-G1: claim released (not a Spotify Connect player any more) posts nothing');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], '96.4 D-01 G1c: claim released, session flag still paused, mark set: play posts exactly /control/play');
+    is(gh247_stale_hits(), 1, '96.4 D-01 G1c: ... with exactly one stale INFO line');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    $CONNECT->releaseConnectClaim($C, 'test');
+    $C->pluginData(connectSessionPaused => 0);
+    $C->pluginData(connectPausedSeek => 1);
+    gh247_play(gh247_req('play'), 'none');   # LMS is still PAUSED at delivery (no resume transition)
+    is_deeply([ gh219_post_urls() ], [], '96.4 D-01 paused: stale case but LMS still PAUSED at delivery posts nothing');
+    is(gh247_stale_hits(), 0, '96.4 D-01 paused: ... and writes no stale INFO line');
 }
 {
     local $main::INFO_ON = 1;
@@ -1619,6 +1678,41 @@ sub gh247_after_paused_seek {
     gh247_play(Test::Req->new(client => $C, cmd => ['playlist', 'pause'], params => { _newvalue => 0 }), 'resumeAfterSeek');
     is_deeply([ gh219_post_urls() ], [], 'GH247-G4: a `playlist pause 0` request handed to _onLmsPlay posts nothing');
     is(gh247_info_hits(), 0, 'GH247-G4: ... and writes no GH #247 INFO line');
+}
+
+# 96.4 D-02 (96.3-REVIEW IN-01): the paused-seek mark lives from a paused seek to the play, pause, stop, resume or
+# start that ends it. `pause 1` is never a play (returns early in _onLmsPlay), `stop inactive` keeps the mark (the
+# stale forward of D-01 needs it), an app resume and a Connect start clear it through one setter.
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    gh247_play(gh247_req('pause', 1), 'resumeAfterSeek');   # LMS reads BUFFERING at delivery: only the pause gate stops it
+    is_deeply([ gh219_post_urls() ], [], '96.4 D-02 pause 1: pause 1 never forwards a play (claim held, LMS BUFFERING)');
+    is($C->pluginData('connectPausedSeek'), 1, '96.4 D-02 pause 1: ... and the paused-seek mark stays set');
+    $CONNECT->releaseConnectClaim($C, 'test');
+    gh247_play(gh247_req('pause', 1), 'none');
+    is_deeply([ gh219_post_urls() ], [], '96.4 D-02 pause 1: ... also in the stale case (claim gone)');
+    is($C->pluginData('connectPausedSeek'), 1, '96.4 D-02 pause 1: ... the mark still set');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    is($C->pluginData('connectPausedSeek'), 1, '96.4 D-02 stop inactive precondition: the paused seek set the mark');
+    ev('stop', 'inactive');
+    is($C->pluginData('connectSessionPaused'), 0, '96.4 D-02 stop inactive: the session pause flag is dropped');
+    is($C->pluginData('connectPausedSeek'), 1, '96.4 D-02 stop inactive: ... but the paused-seek mark stays (the stale forward needs it)');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    ev('resume', 'TRK401', '12.5');
+    is($C->pluginData('connectPausedSeek'), 0, '96.4 D-02 resume: an app resume after a paused seek clears the mark');
+}
+{
+    local $main::INFO_ON = 1;
+    gh247_after_paused_seek();
+    ev('start', 'TRK402');
+    is($C->pluginData('connectPausedSeek'), 0, '96.4 D-02 start: a new Connect start after a paused seek clears the mark');
 }
 
 # GH247-O1/O2 (review IN-04): the forwarding line is written before the send; the outcome of control('play') gets its own INFO line
@@ -3156,6 +3250,118 @@ $Plugins::SpotOn::Unified::DaemonManager::UPTIME = 0;
     ok($CONNECT->isSpotifyConnect($p2), '90.1-03 L1: the release of P1 (not a holder) leaves P2 holding');
     $CONNECT->releaseConnectClaim($p2, 'test');
     ok(!$CONNECT->isSpotifyConnect($p2), '90.1-03 L1: the release of P2 clears P2');
+}
+
+# ------------------------------------------------------------
+# 96.4 D-03 (GH #247 family): a relative seek to 0:00 while the session is paused. LMS _JumpPaused stores
+# resumeTime 0 without asking the protocol handler; the Play then runs _JumpToTime(0), which asks
+# ProtocolHandler::canDoAction('rew') before it restarts. The real ProtocolHandler and the real Connect.pm
+# answer here (the claim is held, the marks come from the real _onSeek); the librespot role has no restart
+# allowance of its own (query returns undef), so a veto here left LMS PAUSED and _onLmsPlay saw lms_paused.
+# The count of consumeRestartAllowance questions shows the one-shot allowance of `jump +0` stays untouched.
+# ------------------------------------------------------------
+{
+    my @asked;
+    my $orig_query = \&Plugins::SpotOn::Backend::Librespot::query;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Backend::Librespot::query = sub { push @asked, $_[1] // ''; goto &$orig_query; };
+    local $main::INFO_ON = 1;
+
+    # D-03a: pause, relative seek that lands on 0 (the real _onSeek stamps the mark), then LMS `play`
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh247_paused_seek('-79');
+    is_deeply([ map { $C->pluginData($_) // 0 } qw(connectSessionPaused connectPausedSeek) ], [1, 1],
+        '96.4 D-03 precondition: the session is paused and the paused seek stamped the mark');
+    my $url = $LMS->{song}->url;
+    my $allowed;
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    @asked = ();
+    gh247_play(gh247_req('play'), 'resumeAfterSeekToZero', sub { $allowed = $PH->canDoAction($C, $url, 'rew'); return $allowed; });
+    ok($allowed, '96.4 D-03 a: canDoAction(rew) allows the LMS restart after a paused seek to 0:00');
+    is($LMS->{ps}, 'BUFFERING', '96.4 D-03 a: ... LMS leaves PAUSED (BUFFERING, the state the GH #247 forward handles)');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], '96.4 D-03 a: exactly one /control/play is posted');
+    is(gh247_info_hits(), 1, '96.4 D-03 a: ... with exactly one forwarding INFO line');
+    is($C->pluginData('connectPausedSeek'), 0, '96.4 D-03 a: the paused-seek mark is cleared by the forwarded play');
+    is(scalar(grep { $_ eq 'consumeRestartAllowance' } @asked), 0, '96.4 D-03 a: the one-shot restart allowance is not consumed');
+
+    # D-03b: no paused seek (mark 0): the veto stays, GH219-C5 style (Previous while paused stays paused)
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    is($C->pluginData('connectPausedSeek') // 0, 0, '96.4 D-03 b precondition: no paused seek, mark 0');
+    $url = $LMS->{song}->url;
+    @asked = ();
+    is($PH->canDoAction($C, $url, 'rew'), 0, '96.4 D-03 b: paused session without the mark: canDoAction(rew) still blocks');
+    is(scalar(grep { $_ eq 'consumeRestartAllowance' } @asked), 1, '96.4 D-03 b: ... and the allowance question is still asked once');
+
+    # D-03c: mark set but the session is not paused (the app resumed): the veto stays
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh247_paused_seek('-79');
+    $C->pluginData(connectSessionPaused => 0);
+    $url = $LMS->{song}->url;
+    is($C->pluginData('connectPausedSeek'), 1, '96.4 D-03 c precondition: the mark is set');
+    is($PH->canDoAction($C, $url, 'rew'), 0, '96.4 D-03 c: mark set but session not paused: canDoAction(rew) blocks');
+
+    # D-03d: both marks set, but the action is not 'rew': unchanged (allowed), and no side effect on the marks
+    gh219_setup();
+    gh219_material_pause();
+    ev('stop');
+    gh219_apply_sent();
+    gh247_paused_seek('-79');
+    $url = $LMS->{song}->url;
+    is($PH->canDoAction($C, $url, 'pause'), 1, '96.4 D-03 d: other actions stay allowed');
+    is($C->pluginData('connectPausedSeek'), 1, '96.4 D-03 d: ... and canDoAction never touches the mark');
+}
+
+# 96.4 D-01 M9 (mutant on the stale gate): the statement tagged `# 96.4 stale gate` is neutralized in a COPY of
+# Connect.pm (it declares $stale, so a bare deletion would not compile under strict; the replacement is
+# `my $stale = 0;`, i.e. the stale case never exists) and this file is run against that copy in a child
+# process (SPOTON_MODULE_ROOT, as the 84-06 mutation proofs do). G1a must fail there; the live run above is
+# the control that G1a passes with the real file.
+unless ($ENV{SPOTON_T56_M9_CHILD}) {
+    my $src_root = "$project_dir/Plugins/SpotOn";
+    open(my $in, '<', "$src_root/Connect.pm") or die "M9: cannot read Connect.pm: $!";
+    my $orig = do { local $/; <$in> };
+    close($in);
+    my $mutant = $orig;
+    my $n = ($mutant =~ s/^[^\n]*# 96\.4 stale gate[^\n]*$/    my \$stale = 0;   # M9 mutant/mg);
+    is($n, 1, '96.4 D-01 M9: exactly one statement carries the stale-gate tag in Connect.pm');
+
+    my $m9 = tempdir(CLEANUP => 1);
+    make_path("$m9/Plugins/SpotOn");
+    for my $e (glob("$project_dir/Plugins/*"), glob("$src_root/*")) {
+        my ($dir, $name) = $e =~ m{^(.*)/([^/]+)$};
+        next if $dir eq $src_root && $name eq 'Connect.pm';
+        next if $dir ne $src_root && $name eq 'SpotOn';
+        my $dest = ($dir eq $src_root ? "$m9/Plugins/SpotOn/$name" : "$m9/Plugins/$name");
+        symlink($e, $dest) or die "M9: symlink $e: $!";
+    }
+    open(my $out, '>', "$m9/Plugins/SpotOn/Connect.pm") or die "M9: cannot write mutant: $!";
+    print $out $mutant;
+    close($out);
+
+    my $tap = do {
+        local $ENV{SPOTON_MODULE_ROOT} = $m9;
+        local $ENV{SPOTON_T56_M9_CHILD} = 1;
+        # stderr is folded in so the child's expected failure diagnostics stay out of this run's output
+        open(my $ph, '-|', "'$^X' '$0' 2>&1") or die "M9: cannot run the child: $!";
+        local $/;
+        my $o = <$ph>;
+        close($ph);
+        $o;
+    };
+    like($tap, qr/^not ok \d+ - 96\.4 D-01 G1a: claim released, session ended/m,
+        '96.4 D-01 M9: with the stale gate neutralized G1a fails (the gate is load-bearing)');
+    unlike($tap, qr/^not ok \d+ - 96\.4 D-01 G1b/m,
+        '96.4 D-01 M9: ... while G1b still passes (the mutant only removes the stale forward)');
 }
 
 done_testing();

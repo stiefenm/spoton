@@ -1895,13 +1895,31 @@ sub resolve_raw_route {
     like($body, qr/glibc check: ok/, '74b-03 D-07: glibc check reads ok on a fine system');
     like($body, qr/chosen=flac effective=pcm.*reason=flac_no_flc/, '74b-03 D-07: the reason is appended when set');
 
+    # --- 96.4 D-16: the account crossfade state line (Soloist only) -------
+    {
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState} = 'on';
+        (undef, $body) = $bundle->();
+        like($body, qr/^Spotify crossfade \(account\): on$/m, '96.4 D-16 diag: crossfadeState on -> the line reads "Spotify crossfade (account): on"');
+    }
+    {
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState} = 'off';
+        (undef, $body) = $bundle->();
+        like($body, qr/^Spotify crossfade \(account\): off$/m, '96.4 D-16 diag: crossfadeState off -> the line reads off');
+    }
+    {
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState};
+        delete $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState};
+        (undef, $body) = $bundle->();
+        like($body, qr/^Spotify crossfade \(account\): unknown$/m, '96.4 D-16 diag: without the key the line reads unknown');
+    }
+
     # --- backend librespot -----------------------------------------------
     $p->set('backend', 'librespot');
     (undef, $body) = $bundle->();
     like($body, qr/^Backend: librespot$/m, '74b-03 D-07: header names the librespot backend');
     like($body, qr/Bitrate:/, '74b-03 D-07: Bitrate appears under librespot');
     like($body, qr/Normalization:/, '74b-03 D-07: Normalization appears under librespot');
-    unlike($body, qr/Soloist version:|Soloist expiry:|Soloist key:|Spotify quality \(stored\):/, '74b-03 D-07: no Soloist-only header lines under librespot');
+    unlike($body, qr/Soloist version:|Soloist expiry:|Soloist key:|Spotify quality \(stored\):|Spotify crossfade \(account\):/, '74b-03 D-07 / 96.4 D-16 diag: no Soloist-only header lines (incl. the crossfade line) under librespot');
     unlike($body, qr/quality=/, '74b-03 D-07: no per-player quality under librespot');
 
     # --- 79-24 RF-74b-IN-03: the glibc check line says what was checked ----

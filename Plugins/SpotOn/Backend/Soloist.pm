@@ -1440,9 +1440,11 @@ sub settingsInfo {
         ? $string->($Q->labelFor($storedGlobalQuality))
         : '';
 
+    my $firstMac;
     for my $c (Slim::Player::Client::clients()) {
         my $mac = $c->id;
         (my $macClean = $mac || '') =~ s/://g;
+        $firstMac //= $mac;
 
         my $helper = Plugins::SpotOn::Unified::DaemonManager->helperForClient($c);
         my $daemonAlive = ($helper && $helper->alive && $helper->backendName eq 'soloist') ? 1 : 0;
@@ -1509,6 +1511,20 @@ sub settingsInfo {
             controlMode           => do { my $ctl = eval { $class->new($mac)->_ctl }; $ctl ? $ctl->mode : ''; },
         };
     }
+
+    # 96.4 D-16 (GH #245): the account's Crossfade state (read on the login flank,
+    # cached 600 s). While it reads on, the page shows its own notice in its own
+    # template key; the account-pairing banner {'warning'} is never touched here.
+    # No cached state: ask once, fire-and-forget (checkCrossfade bounds a failed or
+    # unknown read by its own CROSSFADE_FAIL_TTL, so a render adds no timer of its own).
+    # 96.4-09 WR-03: the notice shows the last read state whatever its age; a read older than the freshness
+    # window (or none) triggers the re-read, which answers for the next render.
+    my $crossfadeState = $Q->crossfadeState;
+    if (!$Q->crossfadeFresh && defined $firstMac) {
+        eval { $Q->checkCrossfade($firstMac); 1 };
+    }
+    $paramRef->{crossfadeState}  = $crossfadeState // 'unknown';
+    $paramRef->{crossfadeNotice} = (($crossfadeState // '') eq 'on') ? $string->('PLUGIN_SPOTON_CROSSFADE_ON_NOTICE') : '';
 
     # D-09/Pitfall 7: build-expiry warning -- read once here, not per-player
     # (the pinned soloist binary is shared host-wide). 83.3 plan 03: the

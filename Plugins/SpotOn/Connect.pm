@@ -240,6 +240,21 @@ sub _claimSet {
     return;
 }
 
+# _clearPausedSeekMark($client, $why) -- 96.4 (D-02, 96.3-REVIEW IN-01): the ONE writer that ends the
+# paused-seek mark (connectPausedSeek, stamped by _onSeek) at the sites where a paused session resumes or
+# starts: _onNewSong, _dispatchChangePlay, _onPlaylistJump and the four resume/start/change paths of
+# _connectEvent. `stop inactive` deliberately does NOT call it (the stale forward of _onLmsPlay needs the
+# mark after the session ended); _onPause and _onLmsPlay clear it inline. Only a set mark is written and logged.
+sub _clearPausedSeekMark {
+    my ($client, $why) = @_;
+    return unless ($client->pluginData('connectPausedSeek') // 0) == 1;
+    $client->pluginData(connectPausedSeek => 0);
+    main::DEBUGLOG && $log->is_debug && $log->debug(
+        "paused-seek mark cleared (" . ($why // '?') . ") for " . ($client->id // '?')
+    );
+    return;
+}
+
 # bindConnectClaim($class, $client, $source) -- D-D1 (83.1-02 Task 1): the
 # ONE write path for the Soloist Connect claim (%_claim, per player, 90.1-03).
 # Called from Control's transfer-class handler (_onFrameDeviceChanged,
@@ -948,6 +963,7 @@ sub _onNewSong {
             }
             $client->pluginData(progress => 0);
             $client->pluginData(connectSessionPaused => 0);
+            _clearPausedSeekMark($client, 'new_song');
             $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
             $client->pluginData(connectStreamDispatchTs => Time::HiRes::time());
         }
@@ -1188,6 +1204,15 @@ sub _onLmsStop {
     # 84-07 (SEAM-6.2): through the backend role. Only a backend with a
     # mode (Soloist with a Control instance) acts; librespot has none.
     require Plugins::SpotOn::Unified::DaemonManager;
+
+    # 96.4-09 WR-01 (Fable review): a title request that still waits before Control exists (the daemon store, the
+    # daemon's own deferral) is ended by this stop, in every mode - Control's own release (leaveBrowse) never sees
+    # it, and the login would start the play seconds later. Same playmode rule as endForeignLeave below: LMS's own
+    # internal stop with playmode play (a jump, a station change) is not the user's stop.
+    if ((Slim::Player::Source::playmode($client) // '') ne 'play') {
+        Plugins::SpotOn::Unified::DaemonManager->releaseTrackRequestOnStop($client->id);
+    }
+
     my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
     my $st = $be->state;
     return unless defined $st->{mode};
@@ -1536,6 +1561,7 @@ sub _dispatchChangePlay {
 
     my $changePlayUrl = _itemUrl($kind || 'track', $newTrackId);
     $client->pluginData(connectSessionPaused => 0);
+    _clearPausedSeekMark($client, 'change_play');
     $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
     $client->pluginData(connectStartTime => Time::HiRes::time());
     $client->pluginData(connectStreamDispatchTs => Time::HiRes::time());   # 84-02: _streamElapsedSeconds
@@ -1914,10 +1940,20 @@ sub _onPause {
 # The mark can outlive an app resume or an app pause after the paused seek (only LMS-side pause/stop clears it); the
 # session gate, the state gate (LMS neither paused, stopped nor strictly playing) and the live-entry gate are all that
 # stand behind it then (IN-02, RR1-IN-04, RR2-IN-03).
+# 96.4 (D-01, 96.3-REVIEW WR-01): the stale case. With the Connect claim of this player gone (session ended, or
+# moved to another LMS player) and the mark still set, the seek's re-open left LMS BUFFERING on a dead connect
+# stream; the claim and session gates are then skipped and the play is still sent once. It is safe for the same
+# reason as _onPause's GH #159 pass-through: the daemon is the authority, a deselected device answers 409 and
+# Backend::Librespot ejects the stream and re-opens the entry, whose open tries the pull-back. The mark gate,
+# the state gate and the live gate apply to both cases (stale but LMS still PAUSED sends nothing). `stop
+# inactive` keeps the mark for exactly this (96.4 D-02).
 sub _onLmsPlay {
     my $request = shift;
 
     return unless $request->isCommand([['play', 'pause']]);   # 96.3 isCommand gate
+    # 96.4 (D-02, 96.3-REVIEW IN-01): `pause 1` is never a play; with the stale case a re-opened (BUFFERING) stream
+    # would otherwise forward one on a pause command
+    return if $request->isCommand([['pause']]) && $request->getParam('_newvalue');   # 96.4 pause gate
 
     # SpotOn's own requests (T-05-13) and Control's browse-forward marker; the token is repeated here as a
     # literal inside this sub, as in _onPause (t/core/37 evals sub texts on their own).
@@ -1930,8 +1966,10 @@ sub _onLmsPlay {
     require Plugins::SpotOn::Unified::DaemonManager;
     my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client) or return;
     return unless $be->capabilities->{connectClaimGate};
-    return unless __PACKAGE__->isSpotifyConnect($client);   # 96.3 connect gate
-    return unless ($client->pluginData('connectSessionPaused') // 0) == 1;   # 96.3 session gate
+    my $claimed = __PACKAGE__->isSpotifyConnect($client);
+    my $stale = !$claimed && ($client->pluginData('connectPausedSeek') // 0) == 1;   # 96.4 stale gate
+    return unless $claimed || $stale;   # 96.3 connect gate
+    return unless $stale || ($client->pluginData('connectSessionPaused') // 0) == 1;   # 96.3 session gate
 
     my $notFwd;
     $notFwd = 'no_paused_seek' unless ($client->pluginData('connectPausedSeek') // 0) == 1;   # 96.3 mark gate
@@ -1948,11 +1986,14 @@ sub _onLmsPlay {
     $client->pluginData(connectSessionPaused => 0);
     $client->pluginData(connectFollowUpPause => 0);
     $client->pluginData(connectPausedSeek => 0);
-    main::INFOLOG && $log->is_info && $log->info(
-        "LMS play on paused Connect session (stream re-opened after a seek while paused, no unpause notification) - forwarding play to daemon (GH #247, " . $client->id . ")"
+    # 96.4 (D-01): the stale case (claim gone, mark set) has its own INFO text and send source; the GH #247
+    # literal below stays the one of the claimed case only (rig rules count the two apart)
+    main::INFOLOG && $log->is_info && $log->info($stale
+        ? "LMS play on paused Connect session after the session left this player (stale stream, paused-seek mark set) - sending play to daemon for eject and pull-back (GH #159/#247 stale, " . $client->id . ")"
+        : "LMS play on paused Connect session (stream re-opened after a seek while paused, no unpause notification) - forwarding play to daemon (GH #247, " . $client->id . ")"
     );
     # 96.3 (IN-04): the line above is written before the send; the outcome gets its own line (`ok` or `down`)
-    my $outcome = $be->control('play', source => 'lms_play_after_paused_seek');
+    my $outcome = $be->control('play', source => ($stale ? 'lms_play_stale_paused_seek' : 'lms_play_after_paused_seek'));
     main::INFOLOG && $log->is_info && $log->info(
         "LMS play on paused Connect session - control(play) -> " . ($outcome // 'undef') . " (" . $client->id . ")"
     );
@@ -2218,6 +2259,7 @@ sub _onPlaylistJump {
         # Spotify session too, as an LMS unpause does (GH #158), or that stream never gets data.
         if ($gate && !$staleEject && ($client->pluginData('connectSessionPaused') // 0)) {
             $client->pluginData(connectSessionPaused => 0);
+            _clearPausedSeekMark($client, 'playlist_jump');
             $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
             $be->control('play', source => 'lms_next_while_paused');
         }
@@ -2670,6 +2712,7 @@ sub _connectEvent {
             # sequence to the binary, which would immediately re-pause Spotify.
             $client->pluginData(connectPauseTs => 0);
             $client->pluginData(connectSessionPaused => 0);   # GH #158: resuming
+            _clearPausedSeekMark($client, 'resume_reentry');
             $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
             $client->pluginData(newTrack => 1);
             _armNewTrackFallback($client);   # H7
@@ -2747,6 +2790,7 @@ sub _connectEvent {
         # ['play'] would open a new HTTP stream connection and break the
         # continuous PCM stream (Pitfall 1). Source-mark for T-05-13 loop prevention.
         $client->pluginData(connectSessionPaused => 0);   # GH #158: session resumed
+        _clearPausedSeekMark($client, 'resume_unpause');
         $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
         $client->pluginData(connectPauseTs => Time::HiRes::time());
 
@@ -2971,6 +3015,7 @@ sub _connectEvent {
         $client->pluginData(connectPauseTs => 0);
         # GH #158: a fresh session start supersedes any remembered pause state
         $client->pluginData(connectSessionPaused => 0);
+        _clearPausedSeekMark($client, 'start');
         $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
 
         # D-08 mutual exclusion: stop any Browse playback on this player.
@@ -3279,6 +3324,7 @@ sub _connectEvent {
                 # track; this playlist play starts the next one.
                 my $changePlayUrl = _itemUrl($kind, $newTrackId);
                 $client->pluginData(connectSessionPaused => 0);
+                _clearPausedSeekMark($client, 'change_dispatch');
                 $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
                 $client->pluginData(connectStartTime => Time::HiRes::time());
                 $client->pluginData(connectStreamDispatchTs => Time::HiRes::time());   # 84-02: _streamElapsedSeconds
@@ -3387,6 +3433,8 @@ sub _connectEvent {
             }
 
             # GH #158: session over — drop the remembered pause state
+            # 96.4 (D-02): the paused-seek mark is NOT cleared here; _onLmsPlay's stale forward needs it after the
+            # session ended (a later play, pause, stop, resume or start ends it)
             $client->pluginData(connectSessionPaused => 0);
             $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
 

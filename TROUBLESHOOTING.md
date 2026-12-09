@@ -185,6 +185,14 @@ If the issue persists, collect a diagnostic bundle and include your Docker setup
 
 **Solution:** To compare with the old behaviour, or to switch the new handover off, enter `pref plugin.spoton:soloistEarlyEnd 0` on the LMS command line interface (CLI, port 9090 by default). `pref plugin.spoton:soloistEarlyEnd 1` switches it on again. No restart is needed. If you hear a gap outside the two cases above, collect a diagnostic bundle right after it happens and open an issue.
 
+### Soloist: titles end about 10 seconds early (Crossfade)
+
+**Symptoms:** With the Soloist backend, a title fades out about 10 seconds before its end when the next title in the LMS queue is from another album. An album played in its own order stays gapless.
+
+**Cause:** The Crossfade setting of your Spotify account. Soloist applies it to the titles SpotOn queues from LMS (Browse playback). See [#245](https://github.com/stiefenm/spoton/issues/245).
+
+**Solution:** Switch Crossfade off in the Spotify app (Settings - Playback). While it is on, SpotOn shows an orange notice on its settings page and the line `Spotify crossfade (account): on` in the diagnostic report, and writes a warning starting `Spotify account crossfade: on` to the LMS log. The state is read again every few minutes, so the notice disappears after you switch Crossfade off. SpotOn does not change the setting itself: it belongs to your Spotify account and would change it on your phone and every other Spotify app as well. In Spotify Connect mode (the Spotify app started the playback) the setting of the app applies as you chose it.
+
 ### Soloist: end of a title cut off with the DisableShuffle plugin
 
 **Symptoms:** With the Soloist backend and a playlist or album started from the Spotify app, the last seconds of each title are cut off (up to about 10 seconds). Before 4.1.0, the first title repeated instead and playback stopped after it.

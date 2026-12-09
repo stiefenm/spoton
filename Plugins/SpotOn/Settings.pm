@@ -842,6 +842,8 @@ sub _collectBackend {
         my $keyState = eval { $role->keyState() } || {};
         push @backendLines, 'Soloist key: ' . ($keyState->{present} ? 'present' : 'missing');
         push @backendLines, 'Spotify quality (stored): ' . ($prefs->get('soloistQuality') // 'unknown');
+        # 96.4 D-16 (GH #245): the account's Crossfade state, read-only (Soloist only).
+        push @backendLines, 'Spotify crossfade (account): ' . ($info{crossfadeState} // 'unknown');
     }
     my $glibc = eval { $DM->glibcVersion() };
     push @backendLines, 'glibc: ' . (defined $glibc ? $glibc : 'not detected');

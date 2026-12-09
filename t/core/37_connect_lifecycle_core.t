@@ -635,6 +635,9 @@ if ($on_jump_block_04) {
     # `require`s must find them in %INC; the side-effect channels count.
     package Plugins::SpotOn::Unified::DaemonManager;
     our $ROLE;
+    # 96.4-09 WR-01: Connect::_onLmsStop releases a track request that still waits before Control exists.
+    our @RELEASED;
+    sub releaseTrackRequestOnStop { push @RELEASED, $_[1]; return; }
     # 84-08 Task 3: per-client roles (bindConnectClaim asks the OLD player's
     # role) and the running-daemon probe _liveCaps reads.
     our %ROLES;
@@ -686,7 +689,7 @@ $INC{'Plugins/SpotOn/Soloist/Control.pm'}       = __FILE__;
 }
 
 my %role_src;
-for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers)) {
+for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _clearPausedSeekMark)) {
     ($role_src{$name}) = $connect =~ /(sub \Q$name\E \{.*?\n\})\n/s;
 }
 my $role_compiled = !grep { !defined } values %role_src;
@@ -723,6 +726,7 @@ sub role_reset {
     $Test::RoleHarness::SPOTIFY_CONNECT = 0;
     @Slim::Utils::Timers::SET = ();
     @Slim::Utils::Timers::KILL = ();
+    @Plugins::SpotOn::Unified::DaemonManager::RELEASED = ();
 }
 sub role_run {
     my ($role, $handler, %req) = @_;
@@ -951,6 +955,32 @@ my ($mark_pause) = ($on_pause_963 // '') =~ /source eq '([^']+)'/;
 ok(defined $mark_play && defined $mark_pause && $mark_play eq $mark_pause,
     "96.3: the marker literal in _onLmsPlay equals the one in _onPause (" . ($mark_play // 'undef') . " / " . ($mark_pause // 'undef') . ")");
 
+# ------------------------------------------------------------
+# 96.4 (D-01, D-02): the paused-seek mark gets one setter, `stop inactive` keeps the mark for the stale forward,
+# and the stale INFO literal is distinct from the GH #247 one (rig rules count the two apart).
+# ------------------------------------------------------------
+{
+    my @code = grep { !/^\s*#/ } split /\n/, $connect;
+    my @calls = grep { /_clearPausedSeekMark\(/ } @code;
+    is(scalar(@calls), 7, '96.4: _clearPausedSeekMark( is called at exactly seven sites (new_song, change_play, playlist_jump, four in _connectEvent)');
+
+    my ($stop_inactive) = $connect =~ /(Connect session ended \(device inactive\).*?connectFollowUpPause => 0)/s;
+    ok(defined $stop_inactive, '96.4: the stop-inactive block (session ended ... follow-up pause cleared) is parseable');
+    my @si_calls = grep { !/^\s*#/ && /_clearPausedSeekMark\(/ } split /\n/, ($stop_inactive // '');
+    is(scalar(@si_calls), 0, '96.4: the stop-inactive block does not clear the paused-seek mark (the stale forward needs it)');
+
+    ok(defined $on_lms_play_963 && $on_lms_play_963 !~ /sub _clearPausedSeekMark/ && $on_lms_play_963 !~ /^[^#\n]*_clearPausedSeekMark\(/m,
+        '96.4: the setter is defined outside _onLmsPlay and not called from it (it clears the mark inline)');
+
+    my @both = grep { index($_, 'sending play to daemon for eject and pull-back') >= 0 && index($_, 'forwarding play to daemon (GH #247') >= 0 } @code;
+    my @stale = grep { index($_, 'sending play to daemon for eject and pull-back (GH #159/#247 stale, ') >= 0 } @code;
+    my @gh247 = grep { index($_, 'forwarding play to daemon (GH #247, ') >= 0 } @code;
+    ok(@stale == 1 && @gh247 == 1 && !@both, '96.4: the stale INFO literal and the GH #247 literal are one code line each, never on the same line');
+
+    ok(defined $on_lms_play_963 && $on_lms_play_963 =~ /return if \$request->isCommand\(\[\['pause'\]\]\) && \$request->getParam\('_newvalue'\);\s+# 96\.4 pause gate/,
+        '96.4: _onLmsPlay returns early on pause 1 (tagged pause gate)');
+}
+
 my ($init_block_c3) = $connect =~ /(sub initConnectHandlers \{.*?\n\})/s;
 ok($init_block_c3, '84.1-08 C3: initConnectHandlers block parseable');
 if ($init_block_c3) {
@@ -1079,6 +1109,19 @@ if ($role_compiled) {
         role_reset();
         my $u = role_run(Test::RoleMock->new(mode => undef, gate => 1), '_onLmsStop');
         is_deeply([ $u->{calls}, $u->{notes} ], [ [], [] ], '84-07: _onLmsStop with mode undef (librespot shape) -> nothing');
+    }
+
+    # 96.4-09 WR-01 (Fable review): a stop that arrives while the title request still waits BEFORE Control exists (the
+    # daemon store, the daemon's own deferral) never reached the release in Control (mode undef returns early), so the
+    # login that followed started the play. The stop releases the waiting request at those two levels, in every mode
+    # (also mode undef), by the same rule as endForeignLeave: not when LMS's own internal stop reaches us with playmode play.
+    for my $case ([ 'stop', undef, 1 ], [ 'stop', 'browse', 1 ], [ 'stop', 'connect', 1 ], [ 'play', undef, 0 ], [ 'play', 'browse', 0 ]) {
+        my ($pm, $mode, $want) = @$case;
+        role_reset();
+        local $Slim::Player::Source::PLAYMODE = $pm;
+        role_run(Test::RoleMock->new(mode => $mode, gate => 1), '_onLmsStop');
+        is_deeply([ @Plugins::SpotOn::Unified::DaemonManager::RELEASED ], ($want ? [ $MAC37 ] : []),
+            "96.4-09 WR-01: _onLmsStop (playmode $pm, mode " . ($mode // 'undef') . ") " . ($want ? "releases the waiting track request of the player" : "releases nothing"));
     }
 
     # --- _onSeek ---

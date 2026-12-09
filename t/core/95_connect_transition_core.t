@@ -99,11 +99,14 @@ sub tt {
 # The real _inConnectMode is pinned by TT-16 in its own package; here the
 # method under test sees a stub that answers $IN_CONNECT (default 0: outside
 # Connect mode, which is also all the librespot role ever answers).
-our ($IN_CONNECT, $ROLE, $CAPS);
+our ($IN_CONNECT, $ROLE, $CAPS, $STATE_CALLS);
+our (@IN_ARGS, @BE_ARGS);
 $IN_CONNECT = 0;
 {
     package Test::TransitionHarness;
-    sub _inConnectMode { return $main::IN_CONNECT ? 1 : 0 }
+    # 96.4 RR1-IN-02: the stub records every call's arguments, so a call that drops the client
+    # argument is visible (the answer alone cannot tell: the stub ignores its arguments).
+    sub _inConnectMode { push @main::IN_ARGS, [@_]; return $main::IN_CONNECT ? 1 : 0 }
 }
 
 my $CONNECT = 'spoton://connect-1733300000';
@@ -195,6 +198,16 @@ for my $t (0 .. 5) {
             ok(defined $r && $r eq '0', "TT-12: in Connect mode, $u with $sv->[0] -> 0");
         }
     }
+    # 96.4 RR1-IN-02: the Connect-mode predicate is asked exactly once per per-track url, with the
+    # client transitionType got (tt() passes the string 'client'). A call without the client reads
+    # the wrong player's backend in production and still answers in this stub.
+    @IN_ARGS = ();
+    my $r = tt(song("spoton://track:$TRACK", undef), 1);
+    is_deeply(\@IN_ARGS, [ [ 'client' ] ],
+        '96.4 RR1-IN-02: transitionType asks _inConnectMode once, with exactly the client it was given');
+    @IN_ARGS = ();
+    $r = tt(song($CONNECT, $CONNECT), 1);
+    is(scalar(@IN_ARGS), 0, '96.4 RR1-IN-02: rule (a) (spoton://connect-*) does not ask the mode at all');
 }
 
 # ---- TT-13: in Connect mode, anything that is not exactly a SpotOn item -> undef ----
@@ -266,12 +279,12 @@ for my $t (0 .. 5) {
 # ---- TT-16: the real _inConnectMode over a stubbed DaemonManager ----
 {
     package Plugins::SpotOn::Unified::DaemonManager;
-    sub backendFor { return $main::ROLE }
+    sub backendFor { push @main::BE_ARGS, [@_]; return $main::ROLE }
     $INC{'Plugins/SpotOn/Unified/DaemonManager.pm'} = 1;
 
     package TT::Role;                       # state returns a value, or dies
     sub new { my ($c, %a) = @_; return bless {%a}, $c }
-    sub state { my $s = shift; die "state died\n" if $s->{die}; return $s->{state} }
+    sub state { my $s = shift; $main::STATE_CALLS++; die "state died\n" if $s->{die}; return $s->{state} }
 
     package TT::RoleNoState;                # a role without state()
     sub new { return bless {}, shift }
@@ -300,12 +313,24 @@ for my $t (0 .. 5) {
     is($inc->(TT::Role->new(state => 'connect')),             0, 'TT-16: state not a hash -> 0');
     is($inc->(TT::Role->new(die => 1)),                       0, 'TT-16: state dies -> 0');
     is($inc->(TT::RoleNoState->new),                          0, 'TT-16: role without state() -> 0');
+
+    # 96.4 RR1-IN-02: what _inConnectMode hands the backend lookup, and how often it reads state.
+    # The answer rows above cannot see either: the lookup stub ignores its argument and a second
+    # state() read returns the same value.
+    @BE_ARGS     = ();
+    $STATE_CALLS = 0;
+    is($inc->(TT::Role->new(state => { mode => 'connect' })), 1, '96.4 RR1-IN-02: mode connect -> 1 (counted run)');
+    is(scalar(@BE_ARGS), 1, '96.4 RR1-IN-02: the backend lookup ran once');
+    is_deeply([ @{ $BE_ARGS[0] || [] }[ 1 .. $#{ $BE_ARGS[0] || [] } ] ], [ 'client' ],
+        '96.4 RR1-IN-02: the backend lookup got the helper\'s own client argument (not undef, not nothing)');
+    is($STATE_CALLS, 1, '96.4 RR1-IN-02: the mode connect row reads TT::Role::state exactly once');
 }
 
 # ---- TT-17 (IN-01): package of the two subs, anchored fallback ----
 {
     for my $name (qw(transitionType _inConnectMode)) {
         my $pkg = 'none';
+        pos($handler) = 0;    # 96.4 RR1-IN-01: a /g match in scalar context resumes at pos(); without the reset the second sub is missed when it stands before the first
         if ($handler =~ /^sub \Q$name\E \{$/mg) {
             my $before = substr($handler, 0, $-[0]);
             my @p = $before =~ /^package\s+([\w:]+)\s*;/mg;

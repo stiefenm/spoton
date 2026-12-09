@@ -1105,6 +1105,99 @@ SKIP: {
 }
 
 # ============================================================
+# 96.4 D-16 (GH #245): while the account's Crossfade reads on, settingsInfo
+# fills crossfadeNotice (own template key) and crossfadeState; the account
+# pairing banner $paramRef->{warning} is never written by the feature and both
+# show together. No cached state: one fire-and-forget checkCrossfade per render.
+# ============================================================
+SKIP: {
+    skip "Settings.pm/Soloist.pm module required for the crossfade notice test", 16
+        unless eval { require Plugins::SpotOn::Settings; require Plugins::SpotOn::Soloist; require Plugins::SpotOn::Soloist::Quality;
+                      require Plugins::SpotOn::Backend::Soloist; 1 };
+    my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
+    my $backendBefore  = $prefs->get('backend');
+    my $accountsBefore = $prefs->get('accounts');
+    $prefs->set('backend', 'soloist');
+
+    {
+        package T09::CrossfadeClient;
+        sub new  { return bless { id => 'aa:96:04:00:00:01' }, shift }
+        sub id   { return $_[0]->{id} }
+        sub name { return 'crossfade-player' }
+    }
+    my $cc = T09::CrossfadeClient->new;
+    Slim::Player::Client::set_mock_clients($cc);
+
+    my ($state, @checks);
+    no warnings 'redefine', 'once';
+    local *Plugins::SpotOn::Soloist::Quality::refreshEffective = sub { };
+    local *Plugins::SpotOn::Soloist::Quality::noticeFor        = sub { return undef };
+    local *Plugins::SpotOn::Soloist::Quality::crossfadeState   = sub { return $state };
+    my $fresh = 1;    # 96.4-09 WR-03: state and freshness are two questions
+    local *Plugins::SpotOn::Soloist::Quality::crossfadeFresh   = sub { return $fresh };
+    local *Plugins::SpotOn::Soloist::Quality::checkCrossfade   = sub { push @checks, $_[1] };
+    local *Plugins::SpotOn::Soloist::activeVersion = sub { return '1.3.8.70' };
+    local *Plugins::SpotOn::Soloist::get = sub { die "96.4 D-16: the settings render must not call the activating get()" };
+    local *Plugins::SpotOn::Settings::string = sub { return 'STR:' . $_[0] };
+    local *Slim::Utils::Strings::string = sub { return 'STR:' . $_[0] };
+
+    $prefs->set('accounts', { cfaaaa => { displayName => 'Alice', spotifyUserId => 'alice' } });
+    $state = 'on';
+    my $p1 = {};
+    my $lived = eval { Plugins::SpotOn::Settings->handler(undef, $p1, sub { }, undef, undef); 1 };
+    ok($lived, '96.4 D-16 notice: the soloist settings render lives with the crossfade keys') or diag($@);
+    is($p1->{crossfadeNotice}, 'STR:PLUGIN_SPOTON_CROSSFADE_ON_NOTICE', '96.4 D-16 notice: crossfade on -> crossfadeNotice is the string');
+    is($p1->{crossfadeState}, 'on', '96.4 D-16 notice: crossfadeState is on');
+    is(scalar(@checks), 0, '96.4 D-16 notice: a render with a cached state does not call checkCrossfade');
+    ok(!defined $p1->{warning}, '96.4 D-16 notice: the pairing banner is not written by the crossfade notice');
+
+    $state = 'off';
+    my $p2 = {};
+    Plugins::SpotOn::Settings->handler(undef, $p2, sub { }, undef, undef);
+    is($p2->{crossfadeNotice}, '', '96.4 D-16 notice: crossfade off -> the notice is empty');
+    is($p2->{crossfadeState}, 'off', '96.4 D-16 notice: crossfadeState is off');
+
+    # 96.4-09 WR-03: a state older than the freshness window is still shown (notice, report) while the re-read goes out
+    $state = 'on'; $fresh = 0;
+    @checks = ();
+    my $p3s = {};
+    Plugins::SpotOn::Settings->handler(undef, $p3s, sub { }, undef, undef);
+    is($p3s->{crossfadeNotice}, 'STR:PLUGIN_SPOTON_CROSSFADE_ON_NOTICE', '96.4-09 WR-03: a stale last known on still shows the notice');
+    is($p3s->{crossfadeState}, 'on', '96.4-09 WR-03: ... and reports on');
+    is_deeply(\@checks, ['aa:96:04:00:00:01'], '96.4-09 WR-03: ... while one re-read is asked for');
+    $fresh = 1;
+
+    $state = undef; $fresh = 0;    # nothing cached is not fresh
+    @checks = ();
+    my $p3 = {};
+    Plugins::SpotOn::Settings->handler(undef, $p3, sub { }, undef, undef);
+    is($p3->{crossfadeNotice}, '', '96.4 D-16 notice: no cached state -> the notice is empty');
+    is($p3->{crossfadeState}, 'unknown', '96.4 D-16 notice: no cached state -> crossfadeState is unknown');
+    is_deeply(\@checks, ['aa:96:04:00:00:01'], '96.4 D-16 notice: a render without a cached state calls checkCrossfade once with the first player');
+
+    $fresh = 1;
+    # beside (not instead of) the pairing banner
+    $prefs->set('accounts', { cfaaaa => { displayName => 'Alice', spotifyUserId => 'alice', needsPairing => 1 } });
+    $state = 'on';
+    @checks = ();
+    my $p4 = {};
+    Plugins::SpotOn::Settings->handler(undef, $p4, sub { }, undef, undef);
+    is($p4->{warning}, 'STR:PLUGIN_SPOTON_ACCOUNT_NEEDS_PAIRING', '96.4 D-16 notice: the pairing banner stays with the account flagged needsPairing');
+    is($p4->{crossfadeNotice}, 'STR:PLUGIN_SPOTON_CROSSFADE_ON_NOTICE', '96.4 D-16 notice: and the crossfade notice is set as well');
+
+    # the template carries the notice element inside div#soloist-fields, behind its own key
+    my $html = do { local $/; open(my $fh, '<', "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/basic.html") or die $!; <$fh> };
+    my $from = index($html, 'id="soloist-fields"');
+    my $at   = index($html, 'id="soloist-crossfade-notice"');
+    ok($from >= 0 && $at > $from && index(substr($html, $from, $at - $from), "[% IF crossfadeNotice %]") >= 0,
+        '96.4 D-16 notice: basic.html shows p#soloist-crossfade-notice inside div#soloist-fields under IF crossfadeNotice');
+
+    Slim::Player::Client::set_mock_clients();
+    $prefs->set('backend', $backendBefore);
+    $prefs->set('accounts', $accountsBefore || {});
+}
+
+# ============================================================
 # ca5 (CTX-6, quick 261112-ca5): the global settings page lists every player
 # that FOLLOWS the global level (no own level; an own level 0 = Automatic is
 # an own level, W4) whose server-side level differs from the wanted one, and
