@@ -373,7 +373,7 @@ use constant SECURE_EXEC_ENV_NAMES => qw(
 # It is SpotOn's own process changing its own real ids and environment and
 # then exec'ing the unchanged Soloist binary with unchanged arguments; the
 # binary itself is never modified, patched or wrapped (Spotify terms V.11).
-# Steps: (1) NAME=VALUE items up to a literal --, names from the seven only;
+# Steps: (1) NAME=VALUE items up to a literal --, names from the thirteen only;
 # (2) untaint argv, values and PATH/IFS/CDPATH/ENV/BASH_ENV/TERM unchanged
 # (perl enables taint by itself when the real uid is not 0 and differs from
 # the effective uid); under taint PATH is set to /usr/bin:/bin, because exec

@@ -393,7 +393,7 @@ sub read_echo {
     is(read_echo($s), 'ping', 'data flows through the tunnel');
 }
 
-# Review Focus 1: HTTP/1.0 200 (tinyproxy, old squid)
+# HTTP/1.0 200 (tinyproxy, old squid)
 ok((_tunnel(fake("HTTP/1.0 200 Connection established\r\n\r\n"), 'h', 443, 5))[0], 'HTTP/1.0 200 accepted');
 ok((_tunnel(fake("HTTP/1.1 200 OK\r\nProxy-Agent: x\r\n\r\n"), 'h', 443, 5))[0], '200 with headers accepted');
 
@@ -417,7 +417,7 @@ is((_tunnel(fake_close(), 'h', 443, 5))[1], 'proxy: connection closed', 'closed 
 is((_tunnel((fake_proxy("HTTP/1.1 200 OK\r\n", 'close'))[0], 'h', 443, 5))[1], 'proxy: connection closed',
     'closed mid-headers');
 
-# Review Focus 2: silent / trickling proxy must time out within the limit
+# Silent / trickling proxy must time out within the limit
 {
     my $t0 = time; my @r = _tunnel(fake_silent(), 'h', 443, 1);
     is($r[1], 'proxy: timeout', 'silent proxy times out');
@@ -427,7 +427,7 @@ is((_tunnel((fake_proxy("HTTP/1.1 200 OK\r\n", 'close'))[0], 'h', 443, 5))[1], '
     cmp_ok(time - $t0, '<', 3, 'trickling proxy: deadline is total, not per read');
 }
 
-# Review Focus 4: IPv6 proxy on ::1
+# Review Focus 3: IPv6 proxy on ::1
 SKIP: {
     my $probe = IO::Socket::IP->new(Listen => 1, LocalHost => '::1', LocalPort => 0);
     skip 'IPv6 loopback not available', 2 unless $probe;
@@ -773,7 +773,7 @@ SKIP: {
     is(ref $a->socket, 'FakeHTTPSConnect', 'send_request ends up in the tunnel');
     is($fake_connect_args{Host}, 'accounts.spotify.com', 'CONNECT target = request host');
 
-    # Review Focus 3: redirect to another https host is tunneled again
+    # A redirect to another https host is tunneled again
     # (LMS _http_read: disconnect, rewrite request->uri, send_request(..., 1))
     $reset->();
     $a->disconnect;
