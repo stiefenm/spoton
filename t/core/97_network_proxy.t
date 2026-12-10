@@ -427,14 +427,14 @@ SKIP: {
 # skipped when unavailable. Net::HTTPS::NB is replaced by the stub above.
 # ---------------------------------------------------------------------------
 SKIP: {
-    skip 'Net::HTTP / IO::Socket::SSL not installed', 38
+    skip 'Net::HTTP / IO::Socket::SSL not installed', 44
         unless eval { require Net::HTTP; require IO::Socket::SSL; 1 };
     my $class = 'Plugins::SpotOn::Net::Socket::HTTPSConnect';
     my $dir = tempdir(CLEANUP => 1);
     my ($crt, $key) = ("$dir/c.pem", "$dir/k.pem");
     system("openssl req -x509 -newkey rsa:2048 -nodes -keyout $key -out $crt -days 2"
         . " -subj /CN=api.test -addext subjectAltName=DNS:api.test >/dev/null 2>&1");
-    skip 'openssl cannot create a test certificate', 38 unless -s $crt && -s $key;
+    skip 'openssl cannot create a test certificate', 44 unless -s $crt && -s $key;
 
     # Child side after CONNECT: TLS server presenting the api.test cert, echo.
     my $tls_echo = sub {
@@ -572,6 +572,7 @@ SKIP: {
         my ($port) = $proxy_for_new->("HTTP/1.1 200 OK\r\n\r\n", $tls_echo);
         my $sock = $class->new(%base, ProxyAddr => '127.0.0.1', ProxyPort => $port);
         like($@, qr/^proxy: TLS handshake failed/, 'new: certificate is verified by default');
+        ok(!exists $NC->{"127.0.0.1:$port"}, 'negative cache: fast TLS error (proxy reachable) is not cached');
         # ... unless the LMS server pref insecureHTTPS is set
         set_pref(insecureHTTPS => 1);
         ($port) = $proxy_for_new->("HTTP/1.1 200 OK\r\n\r\n", $tls_echo);
@@ -608,8 +609,27 @@ SKIP: {
         });
         my $t0 = time;
         my $sock = $class->new(%base, ProxyAddr => '127.0.0.1', ProxyPort => $port);
-        like($@, qr/^proxy: TLS handshake failed/, 'new: TLS stalls after CONNECT');
+        is($@, 'proxy: timeout', 'new: TLS stalls after a slow CONNECT reply -> timeout');
         cmp_ok(time - $t0, '<', 6.5, 'new: TCP + CONNECT + TLS share one 5 s deadline');
+        %$NC = ();
+    }
+
+    {
+        # 200 at once, then silence (xray / sing-box / Clash HTTP inbound
+        # whose outbound is down): the TLS handshake eats the whole deadline,
+        # so it is a timeout and is negative-cached like one.
+        my ($port) = $proxy_for_new->("HTTP/1.1 200 Connection established\r\n\r\n", 'silent');
+        my $t0 = time;
+        my $sock = $class->new(%base, ProxyAddr => '127.0.0.1', ProxyPort => $port);
+        ok(!defined $sock, 'new: 200 then silence gives undef');
+        is($@, 'proxy: timeout', 'new: 200 then silence during TLS is reported as timeout');
+        cmp_ok(time - $t0, '<', 6.5, 'new: 200 then silence bounded by the 5 s deadline');
+        $t0 = time;
+        $sock = $class->new(%base, ProxyAddr => '127.0.0.1', ProxyPort => $port);
+        like($@, qr/^proxy: unreachable \(recent failure, retry in (?:29|30)s\)\z/,
+            'negative cache: TLS timeout after 200 is cached');
+        cmp_ok(time - $t0, '<', 0.5, 'negative cache: TLS timeout -> next attempt fails fast');
+        %$NC = ();
     }
 
     SKIP: {

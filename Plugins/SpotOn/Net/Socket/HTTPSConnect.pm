@@ -7,8 +7,9 @@ package Plugins::SpotOn::Net::Socket::HTTPSConnect;
 # Negative cache: the blocking handshake stalls the LMS main loop, so after a
 # timeout or a failed TCP connect to the proxy, further tunnels to that proxy
 # fail at once for NEGATIVE_CACHE_SECONDS (unless NoNegativeCache is passed,
-# as for the settings page's Test button). CONNECT rejections and TLS errors
-# are not cached: the proxy is reachable.
+# as for the settings page's Test button). A TLS handshake that runs into the
+# deadline counts as a timeout. CONNECT rejections and fast TLS errors are not
+# cached: the proxy is reachable.
 
 use strict;
 use warnings;
@@ -23,6 +24,8 @@ use Slim::Utils::Prefs;
 use constant HANDSHAKE_TIMEOUT => 5;
 use constant MAX_RESPONSE      => 8192;
 use constant NEGATIVE_CACHE_SECONDS => 30;
+# a TLS failure with less than this left before the deadline is a timeout
+use constant TLS_DEADLINE_SLACK => 0.05;
 
 # "proxyhost:port" => time until which tunnels to that proxy are refused
 our %unreachable;
@@ -102,8 +105,18 @@ sub new {
         _markUnreachable($cacheKey);
         return _fail($sock, 'proxy: timeout');
     }
-    $sock->connect_SSL(Timeout => $left)
-        or return _fail($sock, 'proxy: TLS handshake failed: ' . IO::Socket::SSL::errstr());
+    unless ($sock->connect_SSL(Timeout => $left)) {
+        # The handshake ran into the overall deadline: the proxy answered the
+        # CONNECT but nothing comes through the tunnel (e.g. an HTTP inbound
+        # whose outbound is down). That stalls LMS like an unreachable proxy,
+        # so it is a timeout and negative-cached as one. Fast TLS errors
+        # (certificate, protocol) leave time on the clock and stay uncached.
+        if ($deadline - Time::HiRes::time() <= TLS_DEADLINE_SLACK) {
+            _markUnreachable($cacheKey);
+            return _fail($sock, 'proxy: timeout');
+        }
+        return _fail($sock, 'proxy: TLS handshake failed: ' . IO::Socket::SSL::errstr());
+    }
 
     delete $unreachable{$cacheKey};
     $sock->timeout($ioTimeout);
