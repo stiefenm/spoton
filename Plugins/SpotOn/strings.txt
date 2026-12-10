@@ -4795,17 +4795,17 @@ PLUGIN_SPOTON_NETWORK_PROXY
 	SV	Nätverksproxy
 
 PLUGIN_SPOTON_NETWORK_PROXY_DESC
-	CS	Veškerý provoz SpotOn směrem na Spotify (librespot, Soloist a párování účtu) jde přes tento HTTP proxy. Nechte hostitele prázdného pro přímé připojení. Podporovány jsou HTTP proxy s podporou CONNECT, bez autentizace.
-	DA	Al SpotOn-trafik til Spotify (librespot, Soloist og kontoparring) går gennem denne HTTP-proxy. Lad værten stå tom for en direkte forbindelse. HTTP-proxyer med CONNECT-understøttelse og uden godkendelse understøttes.
-	DE	Der gesamte SpotOn-Verkehr zu Spotify (librespot, Soloist und Konto-Kopplung) läuft über diesen HTTP-Proxy. Lasse den Host leer für eine direkte Verbindung. Unterstützt werden HTTP-Proxys mit CONNECT-Unterstützung und ohne Authentifizierung.
-	EN	All SpotOn traffic to Spotify (librespot, Soloist and account pairing) goes through this HTTP proxy. Leave the host empty for a direct connection. HTTP proxies with CONNECT support, without authentication, are supported.
-	ES	Todo el tráfico de SpotOn hacia Spotify (librespot, Soloist y vinculación de la cuenta) pasa por este proxy HTTP. Deja el host vacío para una conexión directa. Se admiten proxies HTTP con soporte CONNECT y sin autenticación.
-	FR	Tout le trafic de SpotOn vers Spotify (librespot, Soloist et association du compte) passe par ce proxy HTTP. Laissez l'hôte vide pour une connexion directe. Les proxys HTTP avec prise en charge de CONNECT, sans authentification, sont pris en charge.
-	IT	Tutto il traffico di SpotOn verso Spotify (librespot, Soloist e abbinamento dell'account) passa attraverso questo proxy HTTP. Lascia l'host vuoto per una connessione diretta. Sono supportati i proxy HTTP con supporto CONNECT e senza autenticazione.
-	NL	Al het SpotOn-verkeer naar Spotify (librespot, Soloist en het koppelen van het account) gaat via deze HTTP-proxy. Laat de host leeg voor een directe verbinding. HTTP-proxy's met CONNECT-ondersteuning en zonder authenticatie worden ondersteund.
-	NO	All SpotOn-trafikk til Spotify (librespot, Soloist og kontoparing) går gjennom denne HTTP-proxyen. La verten stå tom for direkte tilkobling. HTTP-proxyer med CONNECT-støtte og uten autentisering støttes.
-	PL	Cały ruch SpotOn do Spotify (librespot, Soloist i parowanie konta) przechodzi przez ten serwer proxy HTTP. Pozostaw hosta pustego dla połączenia bezpośredniego. Obsługiwane są proxy HTTP z obsługą CONNECT, bez uwierzytelniania.
-	SV	All SpotOn-trafik till Spotify (librespot, Soloist och kontoparkoppling) går via denna HTTP-proxy. Lämna värden tom för direktanslutning. HTTP-proxyer med CONNECT-stöd och utan autentisering stöds.
+	CS	Veškerý provoz SpotOn směrem na Spotify (librespot, Soloist a párování účtu) jde přes tento HTTP proxy. Nechte hostitele prázdného pro přímé připojení. Podporovány jsou HTTP proxy s podporou CONNECT, bez autentizace. Port 80 není podporován.
+	DA	Al SpotOn-trafik til Spotify (librespot, Soloist og kontoparring) går gennem denne HTTP-proxy. Lad værten stå tom for en direkte forbindelse. HTTP-proxyer med CONNECT-understøttelse og uden godkendelse understøttes. Port 80 understøttes ikke.
+	DE	Der gesamte SpotOn-Verkehr zu Spotify (librespot, Soloist und Konto-Kopplung) läuft über diesen HTTP-Proxy. Lasse den Host leer für eine direkte Verbindung. Unterstützt werden HTTP-Proxys mit CONNECT-Unterstützung und ohne Authentifizierung. Port 80 wird nicht unterstützt.
+	EN	All SpotOn traffic to Spotify (librespot, Soloist and account pairing) goes through this HTTP proxy. Leave the host empty for a direct connection. HTTP proxies with CONNECT support, without authentication, are supported. Port 80 is not supported.
+	ES	Todo el tráfico de SpotOn hacia Spotify (librespot, Soloist y vinculación de la cuenta) pasa por este proxy HTTP. Deja el host vacío para una conexión directa. Se admiten proxies HTTP con soporte CONNECT y sin autenticación. No se admite el puerto 80.
+	FR	Tout le trafic de SpotOn vers Spotify (librespot, Soloist et association du compte) passe par ce proxy HTTP. Laissez l'hôte vide pour une connexion directe. Les proxys HTTP avec prise en charge de CONNECT, sans authentification, sont pris en charge. Le port 80 n'est pas pris en charge.
+	IT	Tutto il traffico di SpotOn verso Spotify (librespot, Soloist e abbinamento dell'account) passa attraverso questo proxy HTTP. Lascia l'host vuoto per una connessione diretta. Sono supportati i proxy HTTP con supporto CONNECT e senza autenticazione. La porta 80 non è supportata.
+	NL	Al het SpotOn-verkeer naar Spotify (librespot, Soloist en het koppelen van het account) gaat via deze HTTP-proxy. Laat de host leeg voor een directe verbinding. HTTP-proxy's met CONNECT-ondersteuning en zonder authenticatie worden ondersteund. Poort 80 wordt niet ondersteund.
+	NO	All SpotOn-trafikk til Spotify (librespot, Soloist og kontoparing) går gjennom denne HTTP-proxyen. La verten stå tom for direkte tilkobling. HTTP-proxyer med CONNECT-støtte og uten autentisering støttes. Port 80 støttes ikke.
+	PL	Cały ruch SpotOn do Spotify (librespot, Soloist i parowanie konta) przechodzi przez ten serwer proxy HTTP. Pozostaw hosta pustego dla połączenia bezpośredniego. Obsługiwane są proxy HTTP z obsługą CONNECT, bez uwierzytelniania. Port 80 nie jest obsługiwany.
+	SV	All SpotOn-trafik till Spotify (librespot, Soloist och kontokoppling) går via denna HTTP-proxy. Lämna värden tom för direktanslutning. HTTP-proxyer med CONNECT-stöd och utan autentisering stöds. Port 80 stöds inte.
 
 PLUGIN_SPOTON_NETWORK_PROXY_TYPE
 	CS	Typ
@@ -4885,6 +4885,19 @@ PLUGIN_SPOTON_NETWORK_PROXY_TEST_OK
 	PL	OK, %s ms
 	SV	OK, %s ms
 
+PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED
+	CS	Testovací požadavek se nezdařil.
+	DA	Testforespørgslen mislykkedes.
+	DE	Die Testanfrage ist fehlgeschlagen.
+	EN	The test request failed.
+	ES	La solicitud de prueba ha fallado.
+	FR	La requête de test a échoué.
+	IT	La richiesta di prova non è riuscita.
+	NL	Het testverzoek is mislukt.
+	NO	Testforespørselen mislyktes.
+	PL	Żądanie testowe nie powiodło się.
+	SV	Testbegäran misslyckades.
+
 PLUGIN_SPOTON_NETWORK_PROXY_ERR_HOST
 	CS	Zadejte název hostitele nebo IP adresu.
 	DA	Angiv et værtsnavn eller en IP-adresse.
@@ -4961,7 +4974,7 @@ PLUGIN_SPOTON_NETWORK_PROXY_BINARY_UNSUPPORTED
 	NL	De geselecteerde librespot-helper ondersteunt geen proxy's. Afspelen via librespot en het koppelen van het account zijn uitgeschakeld totdat je de meegeleverde helper kiest of de proxy wist.
 	NO	Den valgte librespot-hjelperen støtter ikke proxyer. Avspilling via librespot og kontoparing er deaktivert til du velger den medfølgende hjelperen eller fjerner proxyen.
 	PL	Wybrany program pomocniczy librespot nie obsługuje proxy. Odtwarzanie przez librespot i parowanie konta są wyłączone, dopóki nie wybierzesz dołączonego programu lub nie wyczyścisz proxy.
-	SV	Den valda librespot-hjälparen stöder inte proxyer. Uppspelning via librespot och kontoparkoppling är inaktiverade tills du väljer den medföljande hjälparen eller rensar proxyn.
+	SV	Den valda librespot-hjälparen stöder inte proxyer. Uppspelning via librespot och kontokoppling är inaktiverade tills du väljer den medföljande hjälparen eller rensar proxyn.
 
 PLUGIN_SPOTON_NETWORK_PROXY_PAIRING_BLOCKED
 	CS	Párování účtu vyžaduje podporu proxy v pomocném programu librespot - vyberte přibalený program nebo smažte proxy.
@@ -4974,4 +4987,4 @@ PLUGIN_SPOTON_NETWORK_PROXY_PAIRING_BLOCKED
 	NL	Het koppelen van het account vereist proxy-ondersteuning in de librespot-helper - kies de meegeleverde helper of wis de proxy.
 	NO	Kontoparing krever proxy-støtte i librespot-hjelperen - velg den medfølgende hjelperen eller fjern proxyen.
 	PL	Parowanie konta wymaga obsługi proxy w programie pomocniczym librespot - wybierz dołączony program lub wyczyść proxy.
-	SV	Kontoparkoppling kräver proxystöd i librespot-hjälparen - välj den medföljande hjälparen eller rensa proxyn.
+	SV	Kontokoppling kräver proxystöd i librespot-hjälparen - välj den medföljande hjälparen eller rensa proxyn.

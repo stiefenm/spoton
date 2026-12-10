@@ -408,7 +408,8 @@
 		[% END %]
 		<div style="margin-top:6px">
 			<button type="button" class="submit" id="proxyTestBtn" onclick="spotonProxyTest()"
-				data-ok-text="[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST_OK' | string | html %]">
+				data-ok-text="[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST_OK' | string | html %]"
+				data-failed-text="[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED' | string | html %]">
 				[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST' | string %]
 			</button>
 			<span id="proxy-test-status" style="display:none; margin-left:10px; font-size:0.9em"></span>
@@ -529,9 +530,9 @@
 			if (r.data && r.data.status === 'ok') {
 				done(btn.dataset.okText.replace('%s', r.data.ms), true);
 			} else {
-				done((r.data && r.data.message) || ('HTTP ' + r.status), false);
+				done((r.data && r.data.message) || (btn.dataset.failedText + ' (HTTP ' + r.status + ')'), false);
 			}
-		}).catch(function() { done('Request failed', false); });
+		}).catch(function() { done(btn.dataset.failedText, false); });
 	}
 
 	// ============================================================

@@ -2825,9 +2825,13 @@ sub resolve_raw_route {
             my ($self) = @_;
             die "boom in get\n" if $self->{mode} == 2;
             if ($self->{mode} == 3) { $self->{ecb}->($self, 'proxy: connect failed'); $self->{ecb}->($self, 'again'); return }
+            if ($self->{mode} == 5) { $self->{ecb}->($self, undef); return }    # error without a text
+            die bless({}, 'EmptyProxyErr') if $self->{mode} == 6;               # exception with an empty text
             $self->{cb}->($self);
             $self->{cb}->($self) if $self->{mode} == 4;    # a double callback must not double-reply
         }
+        package EmptyProxyErr;
+        use overload '""' => sub { '' }, fallback => 1;
         package main;
     }
     my $test_endpoint = sub {
@@ -2874,6 +2878,17 @@ sub resolve_raw_route {
         ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
         is($r->{status}, 'error', "proxy test: exception (mode $mode) answers error");
         is($n, 1, "proxy test: exception (mode $mode) replies once");
+    }
+    is($r->{message}, 'boom in get', 'proxy test: an exception text is passed through');
+
+    # no error text at all: the translated fallback, never an English literal
+    for my $mode (5, 6) {
+        $die_in_http = $mode;
+        ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
+        is($r->{status}, 'error', "proxy test: textless failure (mode $mode) answers error");
+        is($r->{message}, 'S:PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED',
+            "proxy test: textless failure (mode $mode) gets the translated fallback");
+        is($n, 1, "proxy test: textless failure (mode $mode) replies once");
     }
     $die_in_http = 0;
 
@@ -2922,8 +2937,12 @@ sub resolve_raw_route {
         like($html, qr/networkProxyErrors\.host/, 'proxy template: host error shown');
         like($html, qr/proxyBinaryUnsupported/, 'proxy template: unsupported-binary warning');
         like($html, qr/PLUGIN_SPOTON_NETWORK_PROXY_TEST_OK/, 'proxy template: test ok text');
+        like($html, qr/data-failed-text="\[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED' \| string \| html %\]"/,
+            'proxy template: translated failure text in a data attribute');
         my ($fn) = $html =~ /(function spotonProxyTest\(\).*?\n\t\}\n)/s;
         ok(defined $fn && $fn =~ /textContent/ && $fn !~ /innerHTML/, 'proxy template: the test result is written with textContent, never innerHTML');
+        ok(defined $fn && $fn =~ /dataset\.failedText/ && $fn !~ /Request failed/,
+            'proxy template: the JS fallback is the translated text, not an English literal');
     }
 }
 

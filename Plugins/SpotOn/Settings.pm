@@ -1392,7 +1392,9 @@ sub _proxyTestHandler {
     };
     my $onError = sub {
         my ($http, $error) = @_;
-        $reply->({ status => 'error', message => ($error // 'unknown error') . '' });
+        $error = defined $error ? "$error" : '';
+        $reply->({ status => 'error',
+            message => length $error ? $error : string('PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED') });
     };
 
     eval {
@@ -1402,7 +1404,8 @@ sub _proxyTestHandler {
     } or do {
         my $msg = "$@";
         $msg =~ s/\s+\z//;
-        $reply->({ status => 'error', message => $msg || 'unknown error' });
+        $reply->({ status => 'error',
+            message => length $msg ? $msg : string('PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED') });
     };
 }
 
