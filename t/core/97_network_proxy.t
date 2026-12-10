@@ -37,9 +37,13 @@ BEGIN {
     *main::INFOLOG  = sub () { 1 };
     *main::DEBUGLOG = sub () { 0 };
 
-    # Capability lookup used by Net::proxyBlockedReason.
+    # Helper lookup used by Net::proxyBlockedReason: get() loads the binary
+    # (and its capabilities); undef path = no helper binary at all.
     package Plugins::SpotOn::Helper;
     our %caps;
+    our $path = '/fake/spoton';
+    our $get_calls = 0;
+    sub get { $get_calls++; $path }
     sub getCapability { $caps{$_[1]} }
     $INC{'Plugins/SpotOn/Helper.pm'} = 1;
 
@@ -270,9 +274,21 @@ is(ref Plugins::SpotOn::Net->http(sub {}, sub {}, {}), 'Slim::Networking::Simple
 
 set_prefs(host => 'p', port => 3128);
 set_capability(proxy => undef);
-is(proxyBlockedReason(), 'binary_no_proxy', 'blocked without capability');
+{
+    no warnings 'once';
+    local $Plugins::SpotOn::Helper::get_calls = 0;
+    is(proxyBlockedReason(), 'binary_no_proxy', 'blocked without capability');
+    cmp_ok($Plugins::SpotOn::Helper::get_calls, '>=', 1,
+        'proxyBlockedReason loads the helper (capabilities) before asking');
+    local $Plugins::SpotOn::Helper::path = undef;
+    is(proxyBlockedReason(), undef, 'no helper binary at all: nothing to block');
+}
 set_capability(proxy => 1);
 is(proxyBlockedReason(), undef, 'not blocked with capability');
+set_prefs(host => '', port => '');
+set_capability(proxy => undef);
+is(proxyBlockedReason(), undef, 'no proxy: not blocked even without capability');
+set_prefs(host => 'p', port => 3128);
 
 
 # currentProxy: invalid stored prefs = direct, one warning per distinct value

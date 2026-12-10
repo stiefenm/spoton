@@ -152,9 +152,14 @@ sub proxyEnv {
 
 # Fail-closed guard for spawning the spoton binary: a proxy is configured but
 # the binary cannot take --proxy. Returns undef (ok) or 'binary_no_proxy'.
+# Helper->get loads the binary and its capabilities first (cached once found;
+# reset by a 'binary' pref change), so the answer is never "unknown". Without
+# any helper binary there is nothing to block: the spawn paths stop on the
+# missing binary themselves.
 sub proxyBlockedReason {
     return undef unless currentProxy();
     require Plugins::SpotOn::Helper;
+    Plugins::SpotOn::Helper->get() or return undef;
     return Plugins::SpotOn::Helper->getCapability('proxy') ? undef : 'binary_no_proxy';
 }
 
