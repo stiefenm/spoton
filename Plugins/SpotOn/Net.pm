@@ -1,7 +1,9 @@
 package Plugins::SpotOn::Net;
 
 # Network proxy support: proxy field validation, bypass rules, environment and
-# the HTTP factory. Common code: it names no backend module.
+# the HTTP factory. The proxied transport lives in Net::SimpleAsyncHTTP /
+# Net::AsyncHTTP / Net::Socket::HTTPSConnect. Common code: it names no
+# backend module.
 
 use strict;
 use warnings;
@@ -86,12 +88,24 @@ sub _validHost {
     return 1;
 }
 
+# Invalid stored prefs already warned about: "type\0host\0port" => 1
+my %warnedInvalid;
+
+# The configured proxy, or undef (direct). Invalid stored prefs mean direct,
+# with one warning per distinct invalid value.
 sub currentProxy {
-    my ($proxy) = validateProxyFields(
-        $prefs->get('networkProxyType'),
-        $prefs->get('networkProxyHost'),
-        $prefs->get('networkProxyPort'),
-    );
+    my @fields = map { $prefs->get($_) } qw(networkProxyType networkProxyHost networkProxyPort);
+    my ($proxy, $errors) = validateProxyFields(@fields);
+
+    if (!$proxy && %$errors) {
+        my $key = join "\0", map { defined $_ ? $_ : '' } @fields;
+        if (!$warnedInvalid{$key}++) {
+            $log->warn('Network proxy settings are invalid ('
+                . join(', ', map { "$_=$errors->{$_}" } sort keys %$errors)
+                . '), connecting directly');
+        }
+    }
+
     return $proxy;
 }
 
@@ -145,9 +159,17 @@ sub proxyBlockedReason {
 }
 
 # Class method, drop-in for Slim::Networking::SimpleAsyncHTTP->new.
-# The proxied transport is added later; for now always the stock class.
+# Without a proxy (and without a proxyOverride key in %params) this is exactly
+# the stock class. Otherwise the subclass routes the request via the proxy
+# (proxyOverride: hashref from validateProxyFields = that proxy, undef =
+# direct). Proxy failures reach $ecb as "proxy: ..." errors.
 sub http {
     my ($class, $cb, $ecb, $params) = @_;
+
+    if ((ref $params eq 'HASH' && exists $params->{proxyOverride}) || currentProxy()) {
+        require Plugins::SpotOn::Net::SimpleAsyncHTTP;
+        return Plugins::SpotOn::Net::SimpleAsyncHTTP->new($cb, $ecb, $params);
+    }
 
     return Slim::Networking::SimpleAsyncHTTP->new($cb, $ecb, $params);
 }

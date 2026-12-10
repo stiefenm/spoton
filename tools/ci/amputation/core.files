@@ -18,6 +18,9 @@ Plugins/SpotOn/Helper.pm
 Plugins/SpotOn/HomeExtras.pm
 Plugins/SpotOn/MenuCopy.pm
 Plugins/SpotOn/Net.pm
+Plugins/SpotOn/Net/AsyncHTTP.pm
+Plugins/SpotOn/Net/SimpleAsyncHTTP.pm
+Plugins/SpotOn/Net/Socket/HTTPSConnect.pm
 Plugins/SpotOn/PlayerMessage.pm
 Plugins/SpotOn/Plugin.pm
 Plugins/SpotOn/ProtocolHandler.pm
