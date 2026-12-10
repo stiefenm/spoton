@@ -54,6 +54,12 @@ SKIP: {
         PLUGIN_SPOTON_SOLOIST_FAIL_OTHER
         PLUGIN_SPOTON_CONNECT_OFF_SOLOIST_NOTE
         PLUGIN_SPOTON_SOLOIST_DAEMON_IDLE
+        PLUGIN_SPOTON_SOLOIST_UNPAIR
+        PLUGIN_SPOTON_SOLOIST_UNPAIR_CONFIRM
+        PLUGIN_SPOTON_SOLOIST_UNPAIR_RUNNING
+        PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE
+        PLUGIN_SPOTON_SOLOIST_UNPAIR_BUSY
+        PLUGIN_SPOTON_SOLOIST_UNPAIR_FAILED
         PLUGIN_SPOTON_CONNECTED_AS
         PLUGIN_SPOTON_ACCOUNT_REMOVE_CONFIRM
         PLUGIN_SPOTON_STEP1_TITLE
@@ -223,6 +229,27 @@ SKIP: {
     for my $key (@bilingual_keys) {
         ok($has_en{$key}, "$key has EN translation");
         ok($has_de{$key}, "$key has DE translation");
+    }
+
+    # 96.4-14 (D-C): the six Unpair texts - exact EN, DE present, plain hyphens only
+    {
+        my %expected_en = (
+            PLUGIN_SPOTON_SOLOIST_UNPAIR         => 'Unpair',
+            PLUGIN_SPOTON_SOLOIST_UNPAIR_CONFIRM => 'Unpair %s from Spotify? Playback on this player stops, its Spotify login is removed and it restarts unpaired. Select it once in the Spotify app to pair it again.',
+            PLUGIN_SPOTON_SOLOIST_UNPAIR_RUNNING => 'Unpairing - the player restarts.',
+            PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE    => 'Unpaired - select this player once in the Spotify app to pair it again.',
+            PLUGIN_SPOTON_SOLOIST_UNPAIR_BUSY    => 'Busy - please try again in a moment.',
+            PLUGIN_SPOTON_SOLOIST_UNPAIR_FAILED  => 'Unpairing failed - see the LMS server log.',
+        );
+        for my $key (sort keys %expected_en) {
+            my ($block) = $content =~ /^\Q$key\E\n((?:\t[^\n]*\n)+)/m;
+            $block //= '';
+            my ($en) = $block =~ /^\tEN\t([^\n]*)$/m;
+            my ($de) = $block =~ /^\tDE\t([^\n]*)$/m;
+            is($en, $expected_en{$key}, "96.4-14 unpair ui: $key EN text is exact");
+            ok(defined $de && length $de, "96.4-14 unpair ui: $key has a DE text");
+            unlike($block, qr/[\x{2013}\x{2014}]/, "96.4-14 unpair ui: $key has no en or em dash");
+        }
     }
 
     # Verify EN-only keys

@@ -271,6 +271,19 @@
 					<td style="padding:2px 0">
 						[% IF p.paired %]
 						<span style="color: green">&#9679; [% 'PLUGIN_SPOTON_SOLOIST_PAIRED' | string %]</span>
+						[%# 96.4-14 (D-C): unpair this one player; the confirm dialog comes first. #%]
+						<button type="button" class="submit" style="margin-left:10px" onclick="spotonSoloistUnpair(this)"
+							data-mac="[% p.mac | html %]"
+							data-name="[% p.name | html %]"
+							data-confirm-text="[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_CONFIRM' | string | html %]"
+							data-running-text="[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_RUNNING' | string | html %]"
+							data-done-text="[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE' | string | html %]"
+							data-done-synced-text="[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE_SYNCED' | string | html %]"
+							data-busy-text="[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_BUSY' | string | html %]"
+							data-failed-text="[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_FAILED' | string | html %]">
+							[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR' | string %]
+						</button>
+						<span class="soloistUnpairResult" style="margin-left:10px"></span>
 						[% ELSE %]
 						<span style="color: orange">&#9679; [% 'PLUGIN_SPOTON_SOLOIST_NOT_PAIRED' | string %]</span>
 						[% END %]
@@ -659,6 +672,73 @@
 			btn.disabled = false;
 		};
 		xhr.send();
+	}
+
+	// 96.4-14 (D-C): "Unpair" on one paired Soloist player. The confirm
+	// dialog comes before any request. The POST stops that player's daemon,
+	// removes only its pairing state and starts it again unpaired; the page
+	// then polls soloistUnpairStatus every 1 s (at most 40 times) and returns
+	// to the page by GET navigation on done (never location.reload(), 85-11). All texts go through textContent, never innerHTML.
+	function spotonSoloistUnpair(btn) {
+		var result = btn.parentNode.querySelector('.soloistUnpairResult');
+		var name = btn.dataset.name || btn.dataset.mac;
+		var question = (btn.dataset.confirmText || '').replace('%s', function() { return name; });
+		if (!window.confirm(question)) { return; }
+		btn.disabled = true;
+		result.textContent = '';
+
+		var xhr = new XMLHttpRequest();
+		xhr.open('POST', '/plugins/SpotOn/settings/soloistUnpair?mac=' + encodeURIComponent(btn.dataset.mac), true);
+		xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+		xhr.onload = function() {
+			var data;
+			try { data = JSON.parse(xhr.responseText); } catch(e) { data = null; }
+			var status = data && data.status;
+			if (status === 'started') {
+				result.textContent = btn.dataset.runningText;
+				spotonSoloistUnpairPoll(btn, result, 0);
+			} else if (status === 'busy') {
+				result.textContent = btn.dataset.busyText;
+				btn.disabled = false;
+			} else {
+				result.textContent = btn.dataset.failedText;
+				btn.disabled = false;
+			}
+		};
+		xhr.onerror = function() {
+			result.textContent = btn.dataset.failedText;
+			btn.disabled = false;
+		};
+		xhr.send();
+	}
+
+	function spotonSoloistUnpairPoll(btn, result, count) {
+		if (count >= 40) {
+			result.textContent = btn.dataset.failedText;
+			btn.disabled = false;
+			return;
+		}
+		setTimeout(function() {
+			var xhr = new XMLHttpRequest();
+			xhr.open('GET', '/plugins/SpotOn/settings/soloistUnpairStatus?mac=' + encodeURIComponent(btn.dataset.mac), true);
+			xhr.onload = function() {
+				var data;
+				try { data = JSON.parse(xhr.responseText); } catch(e) { data = null; }
+				var state = data && data.state;
+				if (state === 'done') {
+					// 96.4-15 (WR-03): a sync slave has no daemon of its own, its text says so
+					result.textContent = (data.daemon === 'slave') ? btn.dataset.doneSyncedText : btn.dataset.doneText;
+					setTimeout(function() { window.location.href = window.location.pathname; }, 3000);
+				} else if (state === 'failed') {
+					result.textContent = btn.dataset.failedText;
+					btn.disabled = false;
+				} else {
+					spotonSoloistUnpairPoll(btn, result, count + 1);
+				}
+			};
+			xhr.onerror = function() { spotonSoloistUnpairPoll(btn, result, count + 1); };
+			xhr.send();
+		}, 1000);
 	}
 
 	function spotonSoloistPollStatus(elapsedMs) {

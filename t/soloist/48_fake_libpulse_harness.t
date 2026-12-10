@@ -163,6 +163,32 @@
 # befoerdert) C8. Die Untergrenze der ok:-Zeilen steigt von 120 auf 153 (gezaehlt am Stand dieses Plans, nicht geschaetzt). Neu ist auch
 # eine Zeitpruefung des Hauptlaufs: er muss mindestens 15 s unter dem Timeout des Wrappers bleiben, damit ein langsamer Lauf nicht als
 # Abbruch des Harness durch den Wrapper endet.
+# 96.4-13 (GH #245, UAT-Luecke 1, D-A): eine Anfrage, deren Ziel nicht /stream ist (der WiiM fragt GET /jsonrpc.js unter Host:Port der
+# Stream-URL), beendet den laufenden Strom nicht mehr; sie bekommt ein 307 auf die LMS-Adresse (Local-Adresse des Sockets, Port aus
+# SPOTON_FAKEPULSE_LMS_HTTP_PORT), ohne Port ein 404. Neuer Name `dup: DUP-C31` (die WiiM-Folge), neuer Mutant MUT_OTHER (Block
+# `96.4 OTHER`) MUSS C31 verfehlen. Nur-Dup-Zaehlung jetzt 31.
+# 96.4-13 (D-B): die 96.2-Wiederholungsbehandlung (Verdikt dup, Follower, Fenster, Latch) und der 96.4-02-Parkplatz sind zurueckgebaut, eine
+# neue /stream-Anfrage uebernimmt wieder immer (neueste gewinnt). Es bleiben die eigenstaendig begruendeten Teile: die Zeile client-request,
+# die HEAD-Antwort (Block `96.4 HEAD`, Mutant MUT_HEAD faellt C7), die Haltung RR2-WR-01 (C27), die Null-Tick-Regel WR-04 (C21), die
+# POLLED_FD-Regel RR3-WR-01 (C28) und Backlog 16. Achtzehn Zellen und vier Mutanten entfallen, C1/C16/C17 sind neu gefasst; der Nur-Dup-Lauf
+# zaehlt 13 Zellen. Die Untergrenze der ok:-Zeilen faellt von 163 auf 150 (gezaehlt an einem vollen Lauf: 163 - 18 entfallene Zellen + 5 neue
+# C31 bis C35 = 150, Hauptlauf 169 s von 240 s). Aufgabe 3 fuegt die Newcomer-Regel hinzu (ein vollstaendiger Nicht-Stream-Newcomer wird an Ort und Stelle beantwortet,
+# der Belegplatz bleibt unberuehrt; Block `96.4 NEWCOMER`, Mutant MUT_NEWCOMER faellt C32) und die Zellen C32 bis C35 (C33 haengendes
+# Schreiben, C34 404-Faelle, C35 Port-Parse): der Nur-Dup-Lauf zaehlt 17 Zellen.
+# 96.4-15 (Fable-Review der Plaene 13 und 14, GH #245): drei Befunde im Shim. WR-01: eine Anfragezeile, die nicht parst, uebernimmt den Strom
+# nur noch, wenn sie lose gelesen noch nach `<METHODE> /stream` aussieht (Block `96.4 RAW`, Mutant MUT_RAW faellt C18); jede andere bekommt ein
+# 404 und der laufende Strom bleibt (C17 neu mit der Spalte raw_stream, C18 neu gefasst: drei Uebernahmen, vier 404). WR-02: ein Newcomer ohne
+# Kopf neben besetztem Platz schliesst den Belegplatz nicht mehr, er wartet in einem Halter, bis sein Kopf da ist (Block `96.4 LATE`, Mutant
+# MUT_LATE faellt C36). IN-05: die Traceline eines 307 oder 404 steht einmal je Ziel und Fenster (60 s), die naechste danach traegt repeats=<n>
+# (Block `96.4 REQLOG`, Mutant MUT_REQLOG faellt C37; C31 zaehlt jetzt eine Zeile statt vier). Der Nur-Dup-Lauf zaehlt 19 Zellen, die
+# Untergrenze der ok:-Zeilen steigt von 150 auf 152 (zwei neue Zellen C36 und C37).
+# 96.4-15 Runde 2 (RR1): C38 (drei Verbindungen unterwegs: der aelteste Halter-Eintrag wird vor dem Newcomer entschieden, der juengste
+# gewinnt; wirkt nur mit dem Aufruf von _late_service in _pending_accept), C37 mit einem zweiten Peer (eigene erste Zeile), neuer Mutant
+# MUT_BOTH_LATE der Pending-Zellen (schneidet beide SILENT-START-Bloecke und `96.4 LATE`, P1 faellt wieder). Der Nur-Dup-Lauf zaehlt 20
+# Zellen, die Untergrenze der ok:-Zeilen steigt auf 153.
+# 96.4-15 Runde 3 (RR2): C39 (die Reihenfolge der Verbindungen vertauscht: der juengste Newcomer verbindet zuerst, der Kopf des Halters kommt
+# waehrend seiner Kopfwartezeit; wirkt nur, wenn `_late_service` NACH der Wartezeit liest) und der Mutant MUT_HOLDER_FIRST (Block `96.4
+# HOLDER_FIRST`) faellt C38 und C39. Der Nur-Dup-Lauf zaehlt 21 Zellen, die Untergrenze der ok:-Zeilen steigt auf 154.
 # 96.2-03 (Review-Befunde, GH #245): fuenf weitere Namen `dup: DUP-C21` bis `DUP-C25` (C21 eine vollstaendige Wiederholung wird sofort
 # klassifiziert (WR-04), C22 eine Wiederholung nach einer Uebernahme, die das haengende Schreiben beendet hat, macht sie nicht rueckgaengig
 # (WR-02), C23 die dritte Anfrage schliesst die zweite nicht, zwei Follower (WR-03), C24 ein normal lesender Follower hinter kleinem
@@ -227,7 +253,7 @@ fail("harness: $_") for @fail;
 
 is($run_rc, 0, 'harness exits 0') or diag($out);
 like($out, qr/^All fake-libpulse HTTP mode tests passed$/m, 'harness reports all tests passed');
-cmp_ok(scalar(@ok), '>=', 163, 'harness ran at least the 163 known checks') or diag($out);
+cmp_ok(scalar(@ok), '>=', 154, 'harness ran at least the 154 known checks') or diag($out);
 note("harness main run took ${elapsed}s (wrapper timeout ${limit}s)");
 if ($timeout) {
     cmp_ok($elapsed, '<=', $limit - 15, 'harness main run leaves at least 15 s under the wrapper timeout')
@@ -370,36 +396,28 @@ for my $want (
     qr/^ok: connect top-up: the client stays attached \(no EOF\), every byte written afterwards arrives, no early-end state moves/m,
     qr/^ok: connect top-up: ff is bounded by what the sink holds \(the sink is empty after it, a second top-up answers applied=0\)/m,
     # 96.2 (GH #245): a repeat request from the same LAN peer keeps the running client (follower, tee, promotion)
-    qr/^ok: dup: DUP-C1 a repeat from the same LAN peer for the same target within the window keeps the first client: it gets every byte without EOF, the second gets a copy from its attach \(/m,
-    qr/^ok: dup: DUP-C2 a new g= from the same peer within the window is a takeover: the old client gets EOF, the new one the bytes \(/m,
+    qr/^ok: dup: DUP-C1 a second request from the same peer for the same target takes over as before 96\.2: the old client gets EOF, the new one every byte \(D-B\) \(/m,
+    qr/^ok: dup: DUP-C2 a new g= from the same peer is a takeover: the old client gets EOF, the new one the bytes \(/m,
     qr/^ok: dup: DUP-C3 the same target from another peer is a takeover \(/m,
-    qr/^ok: dup: DUP-C4 the same peer and target after the window is a takeover \(/m,
     qr/^ok: dup: DUP-C5 the same target twice from a loopback peer is a takeover \(the LMS proxy case\) \(/m,
-    qr/^ok: dup: DUP-C6 a repeat after the first client closed its socket is a takeover and the new client is served \(/m,
+    qr/^ok: dup: DUP-C6 a request after the first client closed its socket is a takeover and the new client is served \(/m,
     qr/^ok: dup: DUP-C7 a HEAD from the same peer gets the header only and is closed; the running client keeps every byte without EOF \(/m,
-    qr/^ok: dup: DUP-C8 when the first client closes while a follower exists, the follower is promoted and keeps receiving contiguous bytes without EOF, and the first client had received the bytes pushed between the follower's attach and its own close \(/m,
-    qr/^ok: dup: DUP-C9 a bounded EOF at the track boundary closes the follower together with the client \(both see EOF\) \(/m,
-    qr/^ok: dup: DUP-C10 a flush-disconnect closes the follower together with the client \(/m,
-    qr/^ok: dup: DUP-C11 a follower that never reads \(SO_RCVBUF minimal\) is dropped and the first client receives every byte without EOF \(/m,
-    qr/^ok: dup: DUP-C12 with window 0 a repeat is a takeover as before 96\.2 \(the rollback switch\) \(/m,
-    qr/^ok: dup: DUP-C13 the window setting: unset -> 3000 default, 500 -> 500 env, 0 -> 0 env, abc -> 3000 invalid, 99999 -> 3000 invalid \(/m,
-    qr/^ok: dup: DUP-C14 a repeat that arrives while the first client's write is stalled is served in place: the first client gets every byte with no gap at the stall, the follower is attached \(/m,
-    qr/^ok: dup: DUP-C15 a repeat from the attached client's peer that displaces a half-sent request of another peer in the pending slot is still a repeat \(the peer travels with the slot copy\) \(/m,
-    qr/^ok: dup: DUP-C16 trace: exactly one client-request line per stream request with verdict and reason; a repeat writes client-dup: kept and no client-attach; a takeover during a stalled write also writes exactly one line; the client-attach literal is unchanged \(/m,
+    qr/^ok: dup: DUP-C16 trace: exactly one client-request line per request with verdict and reason \(attach, takeover, redirect\); one superseded line per takeover, none for the redirect; a takeover during a stalled write also writes exactly one line; the client-attach literal is unchanged and no follower or park line exists \(/m,
     qr/^ok: dup: DUP-C17 the classification table: every verdict\/reason pair of _classify_stream_request from synthetic inputs \(/m,
-    qr/^ok: dup: DUP-C18 request line bounds: a 256-char target, a missing space, a control byte and an empty method each read as unparsed and are a takeover \(/m,
-    qr/^ok: dup: DUP-C19 a repeat that arrives after the first client is gone while a follower is alive promotes the follower first and becomes the new follower: the promoted reader gets contiguous bytes without EOF \(/m,
-    qr/^ok: dup: DUP-C20 the client closes while the boundary chunk is in flight: the follower is promoted, gets the boundary chunk complete and then EOF, the marker is consumed and no follower is left \(/m,
-    qr/^ok: dup: DUP-C21 a complete repeat that arrives while audio is flowing is classified at once, not a 50 ms tick later: each of three repeats is answered within 35 ms \(/m,
-    qr/^ok: dup: DUP-C22 a repeat that takes the slot after a takeover ended the stalled write does not undo it: the first client still gets EOF and the repeat is not kept as a follower \(/m,
-    qr/^ok: dup: DUP-C23 a third request for the same title does not close the second: all three connections get every byte, and when the first goes the oldest follower is promoted and the other keeps receiving \(/m,
-    qr/^ok: dup: DUP-C24 a follower that reads normally over a LAN-like connection \(small send buffer, small receive window\) is not dropped by a burst: both connections get every byte without EOF \(/m,
-    qr/^ok: dup: DUP-C25 a follower held back by a stalled client leaves exactly one client-dup: client \.\.\. stalled \.\.\. follower \.\.\. waiting line per stall, after about 2 s without progress \(/m,
-    qr/^ok: dup: DUP-C26 when the promoted follower fails on the rewrite of the chunk, the second follower is promoted and gets the chunk: it is not closed with the client \(/m,
-    qr/^ok: dup: DUP-C27 with an attached client and no audio, a request for a new title is not closed unanswered by its own repeat 57 ms later: in twelve starts at different loop phases the first request always gets its header \(/m,
+    qr/^ok: dup: DUP-C18 request line bounds: an unparsable line that still reads as \/stream is a takeover, any other unparsable line gets a 404 and the stream client keeps its connection \(/m,
+    qr/^ok: dup: DUP-C21 a complete new request that arrives while audio is flowing is classified at once, not a 50 ms tick later: each of three requests is answered within 35 ms \(/m,
+    qr/^ok: dup: DUP-C27 with an attached client and no audio, a request for a new title is not closed unanswered by its own second request 57 ms later: in twelve starts at different loop phases the first request always gets its header \(/m,
     qr/^ok: dup: DUP-C28 a connection that sent nothing and is reset in the slot does not take the next request with it: in twelve starts the title request always gets its header \(/m,
-    qr/^ok: dup: DUP-C29 a title request whose head arrives after its repeat connected is answered, not closed: in four settings of six starts \(head 1 ms or 20 ms after the repeat's connect, client attached or not\) the first request always gets its header \(/m,
-    qr/^ok: dup: DUP-C30 with the slot and the parking place taken, a third request for the same title waits and is answered: the two repeats are kept as followers, at most one connection is parked, and connections that never send a head are dropped after the request timeout, not earlier \(/m,
+    # 96.4-13 (D-A, GH #245): a request that is not for the stream gets a 307 to LMS and never ends the running stream
+    qr/^ok: dup: DUP-C31 the WiiM sequence \(GET \/jsonrpc\.js 140 ms after the \/stream GET, then once a second\) gets a 307 to the LMS address and never ends the running stream: the stream client keeps every byte without EOF \(D-A\) \(/m,
+    qr/^ok: dup: DUP-C32 a jsonrpc request that arrives while a title request is still incomplete in the slot is answered with a 307 and does not close the title request: in six starts at different loop phases the poll gets the 307, the title request its header and bytes, and the old client EOF \(/m,
+    qr/^ok: dup: DUP-C36 a poll whose head comes late does not close a title request whose head is later still: in six starts the poll gets the 307, the title request its header and bytes, and the old client EOF \(/m,
+    qr/^ok: dup: DUP-C37 the trace line of a redirect is written once per target and window: the first poll of a target is always written, the next one after the window carries repeats=<n>, every poll still gets its 307; a second peer polling the same target has its own first line \(/m,
+    qr/^ok: dup: DUP-C38 three connections in flight at a title start: the newest stream request keeps the stream although an older one waits in the holder: in five starts the last request gets its header, its bytes and no EOF \(/m,
+    qr/^ok: dup: DUP-C39 the older request's head arrives while the newest connection waits for its own head: the newest stream request keeps the stream: in five starts the last request gets its header, its bytes and no EOF \(/m,
+    qr/^ok: dup: DUP-C33 a non-stream request that arrives while the client's write is stalled is answered with a 307 and the write goes on: the stream client gets every byte with no gap and no EOF, no client is superseded \(/m,
+    qr/^ok: dup: DUP-C34 without an LMS port a non-stream request gets a 404 and with a port an absolute-form target gets a 404: the running client keeps every byte without EOF \(reasons no_lms_port and bad_target\) \(/m,
+    qr/^ok: dup: DUP-C35 the LMS port setting: unset -> 0 unset, 9000 -> 9000 env, 1 -> 1 env, 65535 -> 65535 env, 0 \/ 65536 \/ abc \/ 9000x \/ empty \/ ' 9000' \/ -1 -> 0 invalid \(/m,
     qr/^ok: connect top-up: an ff above NEAR_END_FF_MS_MAX is asked as the cap \(asked=10000\)/m,
     qr/^ok: connect top-up: a stream younger than EARLY_END_MIN_STREAM_MS is refused \(refused reason=young_stream\), the sink keeps its audio/m,
     qr/^ok: connect top-up: without an attached client the request is refused \(refused reason=no_client\)/m,
@@ -599,23 +617,26 @@ for my $want (
     my $acc = () = $psrc =~ /_pending_accept\(&pending, client_fd, "preempt"\)/g;
     is($acc, 1, '96.4 D-15 the loop accepts through one _pending_accept call per pass (the accept block stays single)');
     like($psrc, qr/if \(!hold_newcomer\) \{\s*_pending_accept\(&pending, client_fd, "preempt"\);\s*\}/,
-         '96.4 D-15 that one accept sits under the hold (a taken slot and park keep the newcomer in the backlog)');
+         '96.4 D-15 that one accept sits under the hold (a taken slot keeps the newcomer in the backlog)');
 }
 
-# 96.2 (GH #245) and 96.4-02 (D-14): the repeat-request mutants (three from 96.2, MUT_PARK from 96.4, each row with its marker prefix), in dup-only mode (FAKE_LIBPULSE_TEST_DUP_ONLY=1). Each cuts one marked block: `96.2 DUP`
-# (a repeat and a HEAD take the stream over again) MUST fail C1, `96.2 FOLLOW_CLOSE` (the follower stays open when the client is closed by
-# the shim) C9, `96.2 FOLLOW_PROMOTE` (the follower is not promoted when the client goes) C8. The unmutated binary MUST pass all twenty dup
-# cells in that mode. `96.4 PARK` (a stream newcomer is parked instead of closing the occupant) MUST fail C29. Each check also proves that the source differs from the real one at exactly one marked block.
+# 96.4-13 (D-A, D-B, GH #245): the stream-server mutants, in dup-only mode (FAKE_LIBPULSE_TEST_DUP_ONLY=1). Each cuts one marked block:
+# `96.4 HEAD` (a HEAD takes the stream over and gets audio) MUST fail C7, `96.4 OTHER` (a request that is not for the stream takes it over
+# again) MUST fail C31, `96.4 NEWCOMER` (a poll closes a title request whose head is still on its way) MUST fail C32. The unmutated binary
+# MUST pass all 21 dup cells in that mode (96.4-15: `96.4 RAW` MUST fail C18, `96.4 LATE` C36, `96.4 REQLOG` C37). Each check also proves that the source differs from the real one at exactly one marked block.
 {
     open(my $sfh, '<', $src) or die "cannot read $src: $!";
     my $code = do { local $/; <$sfh> };
     close $sfh;
     my $dn = 0;
     for my $m (
-        [ 'MUT_DUP',            'DUP',            qr/^FAIL: dup: DUP-C1 /m, 'the repeat rule (a repeat takes the stream over again and cuts the first client)' ],
-        [ 'MUT_FOLLOW_CLOSE',   'FOLLOW_CLOSE',   qr/^FAIL: dup: DUP-C9 /m, 'the follower close (the follower outlives a bounded EOF of the client)' ],
-        [ 'MUT_FOLLOW_PROMOTE', 'FOLLOW_PROMOTE', qr/^FAIL: dup: DUP-C8 /m, 'the promotion (the follower is lost when the first client goes)' ],
-        [ 'MUT_PARK',           'PARK',           qr/^FAIL: dup: DUP-C29 /m, 'the parking place (a late stream head is settled closed again)', '96\.4' ],
+        [ 'MUT_HEAD',           'HEAD',           qr/^FAIL: dup: DUP-C7 /m, 'the HEAD answer (a HEAD takes the stream over and gets audio)', '96\.4' ],
+        [ 'MUT_OTHER',          'OTHER',          qr/^FAIL: dup: DUP-C31 /m, 'the answer to a non-stream request (a poll takes the stream over again)', '96\.4' ],
+        [ 'MUT_NEWCOMER',       'NEWCOMER',       qr/^FAIL: dup: DUP-C32 /m, 'the newcomer rule (a poll closes a pending title request again)', '96\.4' ],
+        [ 'MUT_RAW',            'RAW',            qr/^FAIL: dup: DUP-C18 /m, 'the loose read of an unparsable line (a long image URL takes the stream over again)', '96\.4' ],
+        [ 'MUT_LATE',           'LATE',           qr/^FAIL: dup: DUP-C36 /m, 'the holder for a newcomer without a head (a late-head poll closes a pending title request again)', '96\.4' ],
+        [ 'MUT_REQLOG',         'REQLOG',         qr/^FAIL: dup: DUP-C37 /m, 'the trace limit (every poll writes a line again)', '96\.4' ],
+        [ 'MUT_HOLDER_FIRST',   'HOLDER_FIRST',   qr/^FAIL: dup: DUP-C38 /m, 'the holder read before a newcomer is classified (an older request takes the stream from the newest again)', '96\.4' ],
     ) {
         my ($label, $tag, $want, $what, $pfx) = @$m;
         $pfx //= '96\.2';                      # 96.4-02: each row carries its own marker prefix (the phase that wrote the block)
@@ -653,8 +674,8 @@ for my $want (
     my $dout = `FAKE_LIBPULSE_TEST_DUP_ONLY=1 $timeout"$bin" 2>&1`;
     my $drc  = $? >> 8;
     my $dok  = () = $dout =~ /^ok: dup: DUP-C\d+ /mg;
-    ok(($drc == 0 && $dok == 30 && $dout !~ /^FAIL: /m) ? 1 : 0,
-       '96.2 dup: the unmutated harness passes all thirty dup cells in dup-only mode')
+    ok(($drc == 0 && $dok == 21 && $dout !~ /^FAIL: /m) ? 1 : 0,
+       '96.4-15 dup: the unmutated harness passes all 21 dup cells in dup-only mode')
         or diag("dup-only exit=$drc ok=$dok output:\n$dout");
 }
 
@@ -716,8 +737,11 @@ for my $want (
 # debug silent-browse-start-headers-closed: the pending-read mutants, in pending-only mode
 # (FAKE_LIBPULSE_TEST_PENDING_ONLY=1). MUT_POLLED_FD cuts the one `SILENT-START POLLED_FD` block (the replaced
 # occupant's readiness is used again): it MUST fail P2. MUT_EAGAIN_KEEP cuts the one `SILENT-START EAGAIN_KEEP` block
-# (EAGAIN closes again): it MUST fail P3. MUT_BOTH cuts both, the pre-fix read: it MUST fail P1, P2 and P3 and keep P0
-# (the control is not a defect detector). The unmutated binary MUST pass all four pending cells in that mode.
+# (EAGAIN closes again): it MUST fail P3. MUT_BOTH cuts both, the pre-fix read: it MUST fail P2 and P3 and keep P0 and P1 green. MUT_BOTH_LATE (96.4-15 RR1-IN-03) cuts both and `96.4 LATE`: it MUST fail P1, P2 and P3 and keep P0.
+# 96.4-15 (WR-02): P1 used to fail here, too. A late-head GET accepted next to an occupant now waits in the holder (`96.4 LATE`) and
+# is promoted at the loop top, before the poll set is built, so the replaced-occupant readiness of the pre-fix read can no longer reach it
+# in P1's sequence (measured: baseline dc6c7b57 fails P1 under both cuts in 3 of 3 runs, this source passes it in 3 of 3). P1 stays a cell
+# of the real binary and now also pins that the holder keeps it green. (The controls are not defect detectors). The unmutated binary MUST pass all four pending cells in that mode.
 {
     open(my $sfh, '<', $src) or die "cannot read $src: $!";
     my $code = do { local $/; <$sfh> };
@@ -728,18 +752,24 @@ for my $want (
           'the readiness of the replaced occupant (the GET is closed by its hangup)' ],
         [ 'MUT_EAGAIN_KEEP', [ 'EAGAIN_KEEP' ],              [ qr/^FAIL: pending: P3 /m ], [],
           'the EAGAIN keep (the GET is closed when its bytes were read in the same tick)' ],
-        [ 'MUT_BOTH',        [ 'POLLED_FD', 'EAGAIN_KEEP' ], [ qr/^FAIL: pending: P1 /m, qr/^FAIL: pending: P2 /m, qr/^FAIL: pending: P3 /m ],
+        [ 'MUT_BOTH',        [ 'POLLED_FD', 'EAGAIN_KEEP' ], [ qr/^FAIL: pending: P2 /m, qr/^FAIL: pending: P3 /m ],
+          [ qr/^ok: pending: P0 /m, qr/^ok: pending: P1 /m ],
+          'the pre-fix pending read (the live silent start; the controls P0 and P1 stay green)' ],
+        # 96.4-15 (RR1-IN-03): P1 is held by two layers. With the holder (`96.4 LATE`) cut as well the pre-fix read fails P1 again.
+        [ 'MUT_BOTH_LATE',   [ 'POLLED_FD', 'EAGAIN_KEEP', '96.4 LATE' ], [ qr/^FAIL: pending: P1 /m, qr/^FAIL: pending: P2 /m, qr/^FAIL: pending: P3 /m ],
           [ qr/^ok: pending: P0 /m ],
-          'the pre-fix pending read (the live silent start; the control P0 stays green)' ],
+          'the pre-fix pending read without the holder (the live silent start comes back in P1 too; the control P0 stays green)' ],
     ) {
         my ($label, $tags, $wants, $keeps, $what) = @$m;
         my $cut  = $code;
         my $nrep = 0;
         my $one  = 1;
         for my $tag (@$tags) {
-            my $begins = () = $code =~ /SILENT-START ${tag}_BEGIN/g;
-            my $ends   = () = $code =~ /SILENT-START ${tag}_END/g;
-            my $n      = ($cut =~ s{/\* SILENT-START ${tag}_BEGIN \*/.*?/\* SILENT-START ${tag}_END \*/}{}s) || 0;
+            # a bare name is a `SILENT-START` block; a name with a space ('96.4 LATE') is the whole marker prefix
+            my $mk     = quotemeta($tag =~ /\s/ ? $tag : "SILENT-START $tag");
+            my $begins = () = $code =~ /${mk}_BEGIN/g;
+            my $ends   = () = $code =~ /${mk}_END/g;
+            my $n      = ($cut =~ s{/\* ${mk}_BEGIN \*/.*?/\* ${mk}_END \*/}{}s) || 0;
             $nrep += $n;
             $one = 0 unless $begins == 1 && $ends == 1 && $n == 1;
         }

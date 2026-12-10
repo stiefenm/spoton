@@ -359,18 +359,19 @@ sub _useSecureExec {
 # right after it; an equal-ids spawn keeps them (byte-identical env).
 use constant SECURE_EXEC_PERL_ENV => qw(PERL5LIB PERLLIB PERL5OPT);
 
-# The six variables that must reach Soloist through the wrapper's argv,
+# The seven variables that must reach Soloist through the wrapper's argv,
 # because the wrapper perl itself is exec'd in secure mode and loses LD_*.
 use constant SECURE_EXEC_ENV_NAMES => qw(
 	LD_LIBRARY_PATH LD_PRELOAD SPOTON_SOLOIST_HTTP_PORT_FILE
 	SPOTON_FAKEPULSE_DEBUG PIPEWIRE_RUNTIME_DIR PIPEWIRE_REMOTE
+	SPOTON_FAKEPULSE_LMS_HTTP_PORT
 );
 
 # _secureExecWrapperCode() -- the perl -e program of the wrapper (79-55).
 # It is SpotOn's own process changing its own real ids and environment and
 # then exec'ing the unchanged Soloist binary with unchanged arguments; the
 # binary itself is never modified, patched or wrapped (Spotify terms V.11).
-# Steps: (1) NAME=VALUE items up to a literal --, names from the six only;
+# Steps: (1) NAME=VALUE items up to a literal --, names from the seven only;
 # (2) untaint argv, values and PATH/IFS/CDPATH/ENV/BASH_ENV/TERM unchanged
 # (perl enables taint by itself when the real uid is not 0 and differs from
 # the effective uid); under taint PATH is set to /usr/bin:/bin, because exec
@@ -482,6 +483,17 @@ sub _spawnProcess {
 	}
 	$ENV{SPOTON_SOLOIST_HTTP_PORT_FILE} = $httpPortFile if defined $httpPortFile;
 	$ENV{SPOTON_FAKEPULSE_DEBUG} = 1;
+	# 96.4-13 (D-A, GH #245): LMS's own HTTP port, for the 307 the shim gives a
+	# request that is not for the stream (the WiiM polls /jsonrpc.js on the
+	# stream URL's host:port). Only a whole number 1..65535 is passed on; the
+	# shim treats anything else as unknown and answers 404.
+	{
+		my $lmsHttpPort = $serverPrefs->get('httpport');
+		delete $ENV{SPOTON_FAKEPULSE_LMS_HTTP_PORT};
+		$ENV{SPOTON_FAKEPULSE_LMS_HTTP_PORT} = 0 + $lmsHttpPort
+			if defined $lmsHttpPort && $lmsHttpPort =~ /\A\d{1,5}\z/
+				&& $lmsHttpPort >= 1 && $lmsHttpPort <= 65535;
+	}
 	# Pitfall 3 (RESEARCH): Soloist prefers PipeWire over PulseAudio when
 	# available -- on a desktop LMS host with a live PipeWire session,
 	# Soloist would play audio on the LMS host's own soundcard instead of
@@ -537,6 +549,7 @@ sub _spawnProcess {
 
 	delete $ENV{SPOTON_SOLOIST_HTTP_PORT_FILE};
 	delete $ENV{SPOTON_FAKEPULSE_DEBUG};
+	delete $ENV{SPOTON_FAKEPULSE_LMS_HTTP_PORT};
 	delete $ENV{PIPEWIRE_RUNTIME_DIR};
 	delete $ENV{PIPEWIRE_REMOTE};
 	if (defined $savedLdPreload)     { $ENV{LD_PRELOAD} = $savedLdPreload; }

@@ -136,7 +136,7 @@ sub new {
                 if (($route->{method} // '') ne 'GET') {
                     return unless _csrfCheck($httpClient, $response);
                 }
-                _jsonResponse($httpClient, $response, $route->{handler}->());
+                _jsonResponse($httpClient, $response, $route->{handler}->(_routeParams($response)));
             });
         }
     }
@@ -1325,6 +1325,15 @@ sub _readLogTail {
 # with it on every write call.
 # Read-only endpoints (discoveryStatus, diagnosticBundle) are not guarded.
 # ============================================================
+# 96.4-14: the query parameters of the request as a hashref, handed to the
+# role's route handler (the unpair routes read mac from it). A request
+# without a URI, or any failure, gives an empty hashref.
+sub _routeParams {
+    my ($response) = @_;
+    my %params = eval { $response->request->uri->query_form };
+    return \%params;
+}
+
 sub _csrfCheck {
     my ($httpClient, $response) = @_;
 

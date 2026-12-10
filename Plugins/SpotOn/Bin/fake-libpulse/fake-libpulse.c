@@ -65,9 +65,6 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
-#ifdef FAKE_LIBPULSE_TEST
-#include <netinet/tcp.h>   /* 96.2-03: TCP_MAXSEG for the small-send-buffer follower cell */
-#endif
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -612,15 +609,14 @@ static volatile int64_t g_boundary_at_pushed = -1;
  * precondition (a live client existed, then got superseded). This
  * cannot suppress a legitimate EOF for the takeover case: LMS opens one
  * GET /stream connection per track (ProtocolHandler.pm:296-303 -- g=<gen>
- * is LMS-side URL-uniqueness decoration). Since 96.2 (GH #245) the shim
- * reads the request line: a repeat from the same peer for the same target
- * within the window (g_dup_window_ms) becomes a follower of the running
- * client -- a copy of the same logical stream, never a new client
- * generation -- and only a new target, another peer, a loopback peer, an
- * expired window or a client that is gone takes the stream over. So a
- * takeover is still always a NEW logical request (next track, or a retry
- * LMS treats as new) -- never a resumption still waiting on the OLD
- * boundary; a repeat keeps the generation and its marker. Same-track
+ * is LMS-side URL-uniqueness decoration). Since 96.4-13 (D-A/D-B, GH #245)
+ * the shim reads the request line: a request whose target is not /stream
+ * (the WiiM polls GET /jsonrpc.js on the host:port of its stream URL) is
+ * answered in place and never touches the running client, and every new
+ * /stream request takes the stream over (newest wins, as before 96.2),
+ * whatever its peer or target. So a takeover is always a NEW logical
+ * request (next track, or a retry LMS treats as new) -- never a resumption
+ * still waiting on the OLD boundary. Same-track
  * repositioning goes through the separate /seek-arm path, not
  * /boundary, so it never competes with this mechanism.
  *
@@ -1735,8 +1731,8 @@ typedef struct {
     int from_loopback;
     /* 96.2 (GH #245): the peer IPv4 address (network order, 0 = unknown),
      * captured at accept() with from_loopback and copied with it at every
-     * place the slot's occupant is replaced. The repeat rule compares it with
-     * the attached client's. */
+     * place the slot's occupant is replaced. It is the peer= of the
+     * client-request trace line. */
     uint32_t peer_ip;
 } pending_conn_t;
 
@@ -2750,6 +2746,53 @@ static int _pending_is_any_control(const pending_conn_t *p) {
         || _pending_is_control(p, "/top-up");
 }
 
+/* ==================================================================== */
+/* 96.4-13 (D-A, D-B, GH #245): which request takes the stream over      */
+/* ==================================================================== */
+/* A new /stream request always takes the stream over (newest wins, as before 96.2), whatever its
+ * peer or target. Found live: a player (WiiM, direct path, PCM) polls GET /jsonrpc.js on the host:port
+ * of its stream URL, which is this server; taking every request over ended the running title at the
+ * first poll. A request whose target is not /stream is answered in place (_serve_in_place): a 307 to
+ * LMS's own HTTP address, the answer Proxy mode gives, or a 404 without a known LMS port. A HEAD gets
+ * the header only. All state is written and read by the HTTP thread only. */
+enum { DUP_ATTACH = 0, DUP_TAKEOVER = 1, DUP_HEAD = 2, DUP_REDIRECT = 3, DUP_NOTFOUND = 4 };
+
+struct dup_decision {
+    int         verdict;
+    const char *reason;
+    long        age_ms;
+    int         old_alive;
+    int         parsed;
+    char        method[16];
+    char        target[256];
+    uint32_t    peer_ip;
+};
+
+/* Defined below with the classifier; the pending slot code above it answers a newcomer in place too. */
+static int _serve_in_place(pending_conn_t *p, int client_fd, struct dup_decision *d);
+
+/* 96.4-15 (WR-02): ONE holder for a newcomer whose head is not there yet when it is accepted next to an
+ * occupied slot. Until its head is known it can be a poll or a title request, and closing the occupant
+ * for it (settle) cost the title request its answer: the player never got audio. The holder is read
+ * every pass (_late_service): a request that is not for the stream is answered in place, a control
+ * request is served, a stream request settles the occupant and takes the slot (newest wins, as before).
+ * It is not a parking place for a repeat: nothing is promoted but by its own head, nothing is tee'd,
+ * and it is bounded by HTTP_REQUEST_TIMEOUT_MS. A second undecided newcomer drops the older one. HTTP
+ * thread only. */
+static pending_conn_t g_late = { .fd = -1 };
+
+static void _late_to_slot(pending_conn_t *p) {
+    if (g_late.fd < 0 || p->fd >= 0) {
+        return;
+    }
+    *p = g_late;
+    g_late.fd = -1;
+    g_late.len = 0;
+    g_late.buf[0] = '\0';
+}
+
+static void _late_service(pending_conn_t *p, int client_fd, const char *via);
+
 /* The single pending slot is about to be taken by a newer connection.
  * Finish reading its current occupant first and serve it if it turns
  * out to be a complete control request; preempt (close) it only
@@ -2766,72 +2809,20 @@ static void _pending_settle(pending_conn_t *p, int client_fd, const char *via) {
     if (_pending_serve_control(p, client_fd, via)) {
         return;
     }
+    /* 96.4-13 (D-A): a complete request that is not for the stream (or a HEAD) is answered, not
+     * closed unanswered; this path also runs for the flush backlog pass, which accepts regardless of
+     * the hold. */
+    if (_pending_head_complete(p)) {
+        struct dup_decision d;
+        if (_serve_in_place(p, client_fd, &d)) {
+            return;
+        }
+    }
     /* A newer connection preempts a still-unconfirmed pending stream
      * request -- does NOT touch the active client. */
     close(p->fd);
     p->fd = -1;
     p->len = 0;
-}
-
-/* 96.4-02 (D-14, 96.2-REVIEW WR-01): the parking place. A stream newcomer that arrives while the
- * slot's occupant is not a control request used to settle the occupant CLOSED (a FIN and no header),
- * so a title request whose head came late was lost to its own repeat. Now the newcomer waits in this
- * one extra slot (same struct, so from_loopback, peer_ip and its own start time travel with it):
- *   - the slot frees      -> the parked connection moves in (_park_service);
- *   - the parked head is complete and the occupant's is not -> they swap, so a silent occupant
- *     (a port scanner, a player whose head is late) cannot hold a request that is ready;
- *   - each connection is bounded by HTTP_REQUEST_TIMEOUT_MS from its own accept (a head that never
- *     comes is dropped, slot and park alike);
- *   - slot and park both taken -> a further newcomer is not accepted at all (the hold in the main
- *     loop) and waits in the kernel listen backlog.
- * Only the HTTP thread touches it. */
-static pending_conn_t g_park = { .fd = -1 };
-
-static void _park_trace(const char *what, int fd) {
-    if (g_debug_trace) {
-        char _ts[32];
-        _trace_ts(_ts, sizeof(_ts));
-        fprintf(stderr, "[fakepulse %s] client-park: %s fd=%d\n", _ts, what, fd);
-    }
-}
-
-static void _park_clear(void) {
-    g_park.fd = -1;
-    g_park.len = 0;
-    g_park.buf[0] = '\0';
-}
-
-/* Called once per loop pass of the HTTP thread and once per tick of the write helper. */
-static void _park_service(pending_conn_t *p) {
-    if (g_park.fd < 0) {
-        return;
-    }
-    _pending_try_read(&g_park);
-    if (g_park.fd < 0) {
-        _park_clear();      /* the parked connection went away before it sent a head */
-        return;
-    }
-    if (p->fd >= 0) {
-        _pending_try_read(p);   /* the occupant may have gone away or completed meanwhile */
-    }
-    if (p->fd < 0) {
-        *p = g_park;        /* the slot is free: the parked connection moves in */
-        _park_trace("moved in", p->fd);
-        _park_clear();
-        return;
-    }
-    if (_pending_head_complete(&g_park) && !_pending_head_complete(p)) {
-        pending_conn_t tmp = *p;    /* the parked request is ready and the occupant's head is not */
-        *p = g_park;
-        g_park = tmp;
-        _park_trace("swapped in", p->fd);
-        return;
-    }
-    if (!_pending_head_complete(&g_park) && _elapsed_ms(&g_park.started) >= HTTP_REQUEST_TIMEOUT_MS) {
-        _park_trace("timed out", g_park.fd);
-        close(g_park.fd);
-        _park_clear();
-    }
 }
 
 /* Accepts one queued connection into the pending slot (settling any
@@ -2853,6 +2844,7 @@ static int _pending_accept(pending_conn_t *p, int client_fd, const char *via) {
     uint32_t peer_ip =
         ((peer_len >= (socklen_t)sizeof(peer_addr)) && (peer_addr.sin_family == AF_INET))
         ? (uint32_t)peer_addr.sin_addr.s_addr : 0;
+    _late_to_slot(p);    /* 96.4-15: an older undecided connection has the slot before this one */
     if (p->fd >= 0) {
         /* 79-50 (D-34 R2, B1): a control newcomer never costs a waiting stream
          * request. Any loopback POST -- /seek-keep above all, which is frame-driven
@@ -2882,6 +2874,14 @@ static int _pending_accept(pending_conn_t *p, int client_fd, const char *via) {
         if (nc.fd < 0) {
             return 1;    /* the newcomer went away before sending a head: the occupant is untouched */
         }
+        /* 96.4-15 (RR1-WR-01, RR2-WR-01): the older connection in the holder is decided after the wait for the
+         * newcomer's head and before the newcomer is classified, in arrival order; a head that reaches the holder
+         * during the wait counts. Before, a stream request waiting there was promoted one pass after a newer one
+         * had attached and took the stream from it (newest wins did not hold). The slot can be empty afterwards;
+         * what follows copes with that. */
+        /* 96.4 HOLDER_FIRST_BEGIN */
+        _late_service(p, client_fd, via);
+        /* 96.4 HOLDER_FIRST_END */
         if (_pending_is_control(&nc, "/boundary") || _pending_is_control(&nc, "/seek-arm")
             || _pending_is_control(&nc, "/hold-release") || _pending_is_control(&nc, "/browse-keep")
             || _pending_is_control(&nc, "/seek-keep") || _pending_is_control(&nc, "/near-end")
@@ -2893,18 +2893,31 @@ static int _pending_accept(pending_conn_t *p, int client_fd, const char *via) {
             (void)_pending_serve_control(&nc, client_fd, via);
             return 1;
         }
-        /* 96.4 PARK_BEGIN */
-        /* D-14: a stream newcomer does not cost the occupant its request. The occupant is read once
-         * more (its head may have arrived during the newcomer wait above); unless it is a complete
-         * control request (settled below as before) the newcomer is parked and nobody is closed. With
-         * the parking place taken the old order stands. */
-        _pending_try_read(p);
-        if (p->fd >= 0 && g_park.fd < 0 && !_pending_is_any_control(p)) {
-            g_park = nc;
-            _park_trace("parked", g_park.fd);
+        /* 96.4 NEWCOMER_BEGIN */
+        /* D-A: a newcomer with a complete head that is not for the stream (a player's jsonrpc poll)
+         * is answered in place and the occupant, a title request whose head may still be on its way,
+         * is not touched. Only a stream request settles the occupant, newest wins. */
+        if (_pending_head_complete(&nc)) {
+            struct dup_decision nd;
+            if (_serve_in_place(&nc, client_fd, &nd)) {
+                return 1;
+            }
+        }
+        /* 96.4 NEWCOMER_END */
+        /* 96.4 LATE_BEGIN */
+        /* WR-02: no head yet (a poll's or a title request's head 30 ms after the connect): not known
+         * whether it is for the stream, so the occupant is not closed for it. */
+        if (!_pending_head_complete(&nc) && nc.len < sizeof(nc.buf) - 1) {
+            if (g_late.fd >= 0) {
+                _late_service(p, client_fd, via);
+            }
+            if (g_late.fd >= 0) {
+                close(g_late.fd);
+            }
+            g_late = nc;
             return 1;
         }
-        /* 96.4 PARK_END */
+        /* 96.4 LATE_END */
         _pending_settle(p, client_fd, via);
         p->fd = nc.fd;
         p->len = nc.len;
@@ -2928,6 +2941,48 @@ static int _pending_accept(pending_conn_t *p, int client_fd, const char *via) {
     p->peer_ip = peer_ip;
     gettimeofday(&p->started, NULL);
     return 1;
+}
+
+/* 96.4-15 (WR-02): reads the holder and decides it as soon as its head is complete. Called at the loop
+ * top, in the write helper and before an accept. */
+static void _late_service(pending_conn_t *p, int client_fd, const char *via) {
+    if (g_late.fd < 0) {
+        return;
+    }
+    if (p->fd < 0) {
+        _late_to_slot(p);
+        return;
+    }
+    _pending_try_read(&g_late);
+    if (g_late.fd < 0) {
+        return;
+    }
+    if (!_pending_head_complete(&g_late) && g_late.len < sizeof(g_late.buf) - 1) {
+        if (_elapsed_ms(&g_late.started) >= HTTP_REQUEST_TIMEOUT_MS) {
+            close(g_late.fd);
+            g_late.fd = -1;
+            g_late.len = 0;
+            g_late.buf[0] = '\0';
+        }
+        return;
+    }
+    if (_pending_is_any_control(&g_late)) {
+        /* an earlier control request in the slot is served first, so the order never changes */
+        _pending_try_read(p);
+        if (p->fd >= 0) {
+            (void)_pending_serve_control(p, client_fd, via);
+        }
+        (void)_pending_serve_control(&g_late, client_fd, via);
+        return;
+    }
+    struct dup_decision d;
+    if (_serve_in_place(&g_late, client_fd, &d)) {
+        return;
+    }
+    /* a stream request: newest wins */
+    _pending_settle(p, client_fd, via);
+    p->fd = -1;
+    _late_to_slot(p);
 }
 
 /* debug connect-seek-stoppt-wiedergabe (2026-09-24): the flush-disconnect
@@ -3046,83 +3101,47 @@ static long _write_orphan_ms(void) {
     return HTTP_WRITE_ORPHAN_MS;
 }
 
-/* ==================================================================== */
-/* 96.2 (GH #245): a repeat request from the same LAN peer is served as  */
-/* a follower of the running client instead of taking the stream over.   */
-/* ==================================================================== */
-/* Found live: a player (WiiM, direct path, PCM) asks for the same title two
- * or three times within a second. The shim's newest-request-wins rule closed
- * the first connection at every repeat and every title was cut off after a
- * moment. D-01 (user, 2026-12-07): the repeat is served by BOTH connections --
- * the second gets a copy of the running stream (the follower, a tee) and is
- * promoted to the client when the first one ends. D-02: only the same peer
- * (not loopback), the byte-equal request target and the first seconds after
- * the attach count as a repeat; everything else takes over exactly as before.
- *
- * Identity: one logical stream is one g_client_generation. The follower is a
- * copy, never a new client identity; promotion keeps generation and attach
- * time. All state below is written and read by the HTTP thread only; the
- * window is read once by the constructor (a harness cell sets it directly). */
-#define DUP_WINDOW_MS_DEFAULT 3000
-#define DUP_WINDOW_MS_MAX     10000
-static long     g_dup_window_ms = DUP_WINDOW_MS_DEFAULT;
+/* 96.4-13 (D-A, GH #245): the HTTP port of LMS itself, for the answer to a request whose target
+ * is not a stream target. 0 = unknown. Set once by the constructor (harness cells set it directly);
+ * the HTTP thread only reads it. */
+static int g_lms_redirect_port = 0;
 
-/* SPOTON_FAKEPULSE_DUP_WINDOW_MS: a whole number 0..DUP_WINDOW_MS_MAX (0 = off:
- * every repeat is a takeover as before 96.2, the rollback switch) is "env";
- * unset or empty is "default"; anything else is "invalid" and keeps the
- * default, which is why the constructor prints the source. Constructor (and
- * harness main thread) only: getenv never runs on the HTTP thread. */
-static long _dup_window_ms_src(const char **src) {
-    const char *e = getenv("SPOTON_FAKEPULSE_DUP_WINDOW_MS");
-    if (!e || !*e) {
-        *src = "default";
-        return DUP_WINDOW_MS_DEFAULT;
+/* SPOTON_FAKEPULSE_LMS_HTTP_PORT: 1 to 5 digits whose value lies in 1..65535 is "env"; unset is "unset"
+ * (0, every non-stream request gets a 404); anything else is "invalid" (0 as well, which is why the
+ * constructor prints the source). Pure: the caller does the getenv, in the constructor only (never on
+ * the HTTP thread). */
+static int _lms_port_parse(const char *s, const char **src) {
+    if (!s) {
+        *src = "unset";
+        return 0;
     }
-    char *end = NULL;
-    long v = strtol(e, &end, 10);
-    if (end != e && *end == '\0' && v >= 0 && v <= DUP_WINDOW_MS_MAX) {
-        *src = "env";
-        return v;
+    size_t n = strlen(s);
+    if (n < 1 || n > 5) {
+        *src = "invalid";
+        return 0;
     }
-    *src = "invalid";
-    return DUP_WINDOW_MS_DEFAULT;
+    long v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            *src = "invalid";
+            return 0;
+        }
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v < 1 || v > 65535) {
+        *src = "invalid";
+        return 0;
+    }
+    *src = "env";
+    return (int)v;
 }
-static uint32_t g_client_peer_ip = 0;      /* peer of the attached client (network order) */
-static char     g_client_method[16] = "";  /* its request line, "" = unparsed */
-static char     g_client_target[256] = "";
-/* 96.2-03 (WR-03): up to DUP_FOLLOWERS_MAX followers (the report never shows more than three
- * requests for a title: the client and two followers), oldest first, no gaps. A further repeat
- * drops the oldest. */
-#define DUP_FOLLOWERS_MAX 2
-#define DUP_FOLLOWER_SNDBUF (1 << 20)
-#define DUP_STALL_TRACE_MS  2000   /* IN-01: no client progress for this long with a follower waiting */
-static int      g_follower_fds[DUP_FOLLOWERS_MAX] = { -1, -1 };
-static int      g_follower_n = 0;
-/* 96.2-03 (WR-02): the generation of the client whose stalled write a real takeover ended (the
- * chunk in flight was abandoned, return 3). While that client is still the attached one, every
- * complete non-control request counts as a takeover (as before 96.2): a repeat or a HEAD that
- * takes the slot before the main loop classifies again must not keep a client whose chunk is
- * cut. A new attach is a new generation, so the latch needs no explicit clear. */
-static int64_t  g_takeover_latch_gen = -1;
-
-enum { DUP_ATTACH = 0, DUP_TAKEOVER = 1, DUP_DUP = 2, DUP_HEAD = 3 };
-
-struct dup_decision {
-    int         verdict;
-    const char *reason;
-    long        age_ms;
-    int         old_alive;
-    int         parsed;
-    char        method[16];
-    char        target[256];
-    uint32_t    peer_ip;
-};
 
 static const char *_dup_verdict_name(int v) {
     switch (v) {
     case DUP_ATTACH:   return "attach";
     case DUP_TAKEOVER: return "takeover";
-    case DUP_DUP:      return "dup";
+    case DUP_REDIRECT: return "redirect";
+    case DUP_NOTFOUND: return "notfound";
     default:           return "head";
     }
 }
@@ -3172,16 +3191,60 @@ static int _client_alive(int fd) {
     return 0;
 }
 
-/* The pure rule. Order matters: unparsed, HEAD, no client, loopback, other
- * peer, other target, window off, window over, client gone, else repeat. */
-static int _classify_stream_request(int parsed, const char *method, const char *target,
-                                    uint32_t peer_ip, int from_loopback, int has_client,
-                                    uint32_t client_peer_ip, const char *client_method,
-                                    const char *client_target, long age_ms, long window_ms,
-                                    int old_alive, const char **reason) {
+/* 96.4-13 (D-A): a stream target is exactly /stream or begins with /stream? -- every LMS URL that
+ * reaches the shim has that form (Backend/Soloist.pm, the direct URLs). */
+static int _is_stream_target(const char *target) {
+    return strcmp(target, "/stream") == 0 || strncmp(target, "/stream?", 8) == 0;
+}
+
+/* 96.4-15 (WR-01): the first line of a request that did not parse, read loosely: an upper-case method,
+ * one space, then /stream followed by a space, '?', a line end or the end of the bytes. Every URL
+ * SpotOn hands out has that shape (a long query or a stray byte only breaks the strict parse). Anything
+ * else that does not parse is not for the stream. */
+static int _pending_raw_is_stream(const pending_conn_t *p) {
+    const char *b = p->buf;
+    size_t i = 0;
+    while (b[i] >= 'A' && b[i] <= 'Z') {
+        i++;
+    }
+    if (i == 0 || b[i] != ' ') {
+        return 0;
+    }
+    i++;
+    if (strncmp(b + i, "/stream", 7) != 0) {
+        return 0;
+    }
+    char c = b[i + 7];
+    return c == ' ' || c == '?' || c == '\r' || c == '\n' || c == '\0';
+}
+
+/* The pure rule. Order matters: unparsed (96.4-15 WR-01: only a line that still reads as a stream
+ * request takes part in attach and takeover, any other is answered 404), non-stream target (D-A), HEAD,
+ * no client (attach), else the stream request takes over (D-B: whatever its peer or target). */
+static int _classify_stream_request(int parsed, int raw_stream, const char *method, const char *target,
+                                    int has_client, int lms_port, const char **reason) {
     if (!parsed) {
         *reason = "unparsed";
+        /* 96.4 RAW_BEGIN */
+        if (!raw_stream) {
+            return DUP_NOTFOUND;
+        }
+        /* 96.4 RAW_END */
         return has_client ? DUP_TAKEOVER : DUP_ATTACH;
+    }
+    if (!_is_stream_target(target)) {
+        /* D-A: a request that is not for the stream never touches the running one. An LMS URL
+         * (jsonrpc, cover art) gets the redirect Proxy mode would have given it. */
+        if (target[0] != '/') {
+            *reason = "bad_target";
+            return DUP_NOTFOUND;
+        }
+        if (lms_port <= 0) {
+            *reason = "no_lms_port";
+            return DUP_NOTFOUND;
+        }
+        *reason = "not_stream";
+        return DUP_REDIRECT;
     }
     if (strcmp(method, "HEAD") == 0) {
         *reason = "head";
@@ -3191,32 +3254,8 @@ static int _classify_stream_request(int parsed, const char *method, const char *
         *reason = "no_client";
         return DUP_ATTACH;
     }
-    if (from_loopback) {
-        *reason = "loopback";
-        return DUP_TAKEOVER;
-    }
-    if (peer_ip == 0 || peer_ip != client_peer_ip) {
-        *reason = "other_peer";
-        return DUP_TAKEOVER;
-    }
-    if (strcmp(method, client_method) != 0 || strcmp(target, client_target) != 0) {
-        *reason = "other_target";
-        return DUP_TAKEOVER;
-    }
-    if (window_ms <= 0) {
-        *reason = "window_off";
-        return DUP_TAKEOVER;
-    }
-    if (age_ms > window_ms) {
-        *reason = "window";
-        return DUP_TAKEOVER;
-    }
-    if (!old_alive) {
-        *reason = "old_gone";
-        return DUP_TAKEOVER;
-    }
-    *reason = "same_peer_same_target";
-    return DUP_DUP;
+    *reason = "stream";
+    return DUP_TAKEOVER;
 }
 
 static void _dup_decide(const pending_conn_t *p, int client_fd, struct dup_decision *d) {
@@ -3230,23 +3269,84 @@ static void _dup_decide(const pending_conn_t *p, int client_fd, struct dup_decis
     int has_client = (client_fd >= 0);
     d->old_alive = has_client ? _client_alive(client_fd) : 0;
     d->age_ms = has_client ? (long)(_hold_now_ms() - g_client_attach_ms) : 0;
-    d->verdict = _classify_stream_request(d->parsed, d->method, d->target, p->peer_ip, p->from_loopback,
-                                          has_client, g_client_peer_ip, g_client_method, g_client_target,
-                                          d->age_ms, g_dup_window_ms, d->old_alive, &d->reason);
-    if (has_client && (d->verdict == DUP_DUP || d->verdict == DUP_HEAD)
-        && g_takeover_latch_gen == (int64_t)g_client_generation) {
-        d->verdict = DUP_TAKEOVER;
-        d->reason = "takeover_pending";
+    d->verdict = _classify_stream_request(d->parsed, d->parsed ? 1 : _pending_raw_is_stream(p), d->method,
+                                          d->target, has_client, g_lms_redirect_port, &d->reason);
+}
+
+/* 96.4-15 (IN-05): the trace line of a request that is answered with a 307 or a 404 is written once
+ * per peer, target and window (60 s); the next line of that target after the window carries `repeats=<n>`,
+ * the number of requests left out in between. A WiiM polls once a second, which was 86,000 lines a day
+ * in the log that serves as evidence. The first request of a target is always written, that is the
+ * line that finds the cause. Attach, takeover and HEAD lines are never limited. HTTP thread only; the
+ * test cells restart the table through g_req_log_epoch. */
+#define REQ_LOG_SLOTS 8
+static long g_req_log_window_ms = 60000;
+static atomic_int g_req_log_epoch;
+static struct {
+    char     key[256];
+    uint32_t peer;      /* RR1-IN-02: a second peer polling the same target has its own first line */
+    int64_t  last_ms;
+    int      suppressed;
+    int      used;
+} g_req_log[REQ_LOG_SLOTS];
+static int g_req_log_seen_epoch;
+
+/* 1 = write the line (*repeats = what was left out since the last one), 0 = leave it out. */
+static int _req_log_gate(const struct dup_decision *d, int *repeats) {
+    *repeats = 0;
+    int ep = atomic_load(&g_req_log_epoch);
+    if (ep != g_req_log_seen_epoch) {
+        memset(g_req_log, 0, sizeof(g_req_log));
+        g_req_log_seen_epoch = ep;
     }
+    const char *key = d->parsed ? d->target : "-";
+    int64_t now = _hold_now_ms();
+    int hit = -1, free_i = -1, oldest = 0;
+    for (int i = 0; i < REQ_LOG_SLOTS; i++) {
+        if (g_req_log[i].used) {
+            if (g_req_log[i].peer == d->peer_ip && strcmp(g_req_log[i].key, key) == 0) {
+                hit = i;
+                break;
+            }
+            if (g_req_log[i].last_ms < g_req_log[oldest].last_ms || !g_req_log[oldest].used) {
+                oldest = i;
+            }
+        } else if (free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (hit >= 0) {
+        if ((int64_t)(now - g_req_log[hit].last_ms) < (int64_t)g_req_log_window_ms) {
+            g_req_log[hit].suppressed++;
+            return 0;
+        }
+        *repeats = g_req_log[hit].suppressed;
+        g_req_log[hit].suppressed = 0;
+        g_req_log[hit].last_ms = now;
+        return 1;
+    }
+    int at = (free_i >= 0) ? free_i : oldest;
+    snprintf(g_req_log[at].key, sizeof(g_req_log[at].key), "%s", key);
+    g_req_log[at].peer = d->peer_ip;
+    g_req_log[at].last_ms = now;
+    g_req_log[at].suppressed = 0;
+    g_req_log[at].used = 1;
+    return 1;
 }
 
 /* The ONE trace line per complete non-control stream request. Written where
- * the request is consumed (_serve_dup_or_head: repeat, HEAD) or acted on (the
+ * the request is consumed (_serve_in_place: HEAD, redirect, notfound) or acted on (the
  * main loop: attach, takeover), never at both. */
 static void _dup_trace_request(const struct dup_decision *d) {
     if (!g_debug_trace) {
         return;
     }
+    int repeats = 0;
+    /* 96.4 REQLOG_BEGIN */
+    if ((d->verdict == DUP_REDIRECT || d->verdict == DUP_NOTFOUND) && !_req_log_gate(d, &repeats)) {
+        return;
+    }
+    /* 96.4 REQLOG_END */
     char _ts[32];
     _trace_ts(_ts, sizeof(_ts));
     char peer[INET_ADDRSTRLEN];
@@ -3255,116 +3355,79 @@ static void _dup_trace_request(const struct dup_decision *d) {
     if (d->peer_ip == 0 || !inet_ntop(AF_INET, &ia, peer, sizeof(peer))) {
         snprintf(peer, sizeof(peer), "-");
     }
-    fprintf(stderr, "[fakepulse %s] client-request: method=%s target=%s peer=%s verdict=%s reason=%s age_ms=%ld old_alive=%d\n",
+    char rep[32];
+    rep[0] = '\0';
+    if (repeats > 0) {
+        snprintf(rep, sizeof(rep), " repeats=%d", repeats);
+    }
+    fprintf(stderr, "[fakepulse %s] client-request: method=%s target=%s peer=%s verdict=%s reason=%s age_ms=%ld old_alive=%d%s\n",
             _ts, d->parsed ? d->method : "-", d->parsed ? d->target : "-", peer,
-            _dup_verdict_name(d->verdict), d->reason, d->age_ms, d->old_alive);
-}
-
-static int _follower_count(void) {
-    return g_follower_n;
-}
-
-/* Takes follower i out of the list (the fd stays open: the caller closes or promotes it). */
-static int _follower_unlink(int i) {
-    int fd = g_follower_fds[i];
-    for (int k = i; k + 1 < g_follower_n; k++) {
-        g_follower_fds[k] = g_follower_fds[k + 1];
-    }
-    g_follower_n--;
-    g_follower_fds[g_follower_n] = -1;
-    return fd;
-}
-
-/* One follower goes away on its own (short write, write error, replaced by a
- * newer repeat, found gone): the client and the other follower are never
- * affected. */
-static void _follower_drop_at(int i, const char *why) {
-    int fd = g_follower_fds[i];
-    if (g_debug_trace) {
-        char _ts[32];
-        _trace_ts(_ts, sizeof(_ts));
-        fprintf(stderr, "[fakepulse %s] client-dup: follower fd=%d dropped (%s)\n", _ts, fd, why);
-    }
-    (void)_follower_unlink(i);
-    close(fd);
-}
-
-/* The tee: one non-blocking send of a chunk the client's write has completed,
- * to every follower. Never retried mid-chunk, never blocks the client
- * (accepted sockets are O_NONBLOCK already); anything but the whole chunk
- * drops that follower only. */
-static void _follower_tee(const unsigned char *chunk, size_t n) {
-    if (n == 0) {
-        return;
-    }
-    for (int i = 0; i < g_follower_n;) {
-        ssize_t w = send(g_follower_fds[i], chunk, n, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (w != (ssize_t)n) {
-            _follower_drop_at(i, w < 0 ? "write error" : "short write");
-            continue;
-        }
-        i++;
-    }
-}
-
-/* Every shim-initiated close of the client closes the followers with it. */
-static void _follower_close(const char *why) {
-    /* 96.2 FOLLOW_CLOSE_BEGIN */
-    while (g_follower_n > 0) {
-        int fd = _follower_unlink(0);
-        if (g_debug_trace) {
-            char _ts[32];
-            _trace_ts(_ts, sizeof(_ts));
-            fprintf(stderr, "[fakepulse %s] client-dup: follower fd=%d closed with the client (%s)\n", _ts, fd, why);
-        }
-        close(fd);
-    }
-    /* 96.2 FOLLOW_CLOSE_END */
-}
-
-/* The client went away by itself (write error, orphan bound) or is found gone
- * when a request arrives: the oldest follower that is still alive takes its
- * place (one that has closed itself is dropped on the way). Same generation,
- * same attach time, no departed record, no _ring_set_client -- the stream goes
- * on. Returns 1 when it promoted; 0 (and the old client untouched) without a
- * live follower. */
-static int _follower_promote(int *client_fdp, const char *why) {
-    /* 96.2 FOLLOW_PROMOTE_BEGIN */
-    while (g_follower_n > 0) {
-        int nf = _follower_unlink(0);
-        if (!_client_alive(nf)) {
-            if (g_debug_trace) {
-                char _ts[32];
-                _trace_ts(_ts, sizeof(_ts));
-                fprintf(stderr, "[fakepulse %s] client-dup: follower fd=%d dropped (gone)\n", _ts, nf);
-            }
-            close(nf);
-            continue;
-        }
-        int old = *client_fdp;
-        if (old >= 0) {
-            close(old);
-        }
-        *client_fdp = nf;
-        if (g_debug_trace) {
-            char _ts[32];
-            _trace_ts(_ts, sizeof(_ts));
-            fprintf(stderr, "[fakepulse %s] client-dup: follower fd=%d promoted, client fd=%d gone (%s)\n", _ts, nf, old, why);
-        }
-        return 1;
-    }
-    /* 96.2 FOLLOW_PROMOTE_END */
-    return 0;
+            _dup_verdict_name(d->verdict), d->reason, d->age_ms, d->old_alive, rep);
 }
 
 /* Classifies the complete non-control request in the slot. Returns 1 when it
- * served it in place (a repeat: header, follower; a HEAD: header only; trace
- * line written here) and
- * the slot is free again; 0 for attach and takeover (trace line left to the
- * place that acts on it), with *d filled. */
-static int _serve_dup_or_head(pending_conn_t *p, int client_fd, struct dup_decision *d) {
+ * served it in place (a request that is not for the stream: 307 or 404; a HEAD: header
+ * only; trace line written here) and the slot is free again; 0 for attach and
+ * takeover (trace line left to the place that acts on it), with *d filled. */
+static int _serve_in_place(pending_conn_t *p, int client_fd, struct dup_decision *d) {
     _dup_decide(p, client_fd, d);
-    /* 96.2 DUP_BEGIN */
+    /* 96.4 OTHER_BEGIN */
+    if (d->verdict == DUP_REDIRECT || d->verdict == DUP_NOTFOUND) {
+        /* D-A (GH #245): a request that is not for the stream is answered here and never reaches
+         * the takeover code. The host of the Location is the local address of this socket (the
+         * address the player dialled), never the Host header. */
+        char resp[640];
+        size_t rn = 0;
+        if (d->verdict == DUP_REDIRECT) {
+            struct sockaddr_in la;
+            socklen_t ll = sizeof(la);
+            char host[INET_ADDRSTRLEN];
+            if (getsockname(p->fd, (struct sockaddr *)&la, &ll) != 0 || ll < (socklen_t)sizeof(la)
+                || la.sin_family != AF_INET || !inet_ntop(AF_INET, &la.sin_addr, host, sizeof(host))) {
+                d->verdict = DUP_NOTFOUND;
+                d->reason = "no_local_addr";
+            } else {
+                int w = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s:%d%s\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                 host, g_lms_redirect_port, d->target);
+                if (w < 0 || (size_t)w >= sizeof(resp)) {
+                    d->verdict = DUP_NOTFOUND;
+                    d->reason = "too_long";
+                } else {
+                    rn = (size_t)w;
+                }
+            }
+        }
+        if (d->verdict == DUP_NOTFOUND) {
+            static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            memcpy(resp, nf, sizeof(nf) - 1);
+            rn = sizeof(nf) - 1;
+        }
+        _dup_trace_request(d);
+        (void)_http_write_all(p->fd, (const unsigned char *)resp, rn);
+        /* T-96.4-33: end our side, take what the peer still sends (a body) without waiting, so the
+         * close does not turn into an RST that eats the answer */
+        (void)shutdown(p->fd, SHUT_WR);
+        {
+            char sink[4096];
+            size_t drained = 0;
+            while (drained < 65536) {
+                ssize_t r = recv(p->fd, sink, sizeof(sink), MSG_DONTWAIT);
+                if (r <= 0) {
+                    break;
+                }
+                drained += (size_t)r;
+            }
+        }
+        close(p->fd);
+        p->fd = -1;
+        p->len = 0;
+        p->buf[0] = '\0';
+        return 1;
+    }
+    /* 96.4 OTHER_END */
+    /* 96.4 HEAD_BEGIN */
     if (d->verdict == DUP_HEAD) {
         /* a HEAD never takes over and never attaches: the header, then closed */
         _dup_trace_request(d);
@@ -3376,39 +3439,7 @@ static int _serve_dup_or_head(pending_conn_t *p, int client_fd, struct dup_decis
         p->buf[0] = '\0';
         return 1;
     }
-    if (d->verdict == DUP_DUP) {
-        _dup_trace_request(d);
-        if (_http_write_all(p->fd, (const unsigned char *)HTTP_RESPONSE_HEADER,
-                            sizeof(HTTP_RESPONSE_HEADER) - 1) == 0) {
-            if (g_follower_n >= DUP_FOLLOWERS_MAX) {
-                _follower_drop_at(0, "replaced");   /* the bound: the oldest makes room */
-            }
-            /* 96.2-03 (WR-06): a fresh connection to a LAN peer starts with a send buffer of
-             * about 46 KB and the kernel only enlarges it after the writer hit the limit once --
-             * for the follower (one send per chunk, whole or drop) that first hit was fatal, the
-             * drain loop sends up to three 16 KB chunks back to back. Ask for 1 MB (the kernel
-             * caps it, by default at about 400 KB, over a second of audio). A failure keeps the
-             * default: the drop rule below still holds. */
-            {
-                int sndbuf = DUP_FOLLOWER_SNDBUF;
-                (void)setsockopt(p->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-            }
-            g_follower_fds[g_follower_n++] = p->fd;
-            if (g_debug_trace) {
-                char _ts[32];
-                _trace_ts(_ts, sizeof(_ts));
-                fprintf(stderr, "[fakepulse %s] client-dup: kept fd=%d, follower fd=%d (same peer, same target, %ld ms after attach)\n",
-                        _ts, client_fd, p->fd, d->age_ms);
-            }
-        } else {
-            close(p->fd);
-        }
-        p->fd = -1;
-        p->len = 0;
-        p->buf[0] = '\0';
-        return 1;
-    }
-    /* 96.2 DUP_END */
+    /* 96.4 HEAD_END */
     return 0;
 }
 
@@ -3416,18 +3447,17 @@ static int _http_write_client(int client_fd, const unsigned char *data, size_t n
     size_t off = 0;
     struct timeval progress_at;
     const long orphan_ms = _write_orphan_ms();
-    int stall_traced = 0;   /* 96.2-03 IN-01: one line per stall while a follower waits */
     gettimeofday(&progress_at, NULL);
     while (off < n) {
         struct pollfd fds[2];
         int nf = 1;
         int lidx = -1;
+        _late_service(pending, client_fd, "write-wait");    /* 96.4-15 WR-02 */
         fds[0].fd = client_fd;
         fds[0].events = POLLOUT;
         fds[0].revents = 0;
         fds[1].revents = 0;
-        _park_service(pending);   /* 96.4-02: a parked stream connection moves in, swaps or times out */
-        if (pending->fd < 0 && g_park.fd < 0) {
+        if (pending->fd < 0) {
             fds[1].fd = g_http_listen_fd;
             fds[1].events = POLLIN;
             lidx = 1;
@@ -3452,7 +3482,6 @@ static int _http_write_client(int client_fd, const unsigned char *data, size_t n
             } else if (w > 0) {
                 off += (size_t)w;
                 gettimeofday(&progress_at, NULL);
-                stall_traced = 0;   /* a new stall gets its own line */
             }
         }
         if (lidx >= 0 && (fds[lidx].revents & POLLIN)) {
@@ -3495,33 +3524,16 @@ static int _http_write_client(int client_fd, const unsigned char *data, size_t n
             }
             if (pending->fd >= 0
                 && (_pending_head_complete(pending) || pending->len >= sizeof(pending->buf) - 1)) {
-                /* 96.2 (GH #245): only a real takeover ends the write (3): a
-                 * repeat is served in place and the chunk in flight completes.
-                 * A client that reads gone while a follower is alive is not
-                 * taken over: -1 hands over to the promotion of the caller and
-                 * the request stays pending for the main loop. */
+                /* 96.4-13 (D-A/D-B, GH #245): only a real takeover ends the write (3): a request
+                 * that is not for the stream (or a HEAD) is served in place and the chunk in flight
+                 * completes. */
                 struct dup_decision d;
-                if (_serve_dup_or_head(pending, client_fd, &d)) {
+                if (_serve_in_place(pending, client_fd, &d)) {
                     continue;
-                }
-                if (d.verdict == DUP_TAKEOVER && strcmp(d.reason, "old_gone") == 0 && _follower_count() > 0) {
-                    return -1;
-                }
-                if (d.verdict == DUP_TAKEOVER) {
-                    g_takeover_latch_gen = (int64_t)g_client_generation;   /* WR-02: the chunk is abandoned now */
                 }
                 return 3;
             }
             long idle = _elapsed_ms(&progress_at);
-            if (!stall_traced && g_debug_trace && _follower_count() > 0 && idle >= DUP_STALL_TRACE_MS) {
-                /* IN-01: the follower gets a chunk only after the client took it, so while the client
-                 * does not read nothing else is written until the orphan bound. Say so once. */
-                stall_traced = 1;
-                char _ts[32];
-                _trace_ts(_ts, sizeof(_ts));
-                fprintf(stderr, "[fakepulse %s] client-dup: client fd=%d stalled %ld ms, follower fd=%d waiting\n",
-                        _ts, client_fd, idle, g_follower_fds[0]);
-            }
             if (idle >= orphan_ms) {
                 if (no_progress_ms) {
                     *no_progress_ms = idle;
@@ -3602,7 +3614,6 @@ static void *_http_thread_fn(void *arg) {
             _flush_decide_clear();
             close(client_fd);
             client_fd = -1;
-            _follower_close("flush");
             _ring_set_client(0, "disconnect", 0);   /* 79-37 D-31 (the flush itself released the hold as "flush") */
             g_flush_disconnect = 0;
             g_awaiting_first_drain = 1;   /* 76-07: arm the t4 (first-drain) stamp */
@@ -3634,16 +3645,12 @@ static void *_http_thread_fn(void *arg) {
             }
         }
 
-        /* 96.4-02 (D-14): the parked stream connection moves into a free slot, swaps with an occupant
-         * whose head is not there yet when its own is complete, or times out (see g_park). */
-        _park_service(&pending);
+        _late_service(&pending, client_fd, "late");    /* 96.4-15 WR-02: decide the undecided newcomer */
 
         struct pollfd fds[3];
         int nfds = 1;
         fds[0].fd = g_http_listen_fd;
-        /* with slot and parking place both taken a newcomer waits in the kernel backlog; polling the
-         * listen socket then would return at once on every pass (a spin) */
-        fds[0].events = (g_park.fd >= 0) ? 0 : POLLIN;
+        fds[0].events = POLLIN;
         fds[0].revents = 0;
         int pending_idx = -1;
         int polled_fd_closed = 0;   /* RR3-WR-01: the accept-block read closed the polled occupant */
@@ -3654,20 +3661,16 @@ static void *_http_thread_fn(void *arg) {
             fds[nfds].revents = 0;
             nfds++;
         }
-        if (g_park.fd >= 0 && !_pending_head_complete(&g_park)) {
-            /* wake when the parked head arrives (or the peer goes away) */
-            fds[nfds].fd = g_park.fd;
-            fds[nfds].events = POLLIN;
-            fds[nfds].revents = 0;
-            nfds++;
-        }
 
         /* 96.2-03 (WR-04): a request that is already complete (the write helper read
-         * its head) has nothing left to wait for: poll without sleeping, so a repeat
-         * is classified now and not a whole tick later (that delay used to decide the
-         * verdict: the old client was gone by then). */
+         * its head) has nothing left to wait for: poll without sleeping, so a new
+         * request is classified (answered, attached or taking over) now and not a
+         * whole tick later. */
         int tick_ms = (pending.fd >= 0
                        && (_pending_head_complete(&pending) || pending.len >= sizeof(pending.buf) - 1)) ? 0 : 50;
+        if (g_late.fd >= 0 && tick_ms > 5) {
+            tick_ms = 5;    /* 96.4-15: the holder has no fd in the poll set, look at it again soon */
+        }
         int rc = poll(fds, nfds, tick_ms); /* 50ms tick: keep
             servicing the ring even with no incoming/pending activity */
 
@@ -3678,8 +3681,8 @@ static void *_http_thread_fn(void *arg) {
             /* 96.2-03 (RR2-WR-01): classify before preempting. A complete stream request that sits in
              * the slot (read now if it was accepted in the previous pass) is attached or takes over
              * further down in THIS pass; the newcomer waits in the listen backlog until the next one.
-             * Accepting onto it closed the occupant unanswered (settle): the player's repeat of its own
-             * request killed the request for the new title (11 of 29 starts with no audio flowing).
+             * Accepting onto it closed the occupant unanswered (settle): the player's second request
+             * killed the request for the new title (11 of 29 starts with no audio flowing).
              * A control request in the slot is served as before; a control NEWCOMER now waits in the
              * backlog while a stream request is held and is served up to one or two passes later, after
              * it (measured at most 195 ms, under Control's 300 ms reply cap). The
@@ -3697,9 +3700,6 @@ static void *_http_thread_fn(void *arg) {
                 }
                 hold_newcomer = (pending.fd >= 0 && _pending_head_complete(&pending) && !_pending_is_any_control(&pending));
             }
-            /* 96.4-02 (D-14): while a stream connection is parked the slot is taken as well, a further
-             * newcomer waits in the listen backlog (neither accepted nor closed) */
-            hold_newcomer = hold_newcomer || (g_park.fd >= 0);
             if (!hold_newcomer) {
                 _pending_accept(&pending, client_fd, "preempt");
             }
@@ -3820,16 +3820,10 @@ static void *_http_thread_fn(void *arg) {
              * after `client_fd = -1`, so it was always 0 and the clear further down
              * ran on every takeover; the intent stated in the comment below is
              * "was a client superseded"). */
-            /* 96.2 (GH #245): a client found gone while a follower is alive
-             * hands over to the follower BEFORE the request is classified, so
-             * the request is judged against the real reader and an old_gone
-             * takeover never closes it. A repeat is served in place and never
-             * reaches the takeover below. */
-            if (client_fd >= 0 && _follower_count() > 0 && !_client_alive(client_fd)) {
-                (void)_follower_promote(&client_fd, "gone before request");
-            }
+            /* 96.4-13 (D-A/D-B, GH #245): a request that is not for the stream (or a HEAD) is
+             * answered in place and never reaches the takeover below. */
             struct dup_decision dd;
-            if (_serve_dup_or_head(&pending, client_fd, &dd)) {
+            if (_serve_in_place(&pending, client_fd, &dd)) {
                 continue;
             }
             _dup_trace_request(&dd);
@@ -3837,7 +3831,6 @@ static void *_http_thread_fn(void *arg) {
             if (client_fd >= 0) {
                 close(client_fd);
                 client_fd = -1;
-                _follower_close("takeover");
                 _ring_set_client(0, "takeover", 0);   /* 79-37 D-31 */
                 if (g_debug_trace) {
                     char _ts[32];
@@ -3859,13 +3852,6 @@ static void *_http_thread_fn(void *arg) {
             if (_http_write_all(pending.fd, (const unsigned char *)HTTP_RESPONSE_HEADER,
                                  sizeof(HTTP_RESPONSE_HEADER) - 1) == 0) {
                 client_fd = pending.fd;
-                /* 96.2: what the repeat rule compares a later request with */
-                g_client_peer_ip = pending.peer_ip;
-                if (!_pending_request_line(&pending, g_client_method, sizeof(g_client_method),
-                                           g_client_target, sizeof(g_client_target))) {
-                    g_client_method[0] = '\0';
-                    g_client_target[0] = '\0';
-                }
                 /* boundary-trifft-nachfolgeclient fix: the ONE place a
                  * new client is ever promoted -- every successful
                  * takeover is a new client identity. See
@@ -4010,7 +3996,6 @@ static void *_http_thread_fn(void *arg) {
                         /* 79-51 D2_DEPART_END */
                         close(client_fd);
                         client_fd = -1;
-                        _follower_close("boundary");
                         _ring_set_client(0, "boundary", 0);   /* 79-37 D-31 */
                         g_boundary_at_pushed = -1;
                         if (g_debug_trace) {
@@ -4106,20 +4091,6 @@ static void *_http_thread_fn(void *arg) {
                 long write_idle_ms = 0;
                 if (write_n > 0) {
                     write_rc = _http_write_client(client_fd, chunk, write_n, &pending, &write_idle_ms);   /* 84-17: serves the control endpoints while the client stalls */
-                    /* 96.2 (GH #245): a client that went away by itself hands
-                     * the stream to the follower, and the chunk in hand goes to
-                     * it whole (it never got it). Without a follower nothing
-                     * changes. */
-                    /* RR1-IN-02: a rewrite that fails as well (the promoted follower closed meanwhile)
-                     * promotes the next live follower; every round uses one up, so it ends. */
-                    while ((write_rc == -1 || write_rc == 4) && _follower_count() > 0
-                           && _follower_promote(&client_fd, write_rc == 4 ? "write orphan" : "write error")) {
-                        write_idle_ms = 0;
-                        write_rc = _http_write_client(client_fd, chunk, write_n, &pending, &write_idle_ms);
-                    }
-                    if (write_rc == 0) {
-                        _follower_tee(chunk, write_n);
-                    }
                 }
                 int write_failed = (write_rc == -1 || write_rc == 4);
                 int write_deferred = (write_rc == 2 || write_rc == 3);
@@ -4136,7 +4107,6 @@ static void *_http_thread_fn(void *arg) {
                     g_departed_client_generation = g_client_generation;
                     close(client_fd);
                     client_fd = -1;
-                    _follower_close("client gone");
                     _ring_set_client(0, "departure", 0);   /* 79-37 D-31 */
                     if (g_debug_trace) {
                         char _ts[32];
@@ -4158,7 +4128,6 @@ static void *_http_thread_fn(void *arg) {
                     /* 79-51 D2_DEPART_END */
                     close(client_fd);
                     client_fd = -1;
-                    _follower_close("boundary");
                     _ring_set_client(0, "boundary", 0);   /* 79-37 D-31 */
                     g_boundary_at_pushed = -1;
                     if (g_debug_trace) {
@@ -4566,14 +4535,12 @@ static void _fake_libpulse_init(void) {
     }
 
     {
-        /* 96.2 (GH #245): the repeat-request window, one unconditional line like
-         * the two above -- AFTER the vsink line, never between early-end and
-         * vsink (tools/vm-rig/gate/gap_eval.py eval_shim needs those two
-         * adjacent). The daemon log then shows that this shim knows the repeat
-         * rule and which setting it runs with. */
-        const char *dsrc;
-        g_dup_window_ms = _dup_window_ms_src(&dsrc);
-        fprintf(stderr, "[fakepulse] dup: window_ms=%ld source=%s\n", g_dup_window_ms, dsrc);
+        /* 96.4-13 (D-A, GH #245): the LMS HTTP port that a request which is not for the stream is
+         * redirected to; one unconditional line, AFTER the vsink line (gap_eval needs early-end and
+         * vsink adjacent). */
+        const char *rsrc;
+        g_lms_redirect_port = _lms_port_parse(getenv("SPOTON_FAKEPULSE_LMS_HTTP_PORT"), &rsrc);
+        fprintf(stderr, "[fakepulse] redirect: lms_port=%d source=%s\n", g_lms_redirect_port, rsrc);
     }
 
     {
@@ -5835,10 +5802,6 @@ static int _test_connect_from_rcv(int port, const char *src_ip, int rcvbuf) {
     }
     close(fd);
     return -1;
-}
-
-static int _test_connect_from(int port, const char *src_ip) {
-    return _test_connect_from_rcv(port, src_ip, 0);
 }
 
 /* Reads and validates just the HTTP response header (up to the blank
@@ -9980,177 +9943,60 @@ static size_t _test_dup_take(int fd, int max_ms, size_t want, float v, long *bad
     return got;
 }
 
+/* Reads a response head (up to the blank line) within max_ms into out (NUL-terminated).
+ * Returns the number of bytes read. Bounded: it never waits past max_ms. */
+static size_t _test_dup_read_head(int fd, int max_ms, char *out, size_t cap) {
+    size_t n = 0;
+    struct timeval t0, now;
+    gettimeofday(&t0, NULL);
+    out[0] = '\0';
+    while (n + 1 < cap) {
+        gettimeofday(&now, NULL);
+        long el = (long)(now.tv_sec - t0.tv_sec) * 1000 + (long)(now.tv_usec - t0.tv_usec) / 1000;
+        if (el >= max_ms) {
+            break;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 20) > 0) {
+            ssize_t r = read(fd, out + n, cap - 1 - n);
+            if (r == 0) {
+                break;
+            }
+            if (r < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            n += (size_t)r;
+            out[n] = '\0';
+            if (strstr(out, "\r\n\r\n") != NULL) {
+                break;
+            }
+        }
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static int g_test_dup_saved_lms_port = 0;
+
 static void _test_dup_start(int port) {
-    g_dup_window_ms = DUP_WINDOW_MS_DEFAULT;
+    g_test_dup_saved_lms_port = g_lms_redirect_port;
+    g_lms_redirect_port = 9000;   /* D-A: the LMS port the 307 names */
+    /* 96.4-15 (IN-05): a cell that counts trace lines gets every line (window 0) on a fresh table;
+     * C31 and C37 set the real or a short window themselves */
+    g_req_log_window_ms = 0;
+    atomic_fetch_add(&g_req_log_epoch, 1);
     _test_hold_cleanup(port);
 }
 
 static void _test_dup_end(int port) {
-    g_dup_window_ms = DUP_WINDOW_MS_DEFAULT;
-    _test_hold_cleanup(port);
-}
-
-/* A reader thread for a follower that must keep up with a long stalled run:
- * drains the fd into a buffer until it sees EOF or is stopped. */
-typedef struct {
-    int             fd;
-    volatile int    stop;
-    volatile int    eof;
-    unsigned char  *buf;
-    size_t          cap;
-    volatile size_t len;
-    pthread_t       th;
-    int             started;
-} _test_dup_rd_t;
-
-static void *_test_dup_rd_fn(void *arg) {
-    _test_dup_rd_t *r = (_test_dup_rd_t *)arg;
-    while (!r->stop) {
-        struct pollfd pfd;
-        pfd.fd = r->fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        if (poll(&pfd, 1, 5) > 0) {
-            if (r->len >= r->cap) {
-                usleep(5000);
-                continue;
-            }
-            ssize_t n = read(r->fd, r->buf + r->len, r->cap - r->len);
-            if (n == 0) {
-                r->eof = 1;
-                break;
-            }
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EINTR) {
-                    continue;
-                }
-                r->eof = 1;
-                break;
-            }
-            r->len += (size_t)n;
-        }
-    }
-    return NULL;
-}
-
-static void _test_dup_rd_start(_test_dup_rd_t *r, int fd) {
-    memset(r, 0, sizeof(*r));
-    r->fd = fd;
-    r->cap = (size_t)8 << 20;
-    r->buf = malloc(r->cap);
-    if (r->buf && pthread_create(&r->th, NULL, _test_dup_rd_fn, r) == 0) {
-        r->started = 1;
-    }
-}
-
-static void _test_dup_rd_stop(_test_dup_rd_t *r) {
-    r->stop = 1;
-    if (r->started) {
-        pthread_join(r->th, NULL);
-        r->started = 0;
-    }
-}
-
-static void _test_dup_rd_free(_test_dup_rd_t *r) {
-    _test_dup_rd_stop(r);
-    free(r->buf);
-    r->buf = NULL;
-}
-
-/* Wrong samples of a ramp stretch whose first sample is read from the data
- * itself (a follower attaches mid-stream): -1 for no data. *from receives the
- * inferred first sample index. */
-static long _test_dup_ramp_bad(const unsigned char *b, size_t n, long *from) {
-    if (n < 4) {
-        return -1;
-    }
-    int32_t v0;
-    memcpy(&v0, b, 4);
-    long k0 = (long)(((int64_t)v0 + 64) / 128);
-    if (from) {
-        *from = k0;
-    }
-    long bad = 0;
-    for (size_t i = 0; i + 3 < n; i += 4) {
-        int32_t v;
-        memcpy(&v, b + i, 4);
-        if (v != _test_f32_to_s32(_test_wr_ramp_f((size_t)k0 + i / 4))) {
-            bad++;
-        }
-    }
-    return bad;
-}
-
-/* DUP-C1: the repeat keeps the running client (GH #245). */
-static void _test_dup_c1(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C1 a repeat from the same LAN peer for the same target within the window keeps the first client: it gets every byte without EOF, the second gets a copy from its attach";
-    const size_t lenC = _TEST_DUP_LEN;
-    _test_dup_start(port);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = (a >= 0 && ah) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    size_t a_got = 0, b_got = 0;
-    long a_bad = -1, b_bad = -1;
-    int a_eof = 0, b_eof = 0;
-    if (a >= 0 && b >= 0 && ah && bh) {
-        _test_hold_push(s, lenC, 0.75f);
-        a_got = _test_dup_take(a, 800, lenC, 0.75f, &a_bad, &a_eof);
-        b_got = _test_dup_take(b, 800, lenC, 0.75f, &b_bad, &b_eof);
-    }
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d a_got=%zu (want %zu) a_bad=%ld (want 0) a_eof=%d (want 0) b_got=%zu (want %zu) b_bad=%ld (want 0) b_eof=%d (want 0)",
-             ah, bh, a_got, lenC, a_bad, a_eof, b_got, lenC, b_bad, b_eof);
-    int ok = ah && bh && a_got == lenC && a_bad == 0 && !a_eof && b_got == lenC && b_bad == 0 && !b_eof;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_hold_cleanup(port);
-}
-
-/* DUP-C19: a repeat that finds the first client gone promotes the follower first. */
-static void _test_dup_c19(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C19 a repeat that arrives after the first client is gone while a follower is alive promotes the follower first and becomes the new follower: the promoted reader gets contiguous bytes without EOF";
-    const size_t lenC = _TEST_DUP_LEN;
-    char trace[8192];
-    trace[0] = '\0';
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    int ah = 0, bh = 0, ch = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = (a >= 0 && ah) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    int c = -1;
-    if (a >= 0) {
-        _test_dup_rst(a);
-        a = -1;
-        usleep(60000);
-        if (b >= 0 && bh) {
-            c = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ch);
-        }
-    }
-    size_t b_got = 0, c_got = 0;
-    long b_bad = -1, c_bad = -1;
-    int b_eof = 0, c_eof = 0;
-    if (b >= 0 && c >= 0 && ch) {
-        _test_hold_push(s, lenC, 0.75f);
-        b_got = _test_dup_take(b, 800, lenC, 0.75f, &b_bad, &b_eof);
-        c_got = _test_dup_take(c, 800, lenC, 0.75f, &c_bad, &c_eof);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int promoted = _test_dup_count(trace, "promoted, client fd=");
-    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
-    char facts[640];
-    snprintf(facts, sizeof(facts), "b_hdr=%d c_hdr=%d b_got=%zu (want %zu) b_bad=%ld (want 0) b_eof=%d (want 0) c_got=%zu (want %zu) c_bad=%ld (want 0) c_eof=%d (want 0) promoted_lines=%d (want 1) superseded_lines=%d (want 0)",
-             bh, ch, b_got, lenC, b_bad, b_eof, c_got, lenC, c_bad, c_eof, promoted, superseded);
-    int ok = bh && ch && b_got == lenC && b_bad == 0 && !b_eof && c_got == lenC && c_bad == 0 && !c_eof
-          && promoted == 1 && superseded == 0;
-    if (b >= 0) close(b);
-    if (c >= 0) close(c);
-    _test_hold_verdict(failures, ok, name, facts);
+    g_lms_redirect_port = g_test_dup_saved_lms_port;
+    g_req_log_window_ms = 60000;
     _test_hold_cleanup(port);
 }
 
@@ -10219,9 +10065,26 @@ static int _test_dup_two_takeover_ok(const _test_dup_two_t *r) {
     return r->ah && r->bh && r->a_eof && r->b_got == _TEST_DUP_LEN && r->b_bad == 0 && !r->b_eof;
 }
 
-/* DUP-C2: a new g= from the same peer within the window is a takeover. */
+/* DUP-C1 (D-B): a second request from the same peer for the same target takes over, as before 96.2. */
+static void _test_dup_c1(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C1 a second request from the same peer for the same target takes over as before 96.2: the old client gets EOF, the new one every byte (D-B)";
+    char trace[8192];
+    _test_dup_start(port);
+    _test_dup_two_t r;
+    _test_dup_two(s, port, "127.0.0.2", _TEST_DUP_TARGET, "127.0.0.2", _TEST_DUP_TARGET, 120, 0, &r, trace, sizeof(trace));
+    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
+    int followers = _test_dup_count(trace, "client-dup: ");
+    char facts[512];
+    _test_dup_two_facts(facts, sizeof(facts), &r, 1, "");
+    size_t used = strlen(facts);
+    snprintf(facts + used, sizeof(facts) - used, " superseded_lines=%d (want 1) follower_lines=%d (want 0)", superseded, followers);
+    _test_hold_verdict(failures, _test_dup_two_takeover_ok(&r) && superseded == 1 && followers == 0, name, facts);
+    _test_dup_end(port);
+}
+
+/* DUP-C2: a new g= from the same peer is a takeover. */
 static void _test_dup_c2(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C2 a new g= from the same peer within the window is a takeover: the old client gets EOF, the new one the bytes";
+    const char *name = "dup: DUP-C2 a new g= from the same peer is a takeover: the old client gets EOF, the new one the bytes";
     _test_dup_start(port);
     _test_dup_two_t r;
     _test_dup_two(s, port, "127.0.0.2", _TEST_DUP_TARGET, "127.0.0.2", "/stream?uri=spotify:track:T&g=2", 60, 0, &r, NULL, 0);
@@ -10243,19 +10106,6 @@ static void _test_dup_c3(pa_stream *s, int port, int *failures) {
     _test_dup_end(port);
 }
 
-/* DUP-C4: the same peer and target after the window is a takeover. */
-static void _test_dup_c4(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C4 the same peer and target after the window is a takeover";
-    _test_dup_start(port);
-    g_dup_window_ms = 300;
-    _test_dup_two_t r;
-    _test_dup_two(s, port, "127.0.0.2", _TEST_DUP_TARGET, "127.0.0.2", _TEST_DUP_TARGET, 450, 0, &r, NULL, 0);
-    char facts[512];
-    _test_dup_two_facts(facts, sizeof(facts), &r, 1, " window_ms=300 gap_ms=450");
-    _test_hold_verdict(failures, _test_dup_two_takeover_ok(&r), name, facts);
-    _test_dup_end(port);
-}
-
 /* DUP-C5: the same target twice from a loopback peer is a takeover (the LMS proxy case). */
 static void _test_dup_c5(pa_stream *s, int port, int *failures) {
     const char *name = "dup: DUP-C5 the same target twice from a loopback peer is a takeover (the LMS proxy case)";
@@ -10268,19 +10118,19 @@ static void _test_dup_c5(pa_stream *s, int port, int *failures) {
     _test_dup_end(port);
 }
 
-/* DUP-C6: a repeat after the first client closed its socket is a takeover and the new client is served. */
+/* DUP-C6: a request after the first client closed its socket is a takeover and the new client is served. */
 static void _test_dup_c6(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C6 a repeat after the first client closed its socket is a takeover and the new client is served";
+    const char *name = "dup: DUP-C6 a request after the first client closed its socket is a takeover and the new client is served";
     char trace[8192];
     _test_dup_start(port);
     _test_dup_two_t r;
     _test_dup_two(s, port, "127.0.0.2", _TEST_DUP_TARGET, "127.0.0.2", _TEST_DUP_TARGET, 120, 1, &r, trace, sizeof(trace));
-    int gone_lit = (strstr(trace, "verdict=takeover reason=old_gone") != NULL);
+    int gone_lit = (strstr(trace, "verdict=takeover reason=stream") != NULL);
     char facts[512];
     r.a_eof = 1;   /* A closed itself: nothing to observe on it */
     _test_dup_two_facts(facts, sizeof(facts), &r, 1, "");
     size_t used = strlen(facts);
-    snprintf(facts + used, sizeof(facts) - used, " old_gone_line=%d (want 1)", gone_lit);
+    snprintf(facts + used, sizeof(facts) - used, " takeover_stream_line=%d (want 1)", gone_lit);
     _test_hold_verdict(failures, _test_dup_two_takeover_ok(&r) && gone_lit, name, facts);
     _test_dup_end(port);
 }
@@ -10314,271 +10164,32 @@ static void _test_dup_c7(pa_stream *s, int port, int *failures) {
     _test_dup_end(port);
 }
 
-/* DUP-C8: the first client closes while a follower exists: the follower is promoted, no gap. */
-static void _test_dup_c8(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C8 when the first client closes while a follower exists, the follower is promoted and keeps receiving contiguous bytes without EOF, and the first client had received the bytes pushed between the follower's attach and its own close";
-    const size_t n1 = 8192, n2 = 8192;
-    _test_dup_start(port);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = ah ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    long a_bad = -1, b_bad = -1;
-    int b_eof = 0;
-    if (a >= 0 && b >= 0 && bh) {
-        _test_wr_push(s, 0, n1);
-        a_bad = _test_wr_read_ramp(a, 0, n1, 800);
-        _test_dup_rst(a);
-        a = -1;
-        usleep(80000);
-        _test_wr_push(s, n1, n2);
-        b_bad = _test_wr_read_ramp(b, 0, n1 + n2, 1500);
-        b_eof = _test_saw_eof(b, 300);
-    }
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d a_ramp_bad=%ld (want 0) b_ramp_bad=%ld (want 0, -1 = bytes missing) b_eof=%d (want 0)",
-             ah, bh, a_bad, b_bad, b_eof);
-    int ok = ah && bh && a_bad == 0 && b_bad == 0 && !b_eof;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
-/* DUP-C9: a bounded EOF closes the follower together with the client. */
-static void _test_dup_c9(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C9 a bounded EOF at the track boundary closes the follower together with the client (both see EOF)";
-    const size_t lenC = _TEST_DUP_LEN;
-    _test_dup_start(port);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = ah ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    size_t a_got = 0, b_got = 0, a_rest = 0, b_rest = 0;
-    long a_bad = -1, b_bad = -1;
-    int a_eof = 0, b_eof = 0, post_ok = 0;
-    char body[256];
-    body[0] = '\0';
-    if (a >= 0 && b >= 0 && bh) {
-        _test_hold_push(s, lenC, 0.75f);
-        int e1 = 0, e2 = 0;
-        a_got = _test_dup_take(a, 800, lenC, 0.75f, &a_bad, &e1);
-        b_got = _test_dup_take(b, 800, lenC, 0.75f, &b_bad, &e2);
-        post_ok = _test_post_control_body(port, "/boundary", body, sizeof(body));
-        a_rest = _test_hold_read_to_eof(a, 1000, &a_eof);
-        b_rest = _test_hold_read_to_eof(b, 1000, &b_eof);
-    }
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d a_got=%zu b_got=%zu (want %zu each) boundary_post=%d a_eof=%d (want 1) b_eof=%d (want 1) a_rest=%zu b_rest=%zu (want 0)",
-             ah, bh, a_got, b_got, lenC, post_ok, a_eof, b_eof, a_rest, b_rest);
-    int ok = ah && bh && a_got == lenC && b_got == lenC && post_ok && a_eof && b_eof && a_rest == 0 && b_rest == 0;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
-/* DUP-C10: a flush-disconnect closes the follower together with the client. */
-static void _test_dup_c10(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C10 a flush-disconnect closes the follower together with the client";
-    const size_t lenC = _TEST_DUP_LEN;
-    _test_dup_start(port);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = ah ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    size_t a_got = 0, b_got = 0;
-    long a_bad = -1, b_bad = -1;
-    int a_eof = 0, b_eof = 0, e1 = 0, e2 = 0;
-    if (a >= 0 && b >= 0 && bh) {
-        _test_hold_push(s, lenC, 0.75f);
-        a_got = _test_dup_take(a, 800, lenC, 0.75f, &a_bad, &e1);
-        b_got = _test_dup_take(b, 800, lenC, 0.75f, &b_bad, &e2);
-        _test_connect_flush(s);
-        (void)_test_hold_read_to_eof(a, 1000, &a_eof);
-        (void)_test_hold_read_to_eof(b, 1000, &b_eof);
-    }
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d a_got=%zu b_got=%zu (want %zu each) a_eof=%d (want 1) b_eof=%d (want 1)",
-             ah, bh, a_got, b_got, lenC, a_eof, b_eof);
-    int ok = ah && bh && a_got == lenC && b_got == lenC && a_eof && b_eof;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
-/* DUP-C11: a follower that never reads is dropped; the first client loses nothing. */
-static void _test_dup_c11(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C11 a follower that never reads (SO_RCVBUF minimal) is dropped and the first client receives every byte without EOF";
-    const size_t lenC = 1600000;
-    _test_dup_start(port);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    char req[600];
-    snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\n\r\n", _TEST_DUP_TARGET);
-    int b = ah ? _test_dup_send_rcv(port, "127.0.0.2", req, 1, 2048, &bh) : -1;
-    size_t a_got = 0, b_rest = 0;
-    long a_bad = -1;
-    int a_eof = 0, b_eof = 0;
-    if (a >= 0 && b >= 0 && bh) {
-        _test_hold_push(s, lenC, 0.75f);
-        a_got = _test_dup_take(a, 8000, lenC, 0.75f, &a_bad, &a_eof);
-        b_rest = _test_hold_read_to_eof(b, 3000, &b_eof);
-    }
-    int fol = _follower_count() > 0 ? g_follower_fds[0] : -1;
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d a_got=%zu (want %zu) a_bad=%ld (want 0) a_eof=%d (want 0) b_buffered=%zu b_eof=%d (want 1, dropped) follower_fd=%d (want -1)",
-             ah, bh, a_got, lenC, a_bad, a_eof, b_rest, b_eof, fol);
-    int ok = ah && bh && a_got == lenC && a_bad == 0 && !a_eof && b_eof && fol == -1;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_wr_reset();
-    _test_dup_end(port);
-}
-
-/* DUP-C12: window 0 restores the takeover. */
-static void _test_dup_c12(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C12 with window 0 a repeat is a takeover as before 96.2 (the rollback switch)";
-    _test_dup_start(port);
-    g_dup_window_ms = 0;
-    _test_dup_two_t r;
-    _test_dup_two(s, port, "127.0.0.2", _TEST_DUP_TARGET, "127.0.0.2", _TEST_DUP_TARGET, 60, 0, &r, NULL, 0);
-    char facts[512];
-    _test_dup_two_facts(facts, sizeof(facts), &r, 1, " window_ms=0");
-    _test_hold_verdict(failures, _test_dup_two_takeover_ok(&r), name, facts);
-    _test_dup_end(port);
-}
-
-/* DUP-C14: a repeat while the first client's write is stalled is served in place. */
-static void _test_dup_c14(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C14 a repeat that arrives while the first client's write is stalled is served in place: the first client gets every byte with no gap at the stall, the follower is attached";
-    char trace[16384];
-    trace[0] = '\0';
-    _test_wr_reset();
-    _test_dup_start(port);
-    int stalled = 0, bh = 0;
-    long long popped0 = 0, popped_stall = 0;
-    pthread_mutex_lock(&g_ring.lock);
-    popped0 = (long long)g_ring.total_popped;
-    pthread_mutex_unlock(&g_ring.lock);
-    int a = _test_dup_stall(s, port, "127.0.0.2", _TEST_DUP_TARGET, &stalled);
-    pthread_mutex_lock(&g_ring.lock);
-    popped_stall = (long long)g_ring.total_popped;
-    pthread_mutex_unlock(&g_ring.lock);
-    size_t want = (size_t)(popped_stall - popped0);
-    int b = -1;
-    long a_bad = -1, b_bad = -1, b_from = -1;
-    size_t b_len = 0;
-    int b_eof = 0;
-    _test_dup_rd_t rd;
-    memset(&rd, 0, sizeof(rd));
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    if (a >= 0 && stalled) {
-        long t0 = _test_wr_now_ms();
-        b = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh);
-        long b_ms = _test_wr_now_ms() - t0;
-        if (b_ms > 1500) {
-            bh = 0;
-        }
-        if (b >= 0 && bh) {
-            _test_dup_rd_start(&rd, b);
-        }
-        a_bad = _test_wr_read_ramp(a, 0, want / 4, 6000);
-        usleep(300000);
-        _test_dup_rd_stop(&rd);
-        b_len = rd.len;
-        b_eof = rd.eof;
-        b_bad = _test_dup_ramp_bad(rd.buf, b_len - (b_len % 4), &b_from);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int req_dup = _test_dup_count(trace, "verdict=dup reason=same_peer_same_target");
-    int req_all = _test_dup_count(trace, "client-request: ");
-    int kept = _test_dup_count(trace, "client-dup: kept");
-    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
-    char facts[640];
-    snprintf(facts, sizeof(facts), "attached=%d stalled=%d b_hdr=%d want_bytes=%zu a_ramp_bad=%ld (want 0, -1 = cut) follower_bytes=%zu (want >= 4096) follower_ramp_bad=%ld (want 0) follower_eof=%d (want 0) request_lines=%d (want 1) dup_lines=%d (want 1) kept_lines=%d (want 1) superseded_lines=%d (want 0)",
-             a >= 0, stalled, bh, want, a_bad, b_len, b_bad, b_eof, req_all, req_dup, kept, superseded);
-    int ok = a >= 0 && stalled && bh && want >= 4 && a_bad == 0 && b_len >= 4096 && b_bad == 0 && !b_eof
-          && req_all == 1 && req_dup == 1 && kept == 1 && superseded == 0;
-    _test_dup_rd_free(&rd);
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_wr_reset();
-    _test_dup_end(port);
-}
-
-/* DUP-C15: the peer travels with the slot copy when a repeat displaces a half-sent request. */
-static void _test_dup_c15(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C15 a repeat from the attached client's peer that displaces a half-sent request of another peer in the pending slot is still a repeat (the peer travels with the slot copy)";
-    const size_t lenC = _TEST_DUP_LEN;
-    char trace[8192];
-    trace[0] = '\0';
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int x = ah ? _test_connect_from(port, "127.0.0.3") : -1;
-    static const char half[] = "GET /stream?uri=spotify:track:T&g=1";
-    if (x >= 0 && write(x, half, sizeof(half) - 1) < 0) {
-        close(x);
-        x = -1;
-    }
-    usleep(120000);   /* the half request sits in the pending slot */
-    int b = (x >= 0) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    size_t a_got = 0, b_got = 0;
-    long a_bad = -1, b_bad = -1;
-    int a_eof = 0, b_eof = 0;
-    if (a >= 0 && b >= 0 && bh) {
-        _test_hold_push(s, lenC, 0.75f);
-        a_got = _test_dup_take(a, 800, lenC, 0.75f, &a_bad, &a_eof);
-        b_got = _test_dup_take(b, 800, lenC, 0.75f, &b_bad, &b_eof);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int dup_lit = (strstr(trace, "verdict=dup reason=same_peer_same_target") != NULL);
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d half_sent=%d b_hdr=%d a_got=%zu (want %zu) a_eof=%d (want 0) b_got=%zu (want %zu) b_eof=%d (want 0) dup_line=%d (want 1)",
-             ah, x >= 0, bh, a_got, lenC, a_eof, b_got, lenC, b_eof, dup_lit);
-    int ok = ah && x >= 0 && bh && a_got == lenC && a_bad == 0 && !a_eof && b_got == lenC && b_bad == 0 && !b_eof && dup_lit;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    if (x >= 0) close(x);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
-/* DUP-C16: the trace, one client-request line per stream request. */
+/* DUP-C16: the trace, one client-request line per request. */
 static void _test_dup_c16(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C16 trace: exactly one client-request line per stream request with verdict and reason; a repeat writes client-dup: kept and no client-attach; a takeover during a stalled write also writes exactly one line; the client-attach literal is unchanged";
+    const char *name = "dup: DUP-C16 trace: exactly one client-request line per request with verdict and reason (attach, takeover, redirect); one superseded line per takeover, none for the redirect; a takeover during a stalled write also writes exactly one line; the client-attach literal is unchanged and no follower or park line exists";
     char t1[16384], t2[16384];
     t1[0] = t2[0] = '\0';
     _test_wr_reset();
     _test_dup_start(port);
     _test_trace_t tr;
     int traced = (_test_trace_begin(&tr) == 0);
-    int ah = 0, bh = 0, dh = 0;
+    int ah = 0, bh = 0;
     int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
     usleep(60000);
     int b = ah ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    int d = bh ? _test_dup_get(port, "127.0.0.2", "/stream?uri=spotify:track:T&g=2", &dh) : -1;
+    int d = bh ? _test_dup_send(port, "127.0.0.2", "GET /jsonrpc.js HTTP/1.1\r\n\r\n", 0, NULL) : -1;
+    if (d >= 0) {
+        char head[256];
+        (void)_test_dup_read_head(d, 1500, head, sizeof(head));
+    }
     if (traced) {
         _test_trace_end(&tr, t1, sizeof(t1));
     }
     int r_attach = _test_dup_count(t1, "verdict=attach reason=no_client");
-    int r_dup = _test_dup_count(t1, "verdict=dup reason=same_peer_same_target");
-    int r_take = _test_dup_count(t1, "verdict=takeover reason=other_target");
+    int r_take = _test_dup_count(t1, "verdict=takeover reason=stream");
+    int r_redir = _test_dup_count(t1, "verdict=redirect reason=not_stream");
     int r_all = _test_dup_count(t1, "client-request: ");
-    int kept = _test_dup_count(t1, "client-dup: kept");
+    int old_lines = _test_dup_count(t1, "client-dup: ") + _test_dup_count(t1, "client-park: ");
     int attach_lit = _test_dup_count(t1, "client-attach: new /stream client fd=");
     int super_lit = _test_dup_count(t1, "client-close: superseded by new connection (takeover)");
     if (a >= 0) close(a);
@@ -10600,90 +10211,25 @@ static void _test_dup_c16(pa_stream *s, int port, int *failures) {
         _test_trace_end(&tr2, t2, sizeof(t2));
     }
     int s_all = _test_dup_count(t2, "client-request: ");
-    int s_take = _test_dup_count(t2, "verdict=takeover reason=other_target");
+    int s_take = _test_dup_count(t2, "verdict=takeover reason=stream");
     if (a2 >= 0) close(a2);
     if (e >= 0) close(e);
     char facts[768];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d d_hdr=%d lines: all=%d (want 3) attach=%d (want 1) dup=%d (want 1) takeover=%d (want 1) kept=%d (want 1) client_attach_lit=%d (want 2: first client and the takeover, none for the follower) superseded_lit=%d (want 1); stalled takeover: stalled=%d hdr=%d request_lines=%d (want 1) takeover_lines=%d (want 1)",
-             ah, bh, dh, r_all, r_attach, r_dup, r_take, kept, attach_lit, super_lit, stalled, th, s_all, s_take);
-    int ok = ah && bh && dh && r_all == 3 && r_attach == 1 && r_dup == 1 && r_take == 1 && kept == 1
-          && attach_lit == 2 && super_lit == 1 && stalled && th && s_all == 1 && s_take == 1;
+    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d lines: all=%d (want 3) attach=%d (want 1) takeover=%d (want 1) redirect=%d (want 1) client_attach_lit=%d (want 2: first client and the takeover) superseded_lit=%d (want 1) follower_or_park_lines=%d (want 0); stalled takeover: stalled=%d hdr=%d request_lines=%d (want 1) takeover_lines=%d (want 1)",
+             ah, bh, r_all, r_attach, r_take, r_redir, attach_lit, super_lit, old_lines, stalled, th, s_all, s_take);
+    int ok = ah && bh && r_all == 3 && r_attach == 1 && r_take == 1 && r_redir == 1
+          && attach_lit == 2 && super_lit == 1 && old_lines == 0 && stalled && th && s_all == 1 && s_take == 1;
     _test_hold_verdict(failures, ok, name, facts);
     _test_wr_reset();
     _test_dup_end(port);
 }
 
-/* DUP-C20: the client closes while the boundary chunk is in flight. */
-static void _test_dup_c20(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C20 the client closes while the boundary chunk is in flight: the follower is promoted, gets the boundary chunk complete and then EOF, the marker is consumed and no follower is left";
-    const size_t samples = 400000;
-    _test_wr_reset();
-    _test_dup_start(port);
-    int ah = 0, bh = 0;
-    int a = _test_dup_open(port, "127.0.0.2", _TEST_DUP_TARGET, 2048, &ah);
-    usleep(60000);
-    int b = ah ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    _test_dup_rd_t rd;
-    memset(&rd, 0, sizeof(rd));
-    int stalled = 0, post_ok = 0, last_in_flight = 0;
-    char body[256];
-    body[0] = '\0';
-    if (a >= 0 && b >= 0 && ah && bh) {
-        _test_dup_rd_start(&rd, b);
-        _test_wr_push(s, 0, samples);
-        stalled = _test_wr_wait_stalled();
-        post_ok = stalled ? _test_post_control_body(port, "/boundary", body, sizeof(body)) : 0;
-        /* A reads on until the last chunk (the one that ends at the marker) is out of the ring but still being written */
-        unsigned char *sink = malloc(65536);
-        long t0 = _test_wr_now_ms();
-        while (post_ok && sink && _test_wr_now_ms() - t0 < 8000) {
-            size_t f = _test_fill();
-            if (f == 0) {
-                last_in_flight = 1;
-                break;
-            }
-            size_t step = f > 98304 ? 32768 : 2048;
-            struct pollfd pfd;
-            pfd.fd = a;
-            pfd.events = POLLIN;
-            if (poll(&pfd, 1, 5) > 0 && read(a, sink, step) <= 0) {
-                break;
-            }
-            usleep(2000);
-        }
-        free(sink);
-        _test_dup_rst(a);
-        a = -1;
-        for (int i = 0; i < 300 && !rd.eof; i++) {
-            usleep(10000);
-        }
-    }
-    usleep(100000);
-    _test_dup_rd_stop(&rd);
-    long from = -1;
-    size_t b_len = rd.len;
-    long b_bad = _test_dup_ramp_bad(rd.buf, b_len - (b_len % 4), &from);
-    long long marker = (long long)g_boundary_at_pushed;
-    int fol = _follower_count() > 0 ? g_follower_fds[0] : -1;
-    char facts[640];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d stalled=%d boundary_post=%d last_chunk_in_flight=%d follower_bytes=%zu (want %zu) ramp_from=%ld (want 0) ramp_bad=%ld (want 0) follower_eof=%d (want 1) marker=%lld (want -1) follower_fd=%d (want -1) client_connected=%d (want 0)",
-             ah, bh, stalled, post_ok, last_in_flight, b_len, samples * 4, from, b_bad, rd.eof, marker, fol, _test_wr_connected());
-    int ok = ah && bh && stalled && post_ok && last_in_flight && b_len == samples * 4 && from == 0 && b_bad == 0
-          && rd.eof && marker == -1 && fol == -1 && !_test_wr_connected();
-    _test_dup_rd_free(&rd);
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_wr_reset();
-    _test_dup_end(port);
-}
-
-/* DUP-C21 (96.2-03 WR-04): a complete repeat is classified at once. While audio flows the
- * write helper reads the repeat's head; the main loop then used to sleep a whole 50 ms
+/* DUP-C21 (96.2-03 WR-04): a complete new request is classified at once. While audio flows the
+ * write helper reads the request's head; the main loop then used to sleep a whole 50 ms
  * poll tick on a request that was ready, so the verdict (and the answer) came a tick late.
- * Each of three repeats sent just before an audio push must be answered within 35 ms. */
+ * Each of three requests sent just before an audio push must be answered within 35 ms. */
 static void _test_dup_c21(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C21 a complete repeat that arrives while audio is flowing is classified at once, not a 50 ms tick later: each of three repeats is answered within 35 ms";
+    const char *name = "dup: DUP-C21 a complete new request that arrives while audio is flowing is classified at once, not a 50 ms tick later: each of three requests is answered within 35 ms";
     _test_dup_start(port);
     int ah = 0;
     int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
@@ -10733,308 +10279,17 @@ static void _test_dup_c21(pa_stream *s, int port, int *failures) {
     _test_dup_end(port);
 }
 
-/* DUP-C22 (96.2-03 WR-02): a takeover that ended the stalled write (the chunk in flight was
- * abandoned) is not undone by a repeat that takes the slot before the main loop classifies
- * again. X (g=2, a real takeover) is in the slot and complete, the repeat Y of the first
- * client's own target already waits in the backlog: Y used to preempt X in the slot. The old
- * client must still be taken over (EOF), never kept with a chunk that was cut.
- * Re-cut with RR2-WR-01: the main loop now classifies a complete stream request BEFORE it
- * accepts the next connection, so X is attached (the takeover) before Y can reach the slot and
- * Y is judged against X's client, not against A: the former pin `verdict=takeover
- * reason=takeover_pending` can no longer occur on this path (the latch stays as the second line
- * of defence for the one place that still accepts onto an occupied slot, the flush backlog
- * pass). The cell keeps the outcome of WR-02: A gets EOF and Y is not kept as A's follower.
- * The latch itself (g_takeover_latch_gen) is NOT pinned by any cell since the re-cut (RR3-IN-02,
- * mutant with the latch forced off: 27 of 27 ok). The path only it guards needs a stalled write,
- * an open decision window, a takeover found complete in the slot and a repeat in the backlog
- * reached by the flush backlog pass; recorded as a known limit, not driven. */
-static void _test_dup_c22(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C22 a repeat that takes the slot after a takeover ended the stalled write does not undo it: the first client still gets EOF and the repeat is not kept as a follower";
-    char trace[16384];
-    trace[0] = '\0';
-    _test_wr_reset();
-    _test_dup_start(port);
-    int stalled = 0;
-    int a = _test_dup_stall(s, port, "127.0.0.2", _TEST_DUP_TARGET, &stalled);
-    int x = -1, y = -1;
-    int a_eof = 0;
-    size_t a_rest = 0;
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    if (a >= 0 && stalled) {
-        char reqx[600], reqy[600];
-        snprintf(reqx, sizeof(reqx), "GET /stream?uri=spotify:track:T&g=2 HTTP/1.0\r\n\r\n");
-        snprintf(reqy, sizeof(reqy), "GET %s HTTP/1.0\r\n\r\n", _TEST_DUP_TARGET);
-        x = _test_connect_from_rcv(port, "127.0.0.2", 0);
-        usleep(200000);                       /* the write helper accepts X into the slot: no head yet */
-        y = _test_connect_from_rcv(port, "127.0.0.2", 0);
-        if (x >= 0 && y >= 0
-            && write(y, reqy, strlen(reqy)) == (ssize_t)strlen(reqy)    /* Y waits in the backlog, head sent */
-            && write(x, reqx, strlen(reqx)) == (ssize_t)strlen(reqx)) { /* now X completes: takeover, return 3 */
-            usleep(250000);                   /* the helper's tick sees X's complete head while A is still unread */
-            a_rest = _test_hold_read_to_eof(a, 4000, &a_eof);
-        }
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int kept = _test_dup_count(trace, "client-dup: kept");
-    char facts[512];
-    snprintf(facts, sizeof(facts), "stalled=%d x=%d y=%d a_buffered=%zu a_eof=%d (want 1) kept_lines=%d (want 0)",
-             stalled, x >= 0, y >= 0, a_rest, a_eof, kept);
-    int ok = stalled && x >= 0 && y >= 0 && a_eof && kept == 0;
-    if (a >= 0) close(a);
-    if (x >= 0) close(x);
-    if (y >= 0) close(y);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_wr_reset();
-    _test_dup_end(port);
-}
-
-/* DUP-C23 (96.2-03 WR-03): two followers. A title that is asked for three times (the report
- * shows no more) is served by all three connections: the third request must not close the
- * second, which may be the one the player reads. When the first goes the OLDEST follower is
- * promoted and the other stays a follower. */
-static void _test_dup_c23(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C23 a third request for the same title does not close the second: all three connections get every byte, and when the first goes the oldest follower is promoted and the other keeps receiving";
-    const size_t lenC = _TEST_DUP_LEN;
-    char trace[16384];
-    trace[0] = '\0';
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    int ah = 0, bh = 0, ch = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = (a >= 0 && ah) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    usleep(60000);
-    int c = (b >= 0 && bh) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ch) : -1;
-    size_t a_got = 0, b_got = 0, c_got = 0, b2_got = 0, c2_got = 0;
-    long a_bad = -1, b_bad = -1, c_bad = -1, b2_bad = -1, c2_bad = -1;
-    int a_eof = 0, b_eof = 0, c_eof = 0, b2_eof = 0, c2_eof = 0;
-    if (a >= 0 && b >= 0 && c >= 0 && ah && bh && ch) {
-        _test_hold_push(s, lenC, 0.75f);
-        a_got = _test_dup_take(a, 800, lenC, 0.75f, &a_bad, &a_eof);
-        b_got = _test_dup_take(b, 800, lenC, 0.75f, &b_bad, &b_eof);
-        c_got = _test_dup_take(c, 800, lenC, 0.75f, &c_bad, &c_eof);
-        _test_dup_rst(a);                    /* the first goes: the oldest follower (B) is promoted, C stays a follower */
-        a = -1;
-        usleep(60000);
-        _test_hold_push(s, lenC, 0.75f);
-        b2_got = _test_dup_take(b, 800, lenC, 0.75f, &b2_bad, &b2_eof);
-        c2_got = _test_dup_take(c, 800, lenC, 0.75f, &c2_bad, &c2_eof);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int replaced = _test_dup_count(trace, "dropped (replaced)");
-    int promoted = _test_dup_count(trace, "promoted, client fd=");
-    char facts[768];
-    snprintf(facts, sizeof(facts), "hdrs=%d/%d/%d first: a=%zu b=%zu c=%zu (want %zu each) eof=%d/%d/%d (want 0) bad=%ld/%ld/%ld (want 0); after the first went: b=%zu c=%zu (want %zu each) eof=%d/%d (want 0) bad=%ld/%ld (want 0) replaced_lines=%d (want 0) promoted_lines=%d (want 1)",
-             ah, bh, ch, a_got, b_got, c_got, lenC, a_eof, b_eof, c_eof, a_bad, b_bad, c_bad,
-             b2_got, c2_got, lenC, b2_eof, c2_eof, b2_bad, c2_bad, replaced, promoted);
-    int ok = ah && bh && ch && a_got == lenC && b_got == lenC && c_got == lenC && !a_eof && !b_eof && !c_eof
-          && a_bad == 0 && b_bad == 0 && c_bad == 0
-          && b2_got == lenC && c2_got == lenC && !b2_eof && !c2_eof && b2_bad == 0 && c2_bad == 0
-          && replaced == 0 && promoted == 1;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    if (c >= 0) close(c);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
-/* A GET from src_ip over a connection whose MSS was clamped before the connect (a LAN peer's
- * connection starts with a small send buffer on the shim side, a loopback one with a huge one). */
-static int _test_dup_open_mss(int port, const char *src_ip, const char *target, int mss, int rcvbuf, int *hdr) {
-    *hdr = 0;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss));
-    if (rcvbuf > 0) {
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    }
-    struct sockaddr_in src;
-    memset(&src, 0, sizeof(src));
-    src.sin_family = AF_INET;
-    if (inet_pton(AF_INET, src_ip, &src.sin_addr) != 1 || bind(fd, (struct sockaddr *)&src, sizeof(src)) != 0) {
-        close(fd);
-        return -1;
-    }
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    int ok = 0;
-    for (int i = 0; i < 100 && !ok; i++) {
-        ok = (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-        if (!ok) {
-            usleep(20000);
-        }
-    }
-    char req[600];
-    snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\n\r\n", target);
-    if (!ok || write(fd, req, strlen(req)) != (ssize_t)strlen(req)) {
-        close(fd);
-        return -1;
-    }
-    *hdr = (_test_read_header(fd, 3000) == 0);
-    return fd;
-}
-
-/* DUP-C24 (96.2-03 WR-06): a follower that reads normally is not dropped because its send
- * buffer is small. A LAN peer's connection starts with a send buffer of about 46 KB and the
- * drain loop sends up to three 16 KB chunks back to back, so the first full buffer used to
- * be fatal for the follower (one send, whole chunk or drop). The follower here has a clamped
- * MSS (small send buffer), a small receive window and a reader; the burst is the three-chunks-per-pass kind. */
-static void _test_dup_c24(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C24 a follower that reads normally over a LAN-like connection (small send buffer, small receive window) is not dropped by a burst: both connections get every byte without EOF";
-    const size_t lenC = 524288;
-    char trace[16384];
-    trace[0] = '\0';
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    int ah = 0, bh = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = (a >= 0 && ah) ? _test_dup_open_mss(port, "127.0.0.2", _TEST_DUP_TARGET, 536, 8192, &bh) : -1;
-    _test_dup_rd_t rda, rdb;
-    memset(&rda, 0, sizeof(rda));
-    memset(&rdb, 0, sizeof(rdb));
-    int sndbuf = 0;
-    if (a >= 0 && b >= 0 && ah && bh) {
-        _test_dup_rd_start(&rda, a);
-        _test_dup_rd_start(&rdb, b);
-        if (_follower_count() > 0) {
-            socklen_t sl = sizeof(sndbuf);
-            getsockopt(g_follower_fds[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, &sl);
-        }
-        _test_hold_push(s, lenC, 0.75f);
-        for (int i = 0; i < 300 && (rda.len < lenC || rdb.len < lenC) && !rdb.eof && !rda.eof; i++) {
-            usleep(10000);
-        }
-    }
-    usleep(100000);
-    _test_dup_rd_stop(&rda);
-    _test_dup_rd_stop(&rdb);
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    long bad_a = _test_hold_bad_samples(rda.buf, rda.len - (rda.len % 4), 0.75f);
-    long bad_b = _test_hold_bad_samples(rdb.buf, rdb.len - (rdb.len % 4), 0.75f);
-    int shorts = _test_dup_count(trace, "dropped (short write)") + _test_dup_count(trace, "dropped (write error)");
-    char facts[640];
-    snprintf(facts, sizeof(facts), "a_hdr=%d b_hdr=%d follower_sndbuf=%d a_got=%zu (want %zu) a_eof=%d (want 0) a_bad=%ld (want 0) b_got=%zu (want %zu) b_eof=%d (want 0) b_bad=%ld (want 0) follower_drop_lines=%d (want 0)",
-             ah, bh, sndbuf, rda.len, lenC, rda.eof, bad_a, rdb.len, lenC, rdb.eof, bad_b, shorts);
-    int ok = ah && bh && rda.len == lenC && !rda.eof && bad_a == 0 && rdb.len == lenC && !rdb.eof && bad_b == 0 && shorts == 0;
-    _test_dup_rd_free(&rda);
-    _test_dup_rd_free(&rdb);
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_wr_reset();
-    _test_dup_end(port);
-}
-
-/* DUP-C25 (96.2-03 IN-01): a follower held back by a stalled client leaves a trace line. The
- * follower only gets a chunk after the client's write of it completed, so while the client
- * does not read, nothing was written until the orphan bound (180 s) -- the pattern the
- * reporter's bundle has to show. One line per stall after about 2 s without progress. */
-static void _test_dup_c25(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C25 a follower held back by a stalled client leaves exactly one client-dup: client ... stalled ... follower ... waiting line per stall, after about 2 s without progress";
-    char trace[16384];
-    trace[0] = '\0';
-    _test_wr_reset();
-    _test_dup_start(port);
-    int stalled = 0, bh = 0;
-    int a = _test_dup_stall(s, port, "127.0.0.2", _TEST_DUP_TARGET, &stalled);
-    int b = -1;
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    if (a >= 0 && stalled) {
-        b = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh);
-        usleep(1000000);
-        usleep(2500000);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int lines = _test_dup_count(trace, "client-dup: client fd=");
-    int waiting = _test_dup_count(trace, " waiting\n");
-    char facts[384];
-    snprintf(facts, sizeof(facts), "stalled=%d b_hdr=%d stall_lines=%d (want 1) waiting_suffix=%d (want 1)", stalled, bh, lines, waiting);
-    int ok = stalled && bh && lines == 1 && waiting == 1;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_wr_reset();
-    _test_dup_end(port);
-}
-
-/* DUP-C26 (96.2-03 RR1-IN-02): a failed rewrite to the promoted follower promotes the next one. The
- * first follower (B) is reset by its peer after it sent one stray byte (so the alive probe, a
- * MSG_PEEK, still reads "data" and passes it), the client (A) is reset as well: the chunk goes to
- * B, fails, and the second follower (C) must take over and get the chunk, not be closed with the
- * client. */
-static void _test_dup_c26(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C26 when the promoted follower fails on the rewrite of the chunk, the second follower is promoted and gets the chunk: it is not closed with the client";
-    const size_t lenC = _TEST_DUP_LEN;
-    char trace[16384];
-    trace[0] = '\0';
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    int ah = 0, bh = 0, ch = 0;
-    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-    usleep(60000);
-    int b = (a >= 0 && ah) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &bh) : -1;
-    usleep(60000);
-    int c = (b >= 0 && bh) ? _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ch) : -1;
-    size_t c_got = 0;
-    long c_bad = -1;
-    int c_eof = 0;
-    if (a >= 0 && b >= 0 && c >= 0 && ah && bh && ch) {
-        if (write(b, "x", 1) != 1) {
-            ah = 0;                           /* a byte pending at the shim: the alive probe passes B */
-        }
-        usleep(50000);
-        _test_dup_rst(b);
-        b = -1;
-        _test_dup_rst(a);
-        a = -1;
-        usleep(100000);
-        _test_hold_push(s, lenC, 0.75f);
-        c_got = _test_dup_take(c, 1500, lenC, 0.75f, &c_bad, &c_eof);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int promoted = _test_dup_count(trace, "promoted, client fd=");
-    char facts[512];
-    snprintf(facts, sizeof(facts), "hdrs=%d/%d/%d c_got=%zu (want %zu) c_bad=%ld (want 0) c_eof=%d (want 0) promoted_lines=%d (want 2: B, then C)",
-             ah, bh, ch, c_got, lenC, c_bad, c_eof, promoted);
-    int ok = ah && bh && ch && c_got == lenC && c_bad == 0 && !c_eof && promoted == 2;
-    if (a >= 0) close(a);
-    if (b >= 0) close(b);
-    if (c >= 0) close(c);
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
 /* DUP-C27 (96.2-03 RR2-WR-01): a request for a new title is not closed unanswered by its own
  * repeat. A client is attached and no audio flows (a pause, the gap after a kept seek or skip):
  * a connection that arrives is accepted in one pass and read in the next, so for 50 to 100 ms
  * it sits complete and unclassified in the slot. The player's repeat of the same request (57 ms
  * later) used to be accepted ONTO it and the occupant was closed with a FIN and no header: the
  * player that reads the first connection lost the title start (11 of 29 starts on the real
- * proxy). Twelve starts at different phases of the shim's loop, each a new target (X) and its
- * repeat (Y, 57 ms later); X must get its header every time and Y is its follower. */
+ * proxy). Twelve starts at different phases of the shim's loop, each a new target (X) and a
+ * second request for it (Y, 57 ms later); X must get its header every time (since D-B Y then
+ * takes X over: 24 superseded lines, the header of X was written before). */
 static void _test_dup_c27(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C27 with an attached client and no audio, a request for a new title is not closed unanswered by its own repeat 57 ms later: in twelve starts at different loop phases the first request always gets its header";
+    const char *name = "dup: DUP-C27 with an attached client and no audio, a request for a new title is not closed unanswered by its own second request 57 ms later: in twelve starts at different loop phases the first request always gets its header";
     char trace[32768];
     trace[0] = '\0';
     (void)s;   /* no audio is pushed: that is the point of the cell */
@@ -11074,10 +10329,10 @@ static void _test_dup_c27(pa_stream *s, int port, int *failures) {
     if (traced) {
         _test_trace_end(&tr, trace, sizeof(trace));
     }
-    int kept = _test_dup_count(trace, "client-dup: kept");
+    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
     char facts[384];
-    snprintf(facts, sizeof(facts), "a_hdr=%d starts=%d (want 12) first_request_lost=%d (want 0) kept_lines=%d (want 12)", ah, tried, lost, kept);
-    int ok = ah && tried == 12 && lost == 0 && kept == 12;
+    snprintf(facts, sizeof(facts), "a_hdr=%d starts=%d (want 12) first_request_lost=%d (want 0) superseded_lines=%d (want 24)", ah, tried, lost, superseded);
+    int ok = ah && tried == 12 && lost == 0 && superseded == 24;
     _test_hold_verdict(failures, ok, name, facts);
     _test_dup_end(port);
 }
@@ -11121,241 +10376,49 @@ static void _test_dup_c28(pa_stream *s, int port, int *failures) {
     _test_dup_end(port);
 }
 
-/* DUP-C29 (96.4-02, D-14; 96.2-REVIEW WR-01): a title request whose head arrives after its repeat has
- * connected is answered, not closed. X connects, the repeat Y connects 57 ms later, and only then do
- * the heads follow. The shim used to accept Y onto the slot and settle X closed (a FIN and no header),
- * because the occupant's head was not there yet and the hold of RR2-WR-01 only keeps a newcomer back
- * for an occupant whose head is complete. Four settings, six starts each (the review measured 12 to 20
- * lost of 24 per setting before the fix): X's head 1 ms or 20 ms after Y's connect, Y's head 1 ms after
- * X's, a client attached or not. X must get its header every time. */
-static void _test_dup_c29(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C29 a title request whose head arrives after its repeat connected is answered, not closed: in four settings of six starts (head 1 ms or 20 ms after the repeat's connect, client attached or not) the first request always gets its header";
-    static const struct { int attach; int x_after_ms; } sets[4] = {
-        { 1, 1 }, { 0, 1 }, { 1, 20 }, { 0, 20 },
-    };
-    char trace[65536];
-    trace[0] = '\0';
-    (void)s;   /* no audio is pushed: the question is only whether the request is answered */
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    int lost[4] = { 0, 0, 0, 0 };
-    int tried = 0, ahs = 1, y_ok = 0;
-    char reqx[600];
-    for (int k = 0; k < 4; k++) {
-        for (int i = 0; i < 6; i++) {
-            int ah = 1;
-            int prev = -1;
-            if (sets[k].attach) {
-                prev = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
-                if (!ah) {
-                    ahs = 0;
-                }
-            }
-            usleep((useconds_t)((i * 17) % 50) * 1000);   /* a different phase of the shim's 50 ms loop each time */
-            snprintf(reqx, sizeof(reqx), "GET /stream?uri=spotify:track:T&g=%d HTTP/1.0\r\n\r\n", 500 + k * 10 + i);
-            int x = _test_connect_from_rcv(port, "127.0.0.2", 0);
-            usleep(57000);
-            int y = _test_connect_from_rcv(port, "127.0.0.2", 0);
-            usleep((useconds_t)sets[k].x_after_ms * 1000);
-            int wx = (x >= 0 && write(x, reqx, strlen(reqx)) == (ssize_t)strlen(reqx));
-            usleep(1000);
-            if (y >= 0 && write(y, reqx, strlen(reqx)) != (ssize_t)strlen(reqx)) {
-                close(y);
-                y = -1;
-            }
-            tried++;
-            if (!wx || _test_read_header(x, 600) != 0) {
-                lost[k]++;
-            }
-            if (y >= 0 && _test_read_header(y, 600) == 0) {
-                y_ok++;   /* the repeat is kept as a follower: its header follows X's */
-            }
-            if (x >= 0) close(x);
-            if (y >= 0) close(y);
-            if (prev >= 0) close(prev);
-            _test_dup_end(port);   /* no client left for the next start */
-        }
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int kept = _test_dup_count(trace, "client-dup: kept");
-    int total_lost = lost[0] + lost[1] + lost[2] + lost[3];
-    char facts[512];
-    snprintf(facts, sizeof(facts), "a_hdr=%d starts=%d (want 24) first_request_lost=%d (want 0) per setting: head+1ms attached=%d, head+1ms no client=%d, head+20ms attached=%d, head+20ms no client=%d (want 0 each) kept_lines=%d repeat_hdr=%d",
-             ahs, tried, total_lost, lost[0], lost[1], lost[2], lost[3], kept, y_ok);
-    int ok = ahs && tried == 24 && total_lost == 0;
-    _test_hold_verdict(failures, ok, name, facts);
-}
-
-/* Milliseconds from *t0 until fd reads EOF (or a reset); -1 when that does not happen within max_ms of t0. */
-static long _test_c30_eof_ms(int fd, const struct timeval *t0, long max_ms) {
-    for (;;) {
-        if (_elapsed_ms(t0) >= max_ms) {
-            return -1;
-        }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        if (poll(&pfd, 1, 50) > 0) {
-            char b[64];
-            ssize_t n = read(fd, b, sizeof(b));
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                return _elapsed_ms(t0);
-            }
-        }
-    }
-}
-
-/* DUP-C30 (96.4-02, D-14; SC1 concurrency): one parking place, the next connection waits in the backlog,
- * everything is bounded. Three connections for one title (X, then Y 57 ms later, then Z 10 ms after Y), no
- * head yet: X holds the slot, Y is parked, Z is not accepted (it waits in the kernel listen backlog, neither
- * accepted nor closed). Then the three heads: X gets its header and the two repeats are kept as followers
- * (two client-dup: kept lines), nobody is closed without a header, and all three are answered within
- * HTTP_REQUEST_TIMEOUT_MS plus 500 ms; exactly one connection was ever parked. Second part, the bounds: three
- * connections that never send a head are dropped after HTTP_REQUEST_TIMEOUT_MS from their own accept (the
- * occupant and the parked connection after about 2 s, the third, accepted only when the parking place frees
- * up, after at most about 4 s) and not closed early by their newcomers. */
-static void _test_dup_c30(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C30 with the slot and the parking place taken, a third request for the same title waits and is answered: the two repeats are kept as followers, at most one connection is parked, and connections that never send a head are dropped after the request timeout, not earlier";
-    char trace[16384];
-    trace[0] = '\0';
-    (void)s;
-    _test_dup_start(port);
-    _test_trace_t tr;
-    int traced = (_test_trace_begin(&tr) == 0);
-    char req[600];
-    snprintf(req, sizeof(req), "GET /stream?uri=spotify:track:T&g=700 HTTP/1.0\r\n\r\n");
-    int x = _test_connect_from_rcv(port, "127.0.0.2", 0);
-    usleep(57000);
-    int y = _test_connect_from_rcv(port, "127.0.0.2", 0);
-    usleep(10000);
-    int z = _test_connect_from_rcv(port, "127.0.0.2", 0);
-    usleep(100000);   /* the shim has had its passes: X in the slot, Y parked, Z in the backlog */
-    int wrote = (x >= 0 && y >= 0 && z >= 0
-                 && write(x, req, strlen(req)) == (ssize_t)strlen(req)
-                 && write(y, req, strlen(req)) == (ssize_t)strlen(req)
-                 && write(z, req, strlen(req)) == (ssize_t)strlen(req));
-    struct timeval th;
-    gettimeofday(&th, NULL);
-    long x_ms = -1, y_ms = -1, z_ms = -1;
-    if (wrote) {
-        if (_test_read_header(x, 2500) == 0) x_ms = _elapsed_ms(&th);
-        if (_test_read_header(y, 2500) == 0) y_ms = _elapsed_ms(&th);
-        if (_test_read_header(z, 2500) == 0) z_ms = _elapsed_ms(&th);
-    }
-    if (traced) {
-        _test_trace_end(&tr, trace, sizeof(trace));
-    }
-    int parked = _test_dup_count(trace, "client-park: parked");
-    int kept = _test_dup_count(trace, "client-dup: kept");
-    if (x >= 0) close(x);
-    if (y >= 0) close(y);
-    if (z >= 0) close(z);
-    _test_dup_end(port);
-
-    /* the bounds: three connections that never send a head */
-    struct timeval t0;
-    gettimeofday(&t0, NULL);
-    int sx = _test_connect_from_rcv(port, "127.0.0.2", 0);
-    usleep(57000);
-    int sy = _test_connect_from_rcv(port, "127.0.0.2", 0);
-    usleep(10000);
-    int sz = _test_connect_from_rcv(port, "127.0.0.2", 0);
-    long sx_ms = (sx >= 0) ? _test_c30_eof_ms(sx, &t0, 2700) : -1;
-    long sy_ms = (sy >= 0) ? _test_c30_eof_ms(sy, &t0, 2700) : -1;
-    long sz_ms = (sz >= 0) ? _test_c30_eof_ms(sz, &t0, 4800) : -1;
-    if (sx >= 0) close(sx);
-    if (sy >= 0) close(sy);
-    if (sz >= 0) close(sz);
-
-    char facts[640];
-    snprintf(facts, sizeof(facts), "heads sent=%d x_hdr_ms=%ld y_hdr_ms=%ld z_hdr_ms=%ld (want each 0..2500) parked_lines=%d (want 1) kept_lines=%d (want 2); silent: x_eof_ms=%ld y_eof_ms=%ld (want 1500..2700 each) z_eof_ms=%ld (want 1500..4800)",
-             wrote, x_ms, y_ms, z_ms, parked, kept, sx_ms, sy_ms, sz_ms);
-    int ok = wrote && x_ms >= 0 && y_ms >= 0 && z_ms >= 0 && parked == 1 && kept == 2
-          && sx_ms >= 1500 && sy_ms >= 1500 && sz_ms >= 1500;
-    _test_hold_verdict(failures, ok, name, facts);
-    _test_dup_end(port);
-}
-
-/* DUP-C13: the window setting. */
-static void _test_dup_c13(pa_stream *s, int port, int *failures) {
-    (void)s;
-    (void)port;
-    const char *name = "dup: DUP-C13 the window setting: unset -> 3000 default, 500 -> 500 env, 0 -> 0 env, abc -> 3000 invalid, 99999 -> 3000 invalid";
-    static const struct { const char *env; long want; const char *src; } rows[] = {
-        { NULL, 3000, "default" }, { "", 3000, "default" }, { "500", 500, "env" },
-        { "0", 0, "env" }, { "abc", 3000, "invalid" }, { "99999", 3000, "invalid" },
-        { "10000", 10000, "env" }, { "-5", 3000, "invalid" }, { "500 ", 3000, "invalid" },
-    };
-    char facts[768];
-    facts[0] = '\0';
-    int ok = 1;
-    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        if (rows[i].env) {
-            setenv("SPOTON_FAKEPULSE_DUP_WINDOW_MS", rows[i].env, 1);
-        } else {
-            unsetenv("SPOTON_FAKEPULSE_DUP_WINDOW_MS");
-        }
-        const char *src = "";
-        long got = _dup_window_ms_src(&src);
-        int row_ok = (got == rows[i].want && strcmp(src, rows[i].src) == 0);
-        ok = ok && row_ok;
-        size_t used = strlen(facts);
-        snprintf(facts + used, sizeof(facts) - used, "%s['%s' want %ld/%s got %ld/%s]", used ? " " : "",
-                 rows[i].env ? rows[i].env : "(unset)", rows[i].want, rows[i].src, got, src);
-    }
-    unsetenv("SPOTON_FAKEPULSE_DUP_WINDOW_MS");
-    _test_hold_verdict(failures, ok, name, facts);
-}
-
-/* DUP-C17: the classification table, one row per verdict/reason pair. */
+/* DUP-C17: the classification table, one row per verdict/reason pair. The rule no longer looks at
+ * the peer, a loopback peer or the target of the attached client (D-B: newest wins; C3 and C5 pin
+ * that on the socket), so the three takeover rows vary method and target. */
 static void _test_dup_c17(pa_stream *s, int port, int *failures) {
     (void)s;
     (void)port;
     const char *name = "dup: DUP-C17 the classification table: every verdict/reason pair of _classify_stream_request from synthetic inputs";
-    const uint32_t P1 = 0x0200007fu, P2 = 0x0300007fu;   /* 127.0.0.2, 127.0.0.3 in network order */
     static const struct {
-        int parsed; const char *m; const char *t; int peer; int loop; int has; int cpeer; const char *cm; const char *ct;
-        long age; long win; int alive; int wv; const char *wr;
+        int parsed; int raw; const char *m; const char *t; int has; int lms_port; int wv; const char *wr;
     } rows[] = {
-        /* parsed method target peer loop has cpeer cm ct age win alive -> verdict reason */
-        { 0, "", "", 1, 0, 0, 0, "", "", 0, 3000, 0, DUP_ATTACH,   "unparsed" },
-        { 0, "", "", 1, 0, 1, 1, "GET", "/s", 10, 3000, 1, DUP_TAKEOVER, "unparsed" },
-        { 1, "HEAD", "/s", 1, 0, 1, 1, "GET", "/s", 10, 3000, 1, DUP_HEAD, "head" },
-        { 1, "HEAD", "/s", 1, 0, 0, 0, "", "", 0, 3000, 0, DUP_HEAD, "head" },
-        { 1, "GET", "/s", 1, 0, 0, 0, "", "", 0, 3000, 0, DUP_ATTACH, "no_client" },
-        { 1, "GET", "/s", 1, 1, 1, 1, "GET", "/s", 10, 3000, 1, DUP_TAKEOVER, "loopback" },
-        { 1, "GET", "/s", 2, 0, 1, 1, "GET", "/s", 10, 3000, 1, DUP_TAKEOVER, "other_peer" },
-        { 1, "GET", "/s", 0, 0, 1, 0, "GET", "/s", 10, 3000, 1, DUP_TAKEOVER, "other_peer" },
-        { 1, "GET", "/t", 1, 0, 1, 1, "GET", "/s", 10, 3000, 1, DUP_TAKEOVER, "other_target" },
-        { 1, "POST", "/s", 1, 0, 1, 1, "GET", "/s", 10, 3000, 1, DUP_TAKEOVER, "other_target" },
-        { 1, "GET", "/s", 1, 0, 1, 1, "GET", "/s", 10, 0, 1, DUP_TAKEOVER, "window_off" },
-        { 1, "GET", "/s", 1, 0, 1, 1, "GET", "/s", 3001, 3000, 1, DUP_TAKEOVER, "window" },
-        { 1, "GET", "/s", 1, 0, 1, 1, "GET", "/s", 3000, 3000, 1, DUP_DUP, "same_peer_same_target" },
-        { 1, "GET", "/s", 1, 0, 1, 1, "GET", "/s", 10, 3000, 0, DUP_TAKEOVER, "old_gone" },
-        { 1, "GET", "/s", 1, 0, 1, 1, "GET", "/s", 10, 3000, 1, DUP_DUP, "same_peer_same_target" },
+        /* parsed raw_stream method target has_client lms_port -> verdict reason */
+        { 0, 1, "", "", 0, 9000, DUP_ATTACH,   "unparsed" },
+        { 0, 1, "", "", 1, 9000, DUP_TAKEOVER, "unparsed" },
+        { 0, 0, "", "", 0, 9000, DUP_NOTFOUND, "unparsed" },   /* 96.4-15 WR-01 */
+        { 0, 0, "", "", 1, 9000, DUP_NOTFOUND, "unparsed" },
+        { 0, 0, "", "", 1, 0,    DUP_NOTFOUND, "unparsed" },
+        { 1, 1, "GET", "/jsonrpc.js", 0, 9000, DUP_REDIRECT, "not_stream" },
+        { 1, 1, "GET", "/jsonrpc.js", 1, 9000, DUP_REDIRECT, "not_stream" },
+        { 1, 1, "GET", "/streamx", 1, 9000, DUP_REDIRECT, "not_stream" },
+        { 1, 1, "HEAD", "/jsonrpc.js", 1, 9000, DUP_REDIRECT, "not_stream" },
+        { 1, 1, "GET", "/jsonrpc.js", 1, 0, DUP_NOTFOUND, "no_lms_port" },
+        { 1, 1, "GET", "http://x/y", 1, 9000, DUP_NOTFOUND, "bad_target" },
+        { 1, 1, "GET", "http://x/y", 1, 0, DUP_NOTFOUND, "bad_target" },
+        { 1, 1, "HEAD", "/stream?s", 1, 9000, DUP_HEAD, "head" },
+        { 1, 1, "HEAD", "/stream?s", 0, 0, DUP_HEAD, "head" },
+        { 1, 1, "GET", "/stream?s", 0, 9000, DUP_ATTACH, "no_client" },
+        { 1, 1, "GET", "/stream", 0, 0, DUP_ATTACH, "no_client" },
+        { 1, 1, "GET", "/stream?s", 1, 9000, DUP_TAKEOVER, "stream" },
+        { 1, 1, "GET", "/stream", 1, 0, DUP_TAKEOVER, "stream" },
+        { 1, 1, "POST", "/stream?s", 1, 9000, DUP_TAKEOVER, "stream" },
+        { 1, 1, "GET", "/stream?t", 1, 9000, DUP_TAKEOVER, "stream" },
     };
     char facts[1536];
     facts[0] = '\0';
     int ok = 1, bad = 0;
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        uint32_t peer = rows[i].peer == 0 ? 0 : (rows[i].peer == 1 ? P1 : P2);
-        uint32_t cpeer = rows[i].cpeer == 0 ? 0 : (rows[i].cpeer == 1 ? P1 : P2);
         const char *reason = "";
-        int v = _classify_stream_request(rows[i].parsed, rows[i].m, rows[i].t, peer, rows[i].loop, rows[i].has,
-                                         cpeer, rows[i].cm, rows[i].ct, rows[i].age, rows[i].win, rows[i].alive, &reason);
-        int row_ok = (v == rows[i].wv && strcmp(reason, rows[i].wr) == 0);
-        if (!row_ok) {
+        int v = _classify_stream_request(rows[i].parsed, rows[i].raw, rows[i].m, rows[i].t, rows[i].has, rows[i].lms_port, &reason);
+        if (v != rows[i].wv || strcmp(reason, rows[i].wr) != 0) {
             ok = 0;
-            size_t used = strlen(facts);
-            if (used < sizeof(facts) - 160) {
-                snprintf(facts + used, sizeof(facts) - used, "row %zu want %s/%s got %s/%s; ", i + 1,
-                         _dup_verdict_name(rows[i].wv), rows[i].wr, _dup_verdict_name(v), reason);
-            }
             bad++;
+            size_t used = strlen(facts);
+            snprintf(facts + used, sizeof(facts) - used, "row %zu: want %d/%s got %d/%s; ", i, rows[i].wv, rows[i].wr, v, reason);
         }
     }
     size_t used = strlen(facts);
@@ -11363,9 +10426,12 @@ static void _test_dup_c17(pa_stream *s, int port, int *failures) {
     _test_hold_verdict(failures, ok, name, facts);
 }
 
-/* DUP-C18: request line bounds, parse and takeover. */
+/* DUP-C18: request line bounds, parse and the answer to a line that does not parse. 96.4-15 (WR-01): a line
+ * that does not parse but still reads as a request for /stream (a long query, a stray byte, no HTTP
+ * version) is a takeover as before; any other line that does not parse (a long image URL, a stray byte
+ * in an LMS URL, an empty or lower-case method) gets a 404 and leaves the running stream alone. */
 static void _test_dup_c18(pa_stream *s, int port, int *failures) {
-    const char *name = "dup: DUP-C18 request line bounds: a 256-char target, a missing space, a control byte and an empty method each read as unparsed and are a takeover";
+    const char *name = "dup: DUP-C18 request line bounds: an unparsable line that still reads as /stream is a takeover, any other unparsable line gets a 404 and the stream client keeps its connection";
     char trace[16384];
     trace[0] = '\0';
     char long_t[300];
@@ -11376,10 +10442,15 @@ static void _test_dup_c18(pa_stream *s, int port, int *failures) {
     ok_t[0] = '/';
     memset(ok_t + 1, 'a', 254);
     ok_t[255] = '\0';                         /* 255 chars: the longest that parses */
-    char req_long[400], req_ok[400];
+    char long_q[400];
+    snprintf(long_q, sizeof(long_q), "/stream?uri=spotify:track:%s", long_t + 1);    /* a stream URL that is too long to parse */
+    char req_long[400], req_ok[400], req_long_stream[500], req_long_img[400];
     snprintf(req_long, sizeof(req_long), "GET %s HTTP/1.0\r\n\r\n", long_t);
     snprintf(req_ok, sizeof(req_ok), "GET %s HTTP/1.0\r\n\r\n", ok_t);
-    const char *bad_req[4] = { req_long, "GET /stream\r\n\r\n", "GET /a\x01" "b HTTP/1.0\r\n\r\n", " /stream HTTP/1.0\r\n\r\n" };
+    snprintf(req_long_stream, sizeof(req_long_stream), "GET %s HTTP/1.0\r\n\r\n", long_q);
+    snprintf(req_long_img, sizeof(req_long_img), "GET /imageproxy%s HTTP/1.1\r\n\r\n", long_t);
+    const char *take_req[3] = { req_long_stream, "GET /stream\r\n\r\n", "GET /stream?x\x01y HTTP/1.0\r\n\r\n" };
+    const char *nf_req[4]   = { req_long_img, "GET /a\x01" "b HTTP/1.0\r\n\r\n", " /stream HTTP/1.0\r\n\r\n", "get /jsonrpc.js HTTP/1.1\r\n\r\n" };
     /* the pure parse */
     pending_conn_t pc;
     char m[16], t[256];
@@ -11398,16 +10469,31 @@ static void _test_dup_c18(pa_stream *s, int port, int *failures) {
         snprintf(pc.buf, sizeof(pc.buf), "%s", unparsed_shapes[i]);
         unparsed_ok = unparsed_ok && !_pending_request_line(&pc, m, sizeof(m), t, sizeof(t));
     }
-    /* the socket level: each malformed request from the client's own peer is a takeover */
+    /* the loose read: which lines still read as a request for /stream */
+    static const struct { const char *b; int want; } raw_rows[] = {
+        { "GET /stream HTTP/1.0\r\n", 1 }, { "GET /stream?x HTTP/1.0\r\n", 1 }, { "POST /stream?x HTTP/1.0\r\n", 1 },
+        { "GET /stream\r\n", 1 }, { "GET /stream", 1 }, { "GET /streamx HTTP/1.0\r\n", 0 }, { "GET /jsonrpc.js HTTP/1.1\r\n", 0 },
+        { " /stream HTTP/1.0\r\n", 0 }, { "get /stream HTTP/1.0\r\n", 0 }, { "\r\nGET /stream HTTP/1.0\r\n", 0 },
+        { "GET http://h/stream HTTP/1.0\r\n", 0 }, { "", 0 },
+    };
+    int raw_ok = 1;
+    for (size_t i = 0; i < sizeof(raw_rows) / sizeof(raw_rows[0]); i++) {
+        memset(&pc, 0, sizeof(pc));
+        snprintf(pc.buf, sizeof(pc.buf), "%s", raw_rows[i].b);
+        if (_pending_raw_is_stream(&pc) != raw_rows[i].want) {
+            raw_ok = 0;
+        }
+    }
+    /* the socket level: each such request from the client's own peer */
     _test_dup_start(port);
     _test_trace_t tr;
     int traced = (_test_trace_begin(&tr) == 0);
-    int takeovers = 0, served = 0;
-    for (int i = 0; i < 4; i++) {
+    int takeovers = 0, served = 0, kept = 0, nf404 = 0;
+    for (int i = 0; i < 3; i++) {
         int ah = 0, bh = 0;
         int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
         usleep(40000);
-        int b = ah ? _test_dup_send(port, "127.0.0.2", bad_req[i], 1, &bh) : -1;
+        int b = ah ? _test_dup_send(port, "127.0.0.2", take_req[i], 1, &bh) : -1;
         if (a >= 0 && b >= 0 && bh && _test_saw_eof(a, 300)) {
             takeovers++;
         }
@@ -11415,50 +10501,570 @@ static void _test_dup_c18(pa_stream *s, int port, int *failures) {
         if (a >= 0) close(a);
         if (b >= 0) close(b);
         _test_dup_end(port);
+        _test_dup_start(port);
+    }
+    for (int i = 0; i < 4; i++) {
+        int ah = 0;
+        int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
+        usleep(40000);
+        int b = ah ? _test_dup_send(port, "127.0.0.2", nf_req[i], 0, NULL) : -1;
+        char head[512];
+        head[0] = '\0';
+        if (b >= 0) {
+            (void)_test_dup_read_head(b, 1500, head, sizeof(head));
+        }
+        if (strncmp(head, "HTTP/1.1 404 Not Found\r\n", 24) == 0) {
+            nf404++;
+        }
+        if (a >= 0 && ah && !_test_saw_eof(a, 300)) {
+            kept++;
+        }
+        if (a >= 0) close(a);
+        if (b >= 0) close(b);
+        _test_dup_end(port);
+        _test_dup_start(port);
     }
     if (traced) {
         _test_trace_end(&tr, trace, sizeof(trace));
     }
     int unp_lines = _test_dup_count(trace, "verdict=takeover reason=unparsed");
-    char facts[512];
-    snprintf(facts, sizeof(facts), "parses_ok=%d (want 1) unparsed_ok=%d (want 1) takeovers=%d (want 4) headers=%d (want 4) unparsed_lines=%d (want 4)",
-             parse_ok, unparsed_ok, takeovers, served, unp_lines);
-    int ok = parse_ok && unparsed_ok && takeovers == 4 && served == 4 && unp_lines == 4;
+    int nf_lines = _test_dup_count(trace, "verdict=notfound reason=unparsed");
+    char facts[640];
+    snprintf(facts, sizeof(facts), "parses_ok=%d (want 1) unparsed_ok=%d (want 1) raw_ok=%d (want 1) takeovers=%d (want 3) headers=%d (want 3) takeover_lines=%d (want 3) answers_404=%d (want 4) stream_client_kept=%d (want 4) notfound_lines=%d (want at least 1; one line per window)",
+             parse_ok, unparsed_ok, raw_ok, takeovers, served, unp_lines, nf404, kept, nf_lines);
+    int ok = parse_ok && unparsed_ok && raw_ok && takeovers == 3 && served == 3 && unp_lines == 3 && nf404 == 4 && kept == 4 && nf_lines >= 1;
     _test_hold_verdict(failures, ok, name, facts);
     (void)s;
+}
+
+/* DUP-C31: the WiiM sequence of GH #245 (D-A). */
+static void _test_dup_c31(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C31 the WiiM sequence (GET /jsonrpc.js 140 ms after the /stream GET, then once a second) gets a 307 to the LMS address and never ends the running stream: the stream client keeps every byte without EOF (D-A)";
+    const size_t lenC = _TEST_DUP_LEN;
+    char trace[16384];
+    trace[0] = '\0';
+    _test_dup_start(port);
+    g_req_log_window_ms = 60000;   /* 96.4-15 (IN-05): the real window, the four polls write one line */
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int ah = 0;
+    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
+    if (a >= 0 && ah) {
+        _test_hold_push(s, lenC, 0.75f);
+    }
+    int polls_ok = 0, polls = 0;
+    for (int i = 0; i < 4 && a >= 0 && ah; i++) {
+        usleep(i == 0 ? 140000 : 1000000);
+        char req[160];
+        snprintf(req, sizeof(req), "GET /jsonrpc.js HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", port);
+        int p = _test_dup_send(port, "127.0.0.2", req, 0, NULL);
+        polls++;
+        if (p < 0) {
+            continue;
+        }
+        char head[1024];
+        (void)_test_dup_read_head(p, 1500, head, sizeof(head));
+        int is307 = (strncmp(head, "HTTP/1.1 307 Temporary Redirect\r\n", 33) == 0);
+        int loc1 = (_test_dup_count(head, "Location: ") == 1)
+                && (strstr(head, "\r\nLocation: http://127.0.0.1:9000/jsonrpc.js\r\n") != NULL);
+        int cl0 = (strstr(head, "\r\nContent-Length: 0\r\n") != NULL);
+        int eof = _test_saw_eof(p, 500);
+        if (is307 && loc1 && cl0 && eof) {
+            polls_ok++;
+        }
+        close(p);
+    }
+    size_t a_got = 0;
+    long a_bad = -1;
+    int a_eof = 0;
+    if (a >= 0 && ah) {
+        _test_hold_push(s, lenC, 0.75f);
+        a_got = _test_dup_take(a, 1500, 2 * lenC, 0.75f, &a_bad, &a_eof);
+    }
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int redirects = _test_dup_count(trace, "target=/jsonrpc.js peer=127.0.0.2 verdict=redirect reason=not_stream");
+    int requests = _test_dup_count(trace, "client-request: method=GET target=/jsonrpc.js ");
+    int superseded = _test_dup_count(trace, "client-close: superseded");
+    char facts[640];
+    snprintf(facts, sizeof(facts), "a_hdr=%d polls=%d polls_307_location_len0_eof=%d (want 4) a_got=%zu (want %zu) a_bad=%ld (want 0) a_eof=%d (want 0) request_lines=%d (want 1: one line per target and window) redirect_lines=%d (want 1) superseded_lines=%d (want 0)",
+             ah, polls, polls_ok, a_got, 2 * lenC, a_bad, a_eof, requests, redirects, superseded);
+    int ok = ah && polls == 4 && polls_ok == 4 && a_got == 2 * lenC && a_bad == 0 && !a_eof
+          && requests == 1 && redirects == 1 && superseded == 0;
+    if (a >= 0) close(a);
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+}
+
+/* Keeps audio flowing for ms milliseconds (small pushes, 5 ms apart): with a client attached and the
+ * ring non-empty the shim's loop stays in its poll and reacts at once, like a real stream. */
+static void _test_dup_pump(pa_stream *s, int ms) {
+    for (int t = 0; t < ms; t += 5) {
+        _test_hold_push(s, 2048, 0.75f);
+        usleep(5000);
+    }
+}
+
+/* DUP-C32 (D-A): a non-stream request that arrives while a title request is still incomplete in the
+ * slot is answered in place and does not close the title request. The occupant X connected and its
+ * head is on its way (the player sends it 0-100 ms after the connect); J (a WiiM poll) connects 30 ms
+ * later with its complete head. The newcomer used to settle X closed (a FIN and no header): the poll
+ * cost the player its title. Audio flows while it happens (the loop is then in its poll and accepts at
+ * once; with a silent ring it sits in its 50 ms ring wait and X's head is already there). Six starts at
+ * different phases of the shim's loop. */
+static void _test_dup_c32(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C32 a jsonrpc request that arrives while a title request is still incomplete in the slot is answered with a 307 and does not close the title request: in six starts at different loop phases the poll gets the 307, the title request its header and bytes, and the old client EOF";
+    const size_t lenC = _TEST_DUP_LEN;
+    char trace[32768];
+    trace[0] = '\0';
+    _test_dup_start(port);
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int ah = 0;
+    int prev = _test_dup_get(port, "127.0.0.3", _TEST_DUP_TARGET, &ah);
+    int j_ok = 0, x_hdr = 0, x_bytes = 0, prev_eof = 0, tried = 0;
+    char reqx[600];
+    for (int i = 0; ah && i < 6; i++) {
+        _test_dup_pump(s, 40 + (i * 13) % 50);   /* audio flows; a different phase of the shim's loop each time */
+        snprintf(reqx, sizeof(reqx), "GET /stream?uri=spotify:track:T&g=%d HTTP/1.0\r\n\r\n", 700 + i);
+        int x = _test_connect_from_rcv(port, "127.0.0.2", 0);   /* the title request: connected, no head yet */
+        _test_dup_pump(s, 30);
+        int jfd = _test_dup_send(port, "127.0.0.2", "GET /jsonrpc.js HTTP/1.1\r\n\r\n", 0, NULL);
+        _test_dup_pump(s, 20);
+        if (x < 0 || jfd < 0 || write(x, reqx, strlen(reqx)) != (ssize_t)strlen(reqx)) {
+            if (x >= 0) close(x);
+            if (jfd >= 0) close(jfd);
+            break;
+        }
+        tried++;
+        char head[512];
+        (void)_test_dup_read_head(jfd, 1500, head, sizeof(head));
+        int is307 = (strncmp(head, "HTTP/1.1 307 Temporary Redirect\r\n", 33) == 0)
+                 && (strstr(head, "\r\nLocation: http://127.0.0.1:9000/jsonrpc.js\r\n") != NULL);
+        int jeof = _test_saw_eof(jfd, 300);
+        if (is307 && jeof) {
+            j_ok++;
+        }
+        close(jfd);
+        int xh = (_test_read_header(x, 1500) == 0);
+        if (xh) {
+            x_hdr++;
+            long bad = -1;
+            int eof = 0;
+            _test_hold_push(s, lenC, 0.75f);
+            size_t got = _test_dup_take(x, 800, lenC, 0.75f, &bad, &eof);
+            if (got == lenC && bad == 0 && !eof) {
+                x_bytes++;
+            }
+        }
+        if (prev >= 0) {
+            if (_test_saw_eof(prev, 300)) {
+                prev_eof++;
+            }
+            close(prev);
+        }
+        prev = x;
+        usleep(150000);
+    }
+    if (prev >= 0) close(prev);
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
+    int redirects = _test_dup_count(trace, "verdict=redirect reason=not_stream");
+    char facts[512];
+    snprintf(facts, sizeof(facts), "a_hdr=%d starts=%d (want 6) poll_307_eof=%d (want 6) title_header=%d (want 6) title_bytes=%d (want 6) old_client_eof=%d (want 6) superseded_lines=%d (want 6) redirect_lines=%d (want 6)",
+             ah, tried, j_ok, x_hdr, x_bytes, prev_eof, superseded, redirects);
+    int ok = ah && tried == 6 && j_ok == 6 && x_hdr == 6 && x_bytes == 6 && prev_eof == 6 && superseded == 6 && redirects == 6;
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+}
+
+/* DUP-C36 (96.4-15 WR-02): both heads late at once. The title request X connects first and sends its
+ * head 70 ms later; the poll J connects 10 ms after X and sends its head at 40 ms. J is accepted next to
+ * an occupant whose head is not there and has no head itself yet, so it is not known whether it is a poll or
+ * a title request: the occupant used to be closed for it (a FIN and no header, the silent start). Six
+ * starts at different phases of the loop, audio flowing. */
+static void _test_dup_c36(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C36 a poll whose head comes late does not close a title request whose head is later still: in six starts the poll gets the 307, the title request its header and bytes, and the old client EOF";
+    const size_t lenC = _TEST_DUP_LEN;
+    char trace[32768];
+    trace[0] = '\0';
+    _test_dup_start(port);
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int ah = 0;
+    int prev = _test_dup_get(port, "127.0.0.3", _TEST_DUP_TARGET, &ah);
+    int j_ok = 0, x_hdr = 0, x_bytes = 0, prev_eof = 0, tried = 0;
+    char reqx[600];
+    for (int i = 0; ah && i < 6; i++) {
+        _test_dup_pump(s, 40 + (i * 13) % 50);
+        snprintf(reqx, sizeof(reqx), "GET /stream?uri=spotify:track:T&g=%d HTTP/1.0\r\n\r\n", 800 + i);
+        int x = _test_connect_from_rcv(port, "127.0.0.2", 0);   /* t=0: the title request connects, no head */
+        _test_dup_pump(s, 10);
+        int jfd = _test_connect_from_rcv(port, "127.0.0.2", 0); /* t=10: the poll connects, no head either */
+        _test_dup_pump(s, 30);
+        const char *jreq = "GET /jsonrpc.js HTTP/1.1\r\n\r\n";
+        int jw = (jfd >= 0) && (write(jfd, jreq, strlen(jreq)) == (ssize_t)strlen(jreq));   /* t=40: the poll's head */
+        _test_dup_pump(s, 30);
+        if (x < 0 || !jw || write(x, reqx, strlen(reqx)) != (ssize_t)strlen(reqx)) {          /* t=70: the title request's head */
+            if (x >= 0) close(x);
+            if (jfd >= 0) close(jfd);
+            break;
+        }
+        tried++;
+        char head[512];
+        (void)_test_dup_read_head(jfd, 1500, head, sizeof(head));
+        int is307 = (strncmp(head, "HTTP/1.1 307 Temporary Redirect\r\n", 33) == 0)
+                 && (strstr(head, "\r\nLocation: http://127.0.0.1:9000/jsonrpc.js\r\n") != NULL);
+        int jeof = _test_saw_eof(jfd, 300);
+        if (is307 && jeof) {
+            j_ok++;
+        }
+        close(jfd);
+        int xh = (_test_read_header(x, 1500) == 0);
+        if (xh) {
+            x_hdr++;
+            long bad = -1;
+            int eof = 0;
+            _test_hold_push(s, lenC, 0.75f);
+            size_t got = _test_dup_take(x, 800, lenC, 0.75f, &bad, &eof);
+            if (got == lenC && bad == 0 && !eof) {
+                x_bytes++;
+            }
+        }
+        if (prev >= 0) {
+            if (_test_saw_eof(prev, 300)) {
+                prev_eof++;
+            }
+            close(prev);
+        }
+        prev = x;
+        usleep(150000);
+    }
+    if (prev >= 0) close(prev);
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
+    int redirects = _test_dup_count(trace, "verdict=redirect reason=not_stream");
+    char facts[512];
+    snprintf(facts, sizeof(facts), "a_hdr=%d starts=%d (want 6) poll_307_eof=%d (want 6) title_header=%d (want 6) title_bytes=%d (want 6) old_client_eof=%d (want 6) superseded_lines=%d (want 6) redirect_lines=%d (want 6)",
+             ah, tried, j_ok, x_hdr, x_bytes, prev_eof, superseded, redirects);
+    int ok = ah && tried == 6 && j_ok == 6 && x_hdr == 6 && x_bytes == 6 && prev_eof == 6 && superseded == 6 && redirects == 6;
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+}
+
+/* DUP-C37 (96.4-15 IN-05): the trace line of a 307 or a 404 is written once per target and window.
+ * Window 300 ms; six polls: /jsonrpc.js and /jsonrpc.js 120 ms apart, the same target from a second peer
+ * (RR1-IN-02: its own first line), then /cover.jpg, /jsonrpc.js and /jsonrpc.js. Lines: the first
+ * /jsonrpc.js of the first peer, the first of the second peer, the first /cover.jpg and the /jsonrpc.js of
+ * the first peer after the window with repeats=1 (the second poll). Every poll still gets its 307. */
+static void _test_dup_c37(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C37 the trace line of a redirect is written once per target and window: the first poll of a target is always written, the next one after the window carries repeats=<n>, every poll still gets its 307; a second peer polling the same target has its own first line";
+    char trace[16384];
+    trace[0] = '\0';
+    _test_dup_start(port);
+    g_req_log_window_ms = 300;
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int ah = 0;
+    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
+    static const char *const tg[6] = { "/jsonrpc.js", "/jsonrpc.js", "/jsonrpc.js", "/cover.jpg", "/jsonrpc.js", "/jsonrpc.js" };
+    int polls_ok = 0;
+    for (int i = 0; i < 6 && a >= 0 && ah; i++) {
+        if (i > 0) {
+            usleep(i == 3 ? 0 : 120000);
+        }
+        char req[160];
+        snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\n\r\n", tg[i]);
+        /* RR1-IN-02: poll 2 (index 2) comes from a second peer; its first request of the target is a line of its own */
+        int p = _test_dup_send(port, i == 2 ? "127.0.0.4" : "127.0.0.2", req, 0, NULL);
+        if (p < 0) {
+            continue;
+        }
+        char head[512];
+        (void)_test_dup_read_head(p, 1500, head, sizeof(head));
+        if (strncmp(head, "HTTP/1.1 307 Temporary Redirect\r\n", 33) == 0) {
+            polls_ok++;
+        }
+        close(p);
+    }
+    int a_eof = (a >= 0 && ah) ? _test_saw_eof(a, 300) : 1;
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int lines = _test_dup_count(trace, "verdict=redirect reason=not_stream");
+    int json_lines = _test_dup_count(trace, "target=/jsonrpc.js peer=127.0.0.2 verdict=redirect");
+    int peer2_lines = _test_dup_count(trace, "target=/jsonrpc.js peer=127.0.0.4 verdict=redirect");
+    int cover_lines = _test_dup_count(trace, "target=/cover.jpg peer=127.0.0.2 verdict=redirect");
+    int rep1 = _test_dup_count(trace, " old_alive=1 repeats=1\n");
+    int rep_any = _test_dup_count(trace, " repeats=");
+    char facts[640];
+    snprintf(facts, sizeof(facts), "a_hdr=%d polls_307=%d (want 6) a_eof=%d (want 0) redirect_lines=%d (want 4) jsonrpc_lines_peer1=%d (want 2) jsonrpc_lines_peer2=%d (want 1: its own first line) cover_lines=%d (want 1) lines_with_repeats=%d (want 1) lines_with_repeats_1=%d (want 1)",
+             ah, polls_ok, a_eof, lines, json_lines, peer2_lines, cover_lines, rep_any, rep1);
+    int ok = ah && polls_ok == 6 && !a_eof && lines == 4 && json_lines == 2 && peer2_lines == 1 && cover_lines == 1 && rep_any == 1 && rep1 == 1;
+    if (a >= 0) close(a);
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+    (void)s;
+}
+
+/* DUP-C38 (96.4-15 RR1-WR-01): three connections in flight at a title start, no client attached. U is
+ * connected and silent (the slot), J connects 30 ms later and sends its head 30 ms after that (it waits
+ * in the holder until then), and directly after J's head K connects and sends its head. K is the request
+ * that was sent last: newest wins, it keeps the stream. The holder is read before a newcomer is
+ * classified; before, J was promoted one pass later and took the stream from K (K got the header and an
+ * EOF about 50 ms later). Five starts. What must hold is K's connection, whichever way J was decided: when a
+ * loop tick happens to read J's head before K connects, J attaches first and K takes over from it, which is
+ * newest wins too; so J's header and the number of takeover lines are reported, not required. */
+static void _test_dup_c38_run(pa_stream *s, int port, int *failures, int k_first, const char *name) {
+    const size_t lenC = _TEST_DUP_LEN;
+    char trace[32768];
+    trace[0] = '\0';
+    _test_dup_start(port);
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int tried = 0, k_hdr = 0, k_bytes = 0, k_alive = 0, j_nohdr = 0;
+    for (int i = 0; i < 5; i++) {
+        char rj[120], rk[120];
+        snprintf(rj, sizeof(rj), "GET /stream?uri=spotify:track:T&who=J&g=%d HTTP/1.0\r\n\r\n", 900 + i);
+        snprintf(rk, sizeof(rk), "GET /stream?uri=spotify:track:T&who=K&g=%d HTTP/1.0\r\n\r\n", 900 + i);
+        int u = _test_connect_from_rcv(port, "127.0.0.2", 0);   /* the slot: connected, silent */
+        usleep(30000);
+        int j = _test_connect_from_rcv(port, "127.0.0.2", 0);   /* the holder: connected, no head yet */
+        usleep(30000);
+        int k = -1, jw, kw;
+        if (k_first) {
+            /* RR2-WR-01: K connects first, J's head arrives 1 ms later (inside the newcomer's head wait), K's head 1 ms after that */
+            k = _test_connect_from_rcv(port, "127.0.0.2", 0);
+            usleep(1000);
+            jw = (j >= 0) && (write(j, rj, strlen(rj)) == (ssize_t)strlen(rj));
+            usleep(1000);
+            kw = (k >= 0) && (write(k, rk, strlen(rk)) == (ssize_t)strlen(rk));
+        } else {
+            jw = (j >= 0) && (write(j, rj, strlen(rj)) == (ssize_t)strlen(rj));
+            k = _test_connect_from_rcv(port, "127.0.0.2", 0);   /* directly after J's head */
+            kw = (k >= 0) && (write(k, rk, strlen(rk)) == (ssize_t)strlen(rk));
+        }
+        if (u < 0 || !jw || !kw) {
+            if (u >= 0) close(u);
+            if (j >= 0) close(j);
+            if (k >= 0) close(k);
+            break;
+        }
+        tried++;
+        int kh = (_test_read_header(k, 1500) == 0);
+        if (kh) {
+            k_hdr++;
+            long bad = -1;
+            int eof = 0;
+            _test_hold_push(s, lenC, 0.75f);
+            size_t got = _test_dup_take(k, 800, lenC, 0.75f, &bad, &eof);
+            if (got == lenC && bad == 0 && !eof) {
+                k_bytes++;
+                if (!_test_saw_eof(k, 400)) {    /* the old takeover of J closed K about 50 ms after its header */
+                    k_alive++;
+                }
+            }
+        }
+        if (_test_read_header(j, 300) != 0) {
+            j_nohdr++;
+        }
+        close(u);
+        close(j);
+        close(k);
+        _test_dup_pump(s, 100);   /* the dead client is noticed on a write, the next start has no client */
+        _test_dup_end(port);
+        _test_dup_start(port);
+    }
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int takeovers = _test_dup_count(trace, "verdict=takeover");
+    char facts[512];
+    snprintf(facts, sizeof(facts), "starts=%d (want 5) newest_header=%d (want 5) newest_bytes=%d (want 5) newest_still_connected=%d (want 5) older_without_header=%d (usually 5) takeover_lines=%d (usually 0)",
+             tried, k_hdr, k_bytes, k_alive, j_nohdr, takeovers);
+    int ok = tried == 5 && k_hdr == 5 && k_bytes == 5 && k_alive == 5;
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+}
+
+static void _test_dup_c38(pa_stream *s, int port, int *failures) {
+    _test_dup_c38_run(s, port, failures, 0,
+        "dup: DUP-C38 three connections in flight at a title start: the newest stream request keeps the stream although an older one waits in the holder: in five starts the last request gets its header, its bytes and no EOF");
+}
+
+/* DUP-C39 (96.4-15 RR2-WR-01): the same with the newest connection first: K connects, J's head arrives 1 ms
+ * later and K's head 1 ms after that, so J's head reaches the holder while the shim waits for K's head. The
+ * holder is read again after that wait; before, K attached and J took the stream from it one pass later. */
+static void _test_dup_c39(pa_stream *s, int port, int *failures) {
+    _test_dup_c38_run(s, port, failures, 1,
+        "dup: DUP-C39 the older request's head arrives while the newest connection waits for its own head: the newest stream request keeps the stream: in five starts the last request gets its header, its bytes and no EOF");
+}
+
+/* DUP-C33 (D-A): a non-stream request while the stream client's write is stalled. The client reads
+ * through a minimal receive buffer, so the shim sits in its write helper; the poll is answered there
+ * and the write goes on where it was: no gap, no EOF, nobody superseded. */
+static void _test_dup_c33(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C33 a non-stream request that arrives while the client's write is stalled is answered with a 307 and the write goes on: the stream client gets every byte with no gap and no EOF, no client is superseded";
+    char trace[16384];
+    trace[0] = '\0';
+    _test_wr_reset();
+    _test_dup_start(port);
+    int stalled = 0;
+    long long popped0 = 0, popped_stall = 0;
+    pthread_mutex_lock(&g_ring.lock);
+    popped0 = (long long)g_ring.total_popped;
+    pthread_mutex_unlock(&g_ring.lock);
+    int a = _test_dup_stall(s, port, "127.0.0.2", _TEST_DUP_TARGET, &stalled);
+    pthread_mutex_lock(&g_ring.lock);
+    popped_stall = (long long)g_ring.total_popped;
+    pthread_mutex_unlock(&g_ring.lock);
+    size_t want = (size_t)(popped_stall - popped0);
+    int is307 = 0, j_eof = 0;
+    long a_bad = -1;
+    int a_eof = 0;
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    if (a >= 0 && stalled) {
+        int jfd = _test_dup_send(port, "127.0.0.2", "GET /jsonrpc.js HTTP/1.1\r\n\r\n", 0, NULL);
+        if (jfd >= 0) {
+            char head[512];
+            (void)_test_dup_read_head(jfd, 1500, head, sizeof(head));
+            is307 = (strncmp(head, "HTTP/1.1 307 Temporary Redirect\r\n", 33) == 0);
+            j_eof = _test_saw_eof(jfd, 500);
+            close(jfd);
+        }
+        a_bad = _test_wr_read_ramp(a, 0, want / 4, 6000);
+        a_eof = _test_saw_eof(a, 200);
+    }
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int redirects = _test_dup_count(trace, "verdict=redirect reason=not_stream");
+    int superseded = _test_dup_count(trace, "client-close: superseded by new connection (takeover)");
+    char facts[512];
+    snprintf(facts, sizeof(facts), "attached=%d stalled=%d want_bytes=%zu poll_307=%d poll_eof=%d (want 1) a_ramp_bad=%ld (want 0, -1 = cut) a_eof=%d (want 0) redirect_lines=%d (want 1) superseded_lines=%d (want 0)",
+             a >= 0, stalled, want, is307, j_eof, a_bad, a_eof, redirects, superseded);
+    int ok = a >= 0 && stalled && want >= 4 && is307 && j_eof && a_bad == 0 && !a_eof && redirects == 1 && superseded == 0;
+    if (a >= 0) close(a);
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_wr_reset();
+    _test_dup_end(port);
+}
+
+/* DUP-C34 (D-A): the 404 answers. Without a known LMS port a non-stream request gets a 404 (never a
+ * takeover); with a port, an absolute-form target (not origin-form) gets one too. The running client
+ * keeps every byte. */
+static void _test_dup_c34(pa_stream *s, int port, int *failures) {
+    const char *name = "dup: DUP-C34 without an LMS port a non-stream request gets a 404 and with a port an absolute-form target gets a 404: the running client keeps every byte without EOF (reasons no_lms_port and bad_target)";
+    const size_t lenC = _TEST_DUP_LEN;
+    char trace[16384];
+    trace[0] = '\0';
+    _test_dup_start(port);
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    int ah = 0;
+    int a = _test_dup_get(port, "127.0.0.2", _TEST_DUP_TARGET, &ah);
+    int nf1 = 0, nf2 = 0;
+    if (a >= 0 && ah) {
+        _test_hold_push(s, lenC, 0.75f);
+        char head[512];
+        g_lms_redirect_port = 0;
+        int j1 = _test_dup_send(port, "127.0.0.2", "GET /jsonrpc.js HTTP/1.1\r\n\r\n", 0, NULL);
+        if (j1 >= 0) {
+            (void)_test_dup_read_head(j1, 1500, head, sizeof(head));
+            nf1 = (strncmp(head, "HTTP/1.1 404 Not Found\r\n", 24) == 0) && _test_saw_eof(j1, 500);
+            close(j1);
+        }
+        g_lms_redirect_port = 9000;
+        int j2 = _test_dup_send(port, "127.0.0.2", "GET http://x/y HTTP/1.1\r\n\r\n", 0, NULL);
+        if (j2 >= 0) {
+            (void)_test_dup_read_head(j2, 1500, head, sizeof(head));
+            nf2 = (strncmp(head, "HTTP/1.1 404 Not Found\r\n", 24) == 0) && (strstr(head, "Location:") == NULL) && _test_saw_eof(j2, 500);
+            close(j2);
+        }
+        _test_hold_push(s, lenC, 0.75f);
+    }
+    size_t a_got = 0;
+    long a_bad = -1;
+    int a_eof = 0;
+    if (a >= 0 && ah) {
+        a_got = _test_dup_take(a, 1500, 2 * lenC, 0.75f, &a_bad, &a_eof);
+    }
+    if (traced) {
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    int l1 = _test_dup_count(trace, "target=/jsonrpc.js peer=127.0.0.2 verdict=notfound reason=no_lms_port");
+    int l2 = _test_dup_count(trace, "target=http://x/y peer=127.0.0.2 verdict=notfound reason=bad_target");
+    int superseded = _test_dup_count(trace, "client-close: superseded");
+    char facts[512];
+    snprintf(facts, sizeof(facts), "a_hdr=%d no_port_404=%d (want 1) absolute_form_404=%d (want 1) a_got=%zu (want %zu) a_bad=%ld (want 0) a_eof=%d (want 0) no_lms_port_lines=%d (want 1) bad_target_lines=%d (want 1) superseded_lines=%d (want 0)",
+             ah, nf1, nf2, a_got, 2 * lenC, a_bad, a_eof, l1, l2, superseded);
+    int ok = ah && nf1 && nf2 && a_got == 2 * lenC && a_bad == 0 && !a_eof && l1 == 1 && l2 == 1 && superseded == 0;
+    if (a >= 0) close(a);
+    _test_hold_verdict(failures, ok, name, facts);
+    _test_dup_end(port);
+}
+
+/* DUP-C35 (D-A): the parse of SPOTON_FAKEPULSE_LMS_HTTP_PORT, one row per shape. */
+static void _test_dup_c35(pa_stream *s, int port, int *failures) {
+    (void)s;
+    (void)port;
+    const char *name = "dup: DUP-C35 the LMS port setting: unset -> 0 unset, 9000 -> 9000 env, 1 -> 1 env, 65535 -> 65535 env, 0 / 65536 / abc / 9000x / empty / ' 9000' / -1 -> 0 invalid";
+    static const struct { const char *env; int want; const char *src; } rows[] = {
+        { NULL, 0, "unset" },
+        { "9000", 9000, "env" },
+        { "1", 1, "env" },
+        { "65535", 65535, "env" },
+        { "0", 0, "invalid" },
+        { "65536", 0, "invalid" },
+        { "abc", 0, "invalid" },
+        { "9000x", 0, "invalid" },
+        { "", 0, "invalid" },
+        { " 9000", 0, "invalid" },
+        { "-1", 0, "invalid" },
+    };
+    char facts[1024];
+    facts[0] = '\0';
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const char *src = "";
+        int got = _lms_port_parse(rows[i].env, &src);
+        int row_ok = (got == rows[i].want && strcmp(src, rows[i].src) == 0);
+        ok = ok && row_ok;
+        size_t used = strlen(facts);
+        snprintf(facts + used, sizeof(facts) - used, "%s['%s' want %d/%s got %d/%s]", used ? " " : "",
+                 rows[i].env ? rows[i].env : "(unset)", rows[i].want, rows[i].src, got, src);
+    }
+    _test_hold_verdict(failures, ok, name, facts);
 }
 
 static void _test_dup_cases(pa_stream *s, int port, int *failures) {
     _test_dup_c1(s, port, failures);
     _test_dup_c2(s, port, failures);
     _test_dup_c3(s, port, failures);
-    _test_dup_c4(s, port, failures);
     _test_dup_c5(s, port, failures);
     _test_dup_c6(s, port, failures);
     _test_dup_c7(s, port, failures);
-    _test_dup_c8(s, port, failures);
-    _test_dup_c9(s, port, failures);
-    _test_dup_c10(s, port, failures);
-    _test_dup_c11(s, port, failures);
-    _test_dup_c12(s, port, failures);
-    _test_dup_c13(s, port, failures);
-    _test_dup_c14(s, port, failures);
-    _test_dup_c15(s, port, failures);
     _test_dup_c16(s, port, failures);
     _test_dup_c17(s, port, failures);
     _test_dup_c18(s, port, failures);
-    _test_dup_c19(s, port, failures);
-    _test_dup_c20(s, port, failures);
     _test_dup_c21(s, port, failures);
-    _test_dup_c22(s, port, failures);
-    _test_dup_c23(s, port, failures);
-    _test_dup_c24(s, port, failures);
-    _test_dup_c25(s, port, failures);
-    _test_dup_c26(s, port, failures);
     _test_dup_c27(s, port, failures);
     _test_dup_c28(s, port, failures);
-    _test_dup_c29(s, port, failures);
-    _test_dup_c30(s, port, failures);
+    _test_dup_c31(s, port, failures);
+    _test_dup_c32(s, port, failures);
+    _test_dup_c36(s, port, failures);
+    _test_dup_c37(s, port, failures);
+    _test_dup_c38(s, port, failures);
+    _test_dup_c39(s, port, failures);
+    _test_dup_c33(s, port, failures);
+    _test_dup_c34(s, port, failures);
+    _test_dup_c35(s, port, failures);
 }
 
 int main(void) {
@@ -11479,8 +11085,8 @@ int main(void) {
     /* debug skip-seek-arm-nach-flush: the skip-arm cells alone, used by t/soloist/48 for the keep-flush
      * backlog-pass mutant (the SKIPARM KEEP_PASS blocks). */
     const int skiparm_only = (getenv("FAKE_LIBPULSE_TEST_SKIPARM_ONLY") != NULL);
-    /* 96.2 (GH #245): the repeat-request cells alone, used by t/soloist/48 for the
-     * 96.2 mutants (the DUP, FOLLOW_CLOSE and FOLLOW_PROMOTE blocks). */
+    /* 96.2 (GH #245), 96.4-13: the stream-request cells alone, used by t/soloist/48 for the
+     * 96.4 mutants (the HEAD and OTHER blocks). */
     const int dup_only = (getenv("FAKE_LIBPULSE_TEST_DUP_ONLY") != NULL);
 
     /* 84-20: stdout and stderr go to one pipe under prove; a block-buffered

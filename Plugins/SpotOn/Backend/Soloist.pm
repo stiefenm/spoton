@@ -954,11 +954,11 @@ sub streamUrl {
         }
         my $host   = Slim::Utils::Network::serverAddr();
         # 96.2-03 WR-01 (GH #245): the same per-start g=<gen> decoration as
-        # Browse. The shim treats a second GET for the byte-equal request
-        # target from the same peer within 3 s as a repeat of the running
-        # request; without g= every Connect start had the same target, so a
-        # real restart (skip, seek) from a player that keeps its old socket
-        # open was served as a repeat and skipped the takeover.
+        # Browse. Since 96.4-13 (D-B) the shim no longer treats a second GET
+        # for the same target as a repeat: every new /stream request takes
+        # over whatever its target. g=<gen> only marks each start in the
+        # shim's client-request trace, so a log reader can tell the starts
+        # of one player apart.
         my $gen = do {
             require Plugins::SpotOn::Soloist::Control;
             my $c = Plugins::SpotOn::Soloist::Control->for_client($client);
@@ -1107,7 +1107,28 @@ sub routes {
     return [
         { path => 'plugins/SpotOn/settings/soloistRenewStatus', method => 'GET',  handler => sub { $class->renewStatus() } },
         { path => 'plugins/SpotOn/settings/soloistRenew',       method => 'POST', handler => sub { $class->renewNow(reason => 'manual') } },
+        # 96.4-14 (D-C): unpair one player; the status route again BEFORE its action
+        { path => 'plugins/SpotOn/settings/soloistUnpairStatus', method => 'GET',  handler => sub { $class->unpairStatus($_[0]) } },
+        { path => 'plugins/SpotOn/settings/soloistUnpair',       method => 'POST', handler => sub { $class->unpairNow($_[0]) } },
     ];
+}
+
+# unpairNow({ mac => ... }) -> { status => <Soloist::unpairPlayer answer> }
+# (96.4-14): stops that player's daemon, removes only its pairing state, starts
+# it again unpaired. A missing params hashref reads as bad_mac.
+sub unpairNow {
+    my ($class, $params) = @_;
+    require Plugins::SpotOn::Soloist;
+    my $mac = ref $params eq 'HASH' ? $params->{mac} : undef;
+    return { status => Plugins::SpotOn::Soloist::unpairPlayer($mac) };
+}
+
+# unpairStatus({ mac => ... }) -> { state, reason, removed } (96.4-14)
+sub unpairStatus {
+    my ($class, $params) = @_;
+    require Plugins::SpotOn::Soloist;
+    my $mac = ref $params eq 'HASH' ? $params->{mac} : undef;
+    return Plugins::SpotOn::Soloist::unpairStatus($mac);
 }
 
 # renewNow(reason => ...) -> { status => <renewBinary answer> } (83.3 D-04).

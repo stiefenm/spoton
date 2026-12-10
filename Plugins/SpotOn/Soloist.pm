@@ -1738,6 +1738,304 @@ sub isPairedForClient {
     return scalar(@entries) ? 1 : 0;
 }
 
+# ---------------------------------------------------------------------------
+# 96.4-14 (D-C, UAT gap 2): unpair ONE Soloist player from the settings page.
+#
+# Stop that player's daemon, wait until its process is really gone, remove
+# ONLY players/<mac without colons>/data/cache (the login the daemon restores
+# from, SoloistDaemon.pm:252) and data/settings/Users (what isPairedForClient
+# reads), and start the daemon again. It comes up unpaired and announces
+# itself for pairing in the Spotify app. data/.device_id stays, so the app
+# shows the same device again. Nothing else is touched: not the player's
+# audio cache (players/<mac>/cache), not another player, not manual/, not a
+# prefs file. File NAMES are logged, never a pairing file's content.
+# ---------------------------------------------------------------------------
+
+use constant UNPAIR_TICK_S      => 0.25;
+use constant UNPAIR_MAX_TICKS   => 100;    # 25 s: past ProcStop's 20 s TERM-then-KILL bound
+use constant UNPAIR_MAX_RESTOPS => 3;      # a daemon that comes back is stopped again at most 3 times
+
+my @UNPAIR_TARGETS      = ('data/cache', 'data/settings/Users');
+my @UNPAIR_INTERMEDIATE = ('data', 'data/settings');
+my %unpair;    # mac => { state, reason, removed, ticks, restops, proc }
+
+# six lowercase hex pairs joined by ':' -- so the colon-less form carries no
+# separator, no dot and no traversal
+sub _validPairingMac {
+    my ($mac) = @_;
+    return 0 unless defined $mac && !ref $mac;
+    return $mac =~ /\A(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\z/ ? 1 : 0;
+}
+
+# a real directory: lstat succeeds and it is a directory, not a symlink to one
+sub _isRealDir {
+    my ($path) = @_;
+    return 0 unless defined $path && lstat($path);
+    return (-d _ && !-l _) ? 1 : 0;
+}
+
+# _checkPairingPaths($mac) -> (\@presentTargetRelNames, $playerDir) or
+# (undef, $reason). Reasons: bad_mac, unknown_player (the player dir is
+# missing, a symlink, or not strictly inside players/), unsafe (a target or
+# an intermediate dir is a symlink or resolves outside the player dir).
+# Reads only; every check runs before anything is removed.
+sub _checkPairingPaths {
+    my ($mac) = @_;
+    return (undef, 'bad_mac') unless _validPairingMac($mac);
+
+    (my $clean = $mac) =~ s/://g;
+    my $players   = catdir(_rootDir(), 'players');
+    my $playerDir = catdir($players, $clean);
+
+    return (undef, 'unknown_player') unless -d $players && _isRealDir($playerDir);
+
+    my $rpPlayers = realpath($players);
+    my $rpPlayer  = realpath($playerDir);
+    return (undef, 'unknown_player')
+        unless defined $rpPlayers && defined $rpPlayer
+            && $rpPlayer ne $rpPlayers && _pathIsWithin($rpPlayer, $rpPlayers);
+
+    my @present;
+    for my $rel (@UNPAIR_INTERMEDIATE, @UNPAIR_TARGETS) {
+        my $path = catdir($playerDir, split m{/}, $rel);
+        next unless lstat($path);
+        return (undef, 'unsafe') if -l _;
+        my $rp = realpath($path);
+        return (undef, 'unsafe') unless defined $rp && $rp ne $rpPlayer && _pathIsWithin($rp, $rpPlayer);
+        push @present, $rel if grep { $_ eq $rel } @UNPAIR_TARGETS;
+    }
+
+    return (\@present, $playerDir);
+}
+
+# removePairingState($mac) -> the removed relative names (list; empty when
+# there was nothing to remove), or (undef, $reason) on a refusal with
+# NOTHING removed. Never removes anything outside the two target paths of
+# that one player; rmtree does not follow symlinks.
+sub removePairingState {
+    my ($mac) = @_;
+    $mac = lc($mac) if defined $mac && !ref $mac;
+
+    my ($present, $playerDir) = _checkPairingPaths($mac);
+    unless ($present) {
+        $log->warn("Soloist: unpair " . (defined $mac && !ref $mac ? $mac : '?') . " refused: $playerDir");
+        return (undef, $playerDir);
+    }
+
+    require File::Path;
+    my @removed;
+    for my $rel (@$present) {
+        my $path = catdir($playerDir, split m{/}, $rel);
+        File::Path::rmtree($path, { error => \my $err });
+        if (lstat($path)) {
+            $log->warn("Soloist: unpair $mac: could not remove $rel");
+            return (undef, 'remove_failed');
+        }
+        push @removed, $rel;
+    }
+
+    main::INFOLOG && $log->is_info && $log->info("Soloist: unpair $mac: removed " . (@removed ? join(', ', @removed) : 'nothing'));
+    return @removed;
+}
+
+# the daemon instance registered under EXACTLY this MAC, or undef. Never
+# helperForClient: its sync fallback (DaemonManager.pm:4845-4864) answers a
+# synced player with the master's or a slave's daemon.
+sub _registeredHelper {
+    my ($mac) = @_;
+    require Plugins::SpotOn::Unified::DaemonManager;
+    for my $h (Plugins::SpotOn::Unified::DaemonManager->helperInstances) {
+        next unless $h && $h->can('mac');
+        return $h if lc($h->mac // '') eq $mac;
+    }
+    return undef;
+}
+
+sub _scheduleUnpairTick {
+    my ($mac) = @_;
+    require Time::HiRes;
+    require Slim::Utils::Timers;
+    Slim::Utils::Timers::setTimer(__PACKAGE__, Time::HiRes::time() + UNPAIR_TICK_S, \&_unpairTick, $mac);
+}
+
+# 96.4-15 (WR-03): the lifecycle rule of DaemonManager::initHelpers -- a sync slave has no daemon of its
+# own, its daemon runs on the master. Unpair removes the slave's pairing state and starts nothing for it.
+sub _isSyncSlave {
+    my ($client) = @_;
+    return 0 unless $client;
+    return (eval { Slim::Player::Sync::isSlave($client) && $client->master } ? 1 : 0);
+}
+
+# 96.4-15 (IN-01): every end of an unpair goes through here, so the kept process object never outlives it.
+sub _unpairFinish {
+    my ($st, $state, $reason) = @_;
+    @$st{qw(state reason)} = ($state, $reason);
+    delete $st->{proc};
+}
+
+# unpairPlayer($mac) -> bad_mac | not_soloist | unknown_player | busy | started.
+# The rest runs on a timer (_unpairTick); unpairStatus($mac) reports it. 96.4-15 (IN-04): every refusal
+# except busy writes one WARN line with its reason token, which is what the page's pointer to the server log
+# promises; a MAC is named only after it passed _validPairingMac.
+sub unpairPlayer {
+    my ($mac) = @_;
+    $mac = lc($mac) if defined $mac && !ref $mac;
+
+    unless (_validPairingMac($mac)) {
+        $log->warn("Soloist: unpair refused: bad_mac");
+        return 'bad_mac';
+    }
+    unless (($prefs->get('backend') // 'librespot') eq 'soloist') {
+        $log->warn("Soloist: unpair $mac refused: not_soloist");
+        return 'not_soloist';
+    }
+
+    my $client = eval { Slim::Player::Client::getClient($mac) };
+    unless ($client) {
+        $log->warn("Soloist: unpair $mac refused: unknown_player");
+        return 'unknown_player';
+    }
+
+    return 'busy' if $lifecycleInFlight || ($unpair{$mac} && $unpair{$mac}{state} eq 'stopping');
+
+    # an 'unsafe' answer is taken at removal time (the daemon is restarted
+    # either way); only a missing or foreign player dir is refused up front
+    my ($present, $reason) = _checkPairingPaths($mac);
+    if (!$present && $reason eq 'unknown_player') {
+        $log->warn("Soloist: unpair $mac refused: unknown_player");
+        return 'unknown_player';
+    }
+
+    my $inst = _registeredHelper($mac);
+    my $proc = ($inst && $inst->can('_proc')) ? $inst->_proc : undef;
+
+    my $st = $unpair{$mac} = { state => 'stopping', reason => undef, removed => [], daemon => undef, ticks => 0, restops => 0, proc => $proc };
+
+    # 96.4-15 (IN-01): the first tick is armed before the stop, and a stop that dies ends the unpair as
+    # failed; before, a die here left the state at 'stopping' and every later unpair of that MAC answered busy
+    _scheduleUnpairTick($mac);
+    my $stopped = eval {
+        require Plugins::SpotOn::Unified::DaemonManager;
+        Plugins::SpotOn::Unified::DaemonManager->stopHelper($mac);
+        1;
+    };
+    unless ($stopped) {
+        my $err = $@ || 'unknown error';
+        chomp $err;
+        $log->warn("Soloist: unpair $mac: stopHelper died: " . substr($err, 0, 200));
+        _unpairFinish($st, 'failed', 'internal');
+        return 'started';
+    }
+
+    main::INFOLOG && $log->is_info && $log->info("Soloist: unpair $mac: daemon stopping");
+    return 'started';
+}
+
+# the timer callback: one eval around the step, so a die ends in a terminal state (96.4-15 IN-01)
+sub _unpairTick {
+    my (undef, $mac) = @_;
+    my $st = $unpair{$mac} or return;
+    return unless $st->{state} eq 'stopping';
+    my $ok = eval { _unpairStep($mac, $st); 1 };
+    unless ($ok) {
+        my $err = $@ || 'unknown error';
+        chomp $err;
+        $log->warn("Soloist: unpair $mac: internal error: " . substr($err, 0, 200));
+        _unpairFinish($st, 'failed', 'internal') if $st->{state} eq 'stopping';
+    }
+    delete $st->{proc} if $st->{state} ne 'stopping';
+    return;
+}
+
+sub _unpairStep {
+    my ($mac, $st) = @_;
+    $st->{ticks}++;
+
+    require Plugins::SpotOn::Unified::ProcStop;
+    require Plugins::SpotOn::Unified::DaemonManager;
+
+    # a daemon registered under exactly this MAC is alive again (something
+    # started it during the wait): stop it again, but only so often
+    my $helper = _registeredHelper($mac);
+    if ($helper && $helper->alive) {
+        if (($st->{restops} // 0) >= UNPAIR_MAX_RESTOPS) {
+            @$st{qw(state reason)} = ('failed', 'restarted');
+            $log->warn("Soloist: unpair $mac: the daemon keeps coming back - nothing removed");
+            return;
+        }
+        $st->{restops}++;
+        $st->{proc} = $helper->_proc if $helper->can('_proc');
+        Plugins::SpotOn::Unified::DaemonManager->stopHelper($mac);
+        _scheduleUnpairTick($mac);
+        return;
+    }
+
+    # the kept process object is asked directly: ProcStop drops its
+    # registration after its give-up bound even if the process still lives
+    my $wait = ($st->{proc} && $st->{proc}->alive)
+            || Plugins::SpotOn::Unified::ProcStop->terminatingFor($mac);
+    if ($wait) {
+        if ($st->{ticks} >= UNPAIR_MAX_TICKS) {
+            @$st{qw(state reason)} = ('failed', 'stop_timeout');
+            $log->warn("Soloist: unpair $mac: the daemon process is still exiting after the wait - nothing removed, nothing started");
+            return;
+        }
+        _scheduleUnpairTick($mac);
+        return;
+    }
+
+    # the process is gone: remove, then start again -- in this one callback
+    my @r = removePairingState($mac);
+    if (@r && !defined $r[0]) {
+        @$st{qw(state reason)} = ('failed', $r[1]);
+    }
+    else {
+        @$st{qw(state removed)} = ('done', \@r);
+    }
+
+    # 96.4-15 (WR-03, WR-04): what comes next follows the lifecycle. A sync slave has no daemon of its own
+    # (initHelpers), so none is started and 'done' is the right answer, with its own text on the page. For
+    # any other player the unpair is only done when a daemon is really running afterwards; startHelper
+    # returns nothing, without dying, when it starts none (prerequisites, expiry, client gone, a failed
+    # start), and that is a failure with its own log line. A removal failure keeps its own reason.
+    my $client = eval { Slim::Player::Client::getClient($mac) };
+    if ($client && _isSyncSlave($client)) {
+        $st->{daemon} = 'slave';
+        main::INFOLOG && $log->is_info && $log->info("Soloist: unpair $mac: sync slave, no daemon of its own is started");
+    }
+    else {
+        my $h = eval {
+            require Plugins::SpotOn::Unified::DaemonManager;
+            Plugins::SpotOn::Unified::DaemonManager->startHelper($mac);
+        };
+        $log->warn("Soloist: unpair $mac: startHelper failed: " . substr($@, 0, 200)) if $@;
+        my $alive = ($h && ref $h && eval { $h->alive }) ? 1 : 0;
+        unless ($alive) {
+            my $reg = _registeredHelper($mac);
+            $alive = ($reg && eval { $reg->alive }) ? 1 : 0;
+        }
+        $st->{daemon} = $alive ? 'started' : 'none';
+        unless ($alive) {
+            $log->warn("Soloist: unpair $mac: the daemon was not started" . ($st->{state} eq 'done' ? ' (pairing state removed)' : ''));
+            @$st{qw(state reason)} = ('failed', 'not_started') if $st->{state} eq 'done';
+        }
+    }
+
+    main::INFOLOG && $log->is_info && $log->info(
+        "Soloist: unpair $mac: $st->{state}" . ($st->{reason} ? " ($st->{reason})" : '')
+        . (@{ $st->{removed} } ? ' removed ' . join(', ', @{ $st->{removed} }) : ''));
+}
+
+# unpairStatus($mac) -> { state, reason, removed, daemon }; idle when nothing is recorded. daemon is
+# started | slave (no daemon expected, the player is a sync slave) | none (96.4-15)
+sub unpairStatus {
+    my ($mac) = @_;
+    $mac = lc($mac) if defined $mac && !ref $mac;
+    my $st = defined $mac && !ref $mac ? $unpair{$mac} : undef;
+    return { state => 'idle', reason => undef, removed => [], daemon => undef } unless $st;
+    return { state => $st->{state}, reason => $st->{reason}, removed => [ @{ $st->{removed} } ], daemon => $st->{daemon} };
+}
+
 # readKey() -- slurp keyPath(), chomp trailing whitespace, undef unless
 # non-empty. The raw key is NEVER logged (T-71 discipline); callers pass it
 # to SoloistDaemon's -k argv -- the /proc/cmdline exposure is the unchanged

@@ -40,6 +40,7 @@ sub new { my ($class, %args) = @_; return bless { headers => {}, %args }, $class
 sub header  { my ($self, $name) = @_; return $self->{headers}{$name} }
 sub content { return $_[0]->{content} }
 sub method  { return $_[0]->{method} }    # 79-61 FULL-1 WR-03: write routes check the HTTP method
+sub uri     { return $_[0]->{uri} }       # 96.4-14: a URI object or undef; the wrapper reads the query string from it
 
 package main;
 
@@ -2031,6 +2032,128 @@ SKIP: {
 
     Slim::Player::Client::set_mock_clients();
     $prefs->set('backend', $backendBefore);
+}
+
+
+# ============================================================
+# 96.4-14 (D-C): the unpair routes through the generic wrapper -- order,
+# distinct handlers, the CSRF guard and the query parameters reaching the role.
+# ============================================================
+SKIP: {
+    skip "Settings.pm/Soloist.pm module required for the unpair route tests", 12
+        unless eval { require Plugins::SpotOn::Settings; require Plugins::SpotOn::Soloist; require Plugins::SpotOn::Backend::Soloist;
+                      require Slim::Web::HTTP; require Slim::Web::Pages; require URI; 1 };
+
+    my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
+    my $backendBefore = $prefs->get('backend');
+    $prefs->set('backend', 'librespot');
+
+    my $UNPAIR = 'plugins/SpotOn/settings/soloistUnpair';
+    my $USTAT  = 'plugins/SpotOn/settings/soloistUnpairStatus';
+    my $MAC    = '02:00:00:00:0a:0a';
+
+    Slim::Web::Pages::reset_calls();
+    Plugins::SpotOn::Settings->new();
+    my @registered = @Slim::Web::Pages::registered_raw;
+    my @regs = grep { $_->[0] eq $UNPAIR || $_->[0] eq $USTAT } @registered;
+    is_deeply([ map { $_->[0] } @regs ], [ $USTAT, $UNPAIR ],
+        '96.4-14 unpair: "csrf" Settings->new registers the unpair status path BEFORE the unpair path (83.3 prefix lesson)');
+
+    my $unpair = resolve_raw_route(\@registered, $UNPAIR);
+    my $ustat  = resolve_raw_route(\@registered, $USTAT);
+    ok(ref $unpair eq 'CODE' && ref $ustat eq 'CODE' && $unpair != $ustat,
+        '96.4-14 unpair: "csrf" both paths resolve to distinct handlers');
+
+    my (@nowParams, @statParams);
+    no warnings 'redefine', 'once';
+    local *Plugins::SpotOn::Backend::Soloist::unpairNow    = sub { push @nowParams,  $_[1]; return { status => 'busy' } };
+    local *Plugins::SpotOn::Backend::Soloist::unpairStatus = sub { push @statParams, $_[1]; return { state => 'idle', reason => undef, removed => [] } };
+
+    my $server = Slim::Utils::Prefs::preferences('server');
+    $server->set('csrfProtectionLevel', 1);
+
+    my $noHdr = FakeSettingsResponse->new(request => FakeSettingsRequest->new(method => 'POST', uri => URI->new("/$UNPAIR?mac=$MAC")));
+    eval { $unpair->('http_client_unpair', $noHdr) };
+    is($noHdr->code, 403, '96.4-14 unpair: "csrf" the unpair POST without X-Requested-With answers 403');
+    is(scalar(@nowParams), 0, '96.4-14 unpair: "csrf" the role unpairNow is never reached without the header');
+
+    @Slim::Web::HTTP::http_responses = ();
+    my $post = FakeSettingsResponse->new(request => FakeSettingsRequest->new(
+        method => 'POST', headers => { 'X-Requested-With' => 'XMLHttpRequest' }, uri => URI->new("/$UNPAIR?mac=$MAC")));
+    eval { $unpair->('http_client_unpair', $post) };
+    is($post->code, 200, '96.4-14 unpair: "csrf" with the header the unpair POST answers 200');
+    is_deeply(\@nowParams, [ { mac => $MAC } ], '96.4-14 unpair: "query mac" the POST reaches unpairNow with the MAC of the query string');
+    my $body = eval { JSON::PP::decode_json(${ $Slim::Web::HTTP::http_responses[0][2] }) } || {};
+    is($body->{status}, 'busy', '96.4-14 unpair: "query mac" the role answer is the JSON body');
+
+    @Slim::Web::HTTP::http_responses = ();
+    my $get = FakeSettingsResponse->new(request => FakeSettingsRequest->new(method => 'GET', uri => URI->new("/$USTAT?mac=$MAC")));
+    eval { $ustat->('http_client_ustat', $get) };
+    is($get->code, 200, '96.4-14 unpair: "csrf" the status GET answers 200 without the header');
+    is_deeply(\@statParams, [ { mac => $MAC } ], '96.4-14 unpair: "query mac" the GET reaches unpairStatus with the MAC of the query string');
+
+    # a request double without a URI: an empty hashref, not undef and not a die
+    @nowParams = ();
+    my $noUri = FakeSettingsResponse->new(request => FakeSettingsRequest->new(
+        method => 'POST', headers => { 'X-Requested-With' => 'XMLHttpRequest' }));
+    eval { $unpair->('http_client_unpair', $noUri) };
+    is_deeply(\@nowParams, [ {} ], '96.4-14 unpair: "query mac" a request without a URI gives the handler an empty hashref');
+
+    # the renew routes are unchanged
+    my $renew = resolve_raw_route(\@registered, 'plugins/SpotOn/settings/soloistRenew');
+    local *Plugins::SpotOn::Soloist::renewBinary = sub { return 'started' };
+    @Slim::Web::HTTP::http_responses = ();
+    my $rn = FakeSettingsResponse->new(request => FakeSettingsRequest->new(method => 'POST', headers => { 'X-Requested-With' => 'XMLHttpRequest' }));
+    eval { $renew->('http_client_renew', $rn) };
+    my $rbody = eval { JSON::PP::decode_json(${ $Slim::Web::HTTP::http_responses[0][2] }) } || {};
+    is($rbody->{status}, 'started', '96.4-14 unpair: "csrf" the renew route still answers started');
+
+    $server->set('csrfProtectionLevel', 0);
+    $prefs->set('backend', $backendBefore);
+}
+
+
+# ============================================================
+# 96.4-14 (D-C) ui: the Unpair button, its confirm dialog and the JS flow in
+# basic.html. Static reads of the template, like the D-16 notice test above.
+# ============================================================
+{
+    my $html = do { local $/; open(my $fh, '<', "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/basic.html") or die $!; <$fh> };
+
+    # the row: the button stands inside the IF p.paired branch of the soloistPlayers table
+    my $btn   = index($html, 'onclick="spotonSoloistUnpair(this)"');
+    my $rows  = $btn >= 0 ? rindex($html, 'FOREACH p IN soloistPlayers', $btn) : -1;
+    my $paid  = $rows >= 0 ? index($html, '[% IF p.paired %]', $rows) : -1;
+    my $else  = $paid >= 0 ? index($html, '[% ELSE %]', $paid) : -1;
+    my $endTr = $rows >= 0 ? index($html, '</tr>', $rows) : -1;
+    ok($paid > $rows && $btn > $paid && $else > $btn && $btn < $endTr,
+        '96.4-14 unpair ui: the Unpair button stands only inside the IF p.paired branch of a soloistPlayers row');
+    my $tag = $btn >= 0 ? substr($html, rindex($html, '<button', $btn), 1500) : '';
+    like($tag, qr/data-mac="\[% p\.mac \| html %\]"/,   '96.4-14 unpair ui: the button carries the MAC through | html');
+    like($tag, qr/data-name="\[% p\.name \| html %\]"/, '96.4-14 unpair ui: the button carries the player name through | html');
+    my @missing = grep { index($tag, "PLUGIN_SPOTON_SOLOIST_UNPAIR$_") < 0 } ('', '_CONFIRM', '_RUNNING', '_DONE', '_BUSY', '_FAILED');
+    is_deeply(\@missing, [], '96.4-14 unpair ui: the button carries all six texts as data attributes');
+    like($tag, qr/data-done-synced-text="\[% 'PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE_SYNCED' \| string \| html %\]"/,
+        '96.4-15 WR-03 unpair ui: the button carries the sync-slave done text as a seventh data attribute');
+    my $pf = index($html, 'function spotonSoloistUnpairPoll(');
+    my $pt = $pf >= 0 ? index($html, "\n\tfunction ", $pf + 10) : -1;
+    my $pollFn = ($pf >= 0 && $pt > $pf) ? substr($html, $pf, $pt - $pf) : '';
+    like($pollFn, qr/data\.daemon === 'slave'\) \? btn\.dataset\.doneSyncedText : btn\.dataset\.doneText/,
+        '96.4-15 WR-03 unpair ui: a done answer with daemon slave shows the sync-slave text, any other done answer the plain one');
+
+    # the JS flow
+    my $from = index($html, 'function spotonSoloistUnpair(btn)');
+    my $to   = $from >= 0 ? index($html, "\n\tfunction ", $from + 10) : -1;
+    my $fn   = ($from >= 0 && $to > $from) ? substr($html, $from, $to - $from) : '';
+    my ($c, $o) = (index($fn, 'confirm('), index($fn, 'xhr.open('));
+    ok($c >= 0 && $o > $c, '96.4-14 unpair ui: confirm( comes before xhr.open( in spotonSoloistUnpair');
+    like($fn, qr{xhr\.open\('POST', '/plugins/SpotOn/settings/soloistUnpair\?mac=' \+ encodeURIComponent\(}, '96.4-14 unpair ui: the POST goes to soloistUnpair?mac= with encodeURIComponent');
+    like($fn, qr/setRequestHeader\('X-Requested-With', 'XMLHttpRequest'\)/, '96.4-14 unpair ui: the POST sets X-Requested-With');
+    ok($from >= 0 && index($html, 'soloistUnpairStatus', $from) > $from, '96.4-14 unpair ui: the status route is polled');
+    my $poll = substr($html, $from, 4000);
+    like($poll, qr/window\.location\.href = window\.location\.pathname/, '96.4-14 unpair ui: the page returns to itself by GET navigation on done');
+    unlike($poll, qr/location\.reload\(/, '96.4-14 unpair ui: and never calls location.reload() (85-11: no form re-submit)');
+    unlike($fn, qr/innerHTML/, '96.4-14 unpair ui: the texts go through textContent, never innerHTML');
 }
 
 done_testing();

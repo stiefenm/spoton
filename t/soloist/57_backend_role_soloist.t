@@ -817,9 +817,10 @@ is($S->new($MAC)->query('wantedPositionMs'), undef, "soloist query('wantedPositi
     }
     my $routes = eval { $S->routes } || [];
     is_deeply([ map { $_->{path} } @$routes ],
-              [ 'plugins/SpotOn/settings/soloistRenewStatus', 'plugins/SpotOn/settings/soloistRenew' ],
-              'soloist routes(): the FULL LMS paths, status route FIRST (83.3 registration-order lesson)');
-    is_deeply([ map { $_->{method} } @$routes ], [ 'GET', 'POST' ], 'soloist routes(): GET status, POST renew');
+              [ 'plugins/SpotOn/settings/soloistRenewStatus', 'plugins/SpotOn/settings/soloistRenew',
+                'plugins/SpotOn/settings/soloistUnpairStatus', 'plugins/SpotOn/settings/soloistUnpair' ],
+              'soloist routes(): the FULL LMS paths, each status route BEFORE its action (83.3 registration-order lesson; 96.4-14 adds unpair)');
+    is_deeply([ map { $_->{method} } @$routes ], [ 'GET', 'POST', 'GET', 'POST' ], 'soloist routes(): GET status, POST renew, GET unpair status, POST unpair');
     ok(!(grep { ref $_->{handler} ne 'CODE' } @$routes), 'soloist routes(): every entry carries a handler coderef');
 
     @Plugins::SpotOn::Soloist::RENEW = ();

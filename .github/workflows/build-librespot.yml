@@ -66,22 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            bin_dir: x86_64-linux
-            use_cross: true
-          - target: aarch64-unknown-linux-musl
-            bin_dir: aarch64-linux
-            use_cross: true
-          - target: armv7-unknown-linux-musleabihf
-            bin_dir: armhf-linux
-            use_cross: true
-          - target: arm-unknown-linux-musleabi
-            bin_dir: arm-linux
-            use_cross: true
-          - target: i686-unknown-linux-musl
-            bin_dir: i386-linux
-            use_cross: true
+        include: ${{ fromJSON(github.repository == 'stiefenm/spoton-ci' && '[{"target":"x86_64-unknown-linux-musl","bin_dir":"x86_64-linux","use_cross":true}]' || '[{"target":"x86_64-unknown-linux-musl","bin_dir":"x86_64-linux","use_cross":true},{"target":"aarch64-unknown-linux-musl","bin_dir":"aarch64-linux","use_cross":true},{"target":"armv7-unknown-linux-musleabihf","bin_dir":"armhf-linux","use_cross":true},{"target":"arm-unknown-linux-musleabi","bin_dir":"arm-linux","use_cross":true},{"target":"i686-unknown-linux-musl","bin_dir":"i386-linux","use_cross":true}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -128,11 +113,15 @@ jobs:
           path: Plugins/SpotOn/Bin/${{ matrix.bin_dir }}/spoton${{ matrix.binary_ext }}
           retention-days: 1
 
+  # In the private repo stiefenm/spoton-ci (billed minutes, macOS counts 10x and
+  # Windows 2x) only the Linux jobs run and the musl matrix builds only x86_64,
+  # the rig's target (decided 2026-12-09). In stiefenm/spoton every condition
+  # reduces to the previous one.
   build-windows:
     name: Build Windows x86_64
     runs-on: windows-latest
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.rust_changed == 'true'
+    if: github.repository != 'stiefenm/spoton-ci' && needs.detect-changes.outputs.rust_changed == 'true'
 
     steps:
       - name: Checkout repository
@@ -166,7 +155,7 @@ jobs:
     name: Build macOS ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     needs: [detect-changes]
-    if: needs.detect-changes.outputs.rust_changed == 'true'
+    if: github.repository != 'stiefenm/spoton-ci' && needs.detect-changes.outputs.rust_changed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -207,6 +196,7 @@ jobs:
     name: Create macOS Universal Binary
     runs-on: macos-15
     needs: build-macos
+    if: github.repository != 'stiefenm/spoton-ci'
 
     steps:
       - name: Download ARM64 binary

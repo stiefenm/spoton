@@ -5,11 +5,17 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
+# The private repo stiefenm/spoton-ci bills Actions minutes, so there both jobs
+# run only on a manual start (decided 2026-12-09). In stiefenm/spoton the
+# condition is always true, push and pull_request behave as before. A skipped
+# job costs 0 minutes.
 jobs:
   test:
     name: Perl ${{ matrix.perl }}
     runs-on: ubuntu-latest
+    if: github.repository != 'stiefenm/spoton-ci' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -68,6 +74,7 @@ jobs:
   amputation:
     name: Amputation ${{ matrix.side }}
     runs-on: ubuntu-latest
+    if: github.repository != 'stiefenm/spoton-ci' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:

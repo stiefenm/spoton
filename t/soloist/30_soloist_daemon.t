@@ -82,7 +82,7 @@ my $prefs_cache_dir = $cache_dir;
 write_stub($stub_dir, 'Slim::Utils::Prefs', <<"END");
 package Slim::Utils::Prefs;
 my \%_store;
-my \%_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
+my \%_ns_store = ( server => { cachedir => '$prefs_cache_dir', httpport => 9000 } );
 my \%_change_cbs;
 
 sub import {
@@ -108,6 +108,7 @@ sub get {
 sub set {
     my (\$self, \$key, \$val) = \@_;
     \$_store{ \$self->{_ns} }{\$key} = \$val;
+    \$_ns_store{ \$self->{_ns} }{\$key} = \$val if exists \$_ns_store{ \$self->{_ns} };   # 96.4-13: the fixed-store namespaces answer a set too
     if (\$_change_cbs{ \$self->{_ns} }{\$key}) {
         \$_->(\$self, \$val) for \@{ \$_change_cbs{ \$self->{_ns} }{\$key} };
     }
@@ -1707,7 +1708,8 @@ sub _fire_last_timer {
 {
     my $SD = 'Plugins::SpotOn::Unified::SoloistDaemon';
     my @SIX = qw(LD_LIBRARY_PATH LD_PRELOAD PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
-                 SPOTON_FAKEPULSE_DEBUG SPOTON_SOLOIST_HTTP_PORT_FILE);
+                 SPOTON_FAKEPULSE_DEBUG SPOTON_SOLOIST_HTTP_PORT_FILE
+                 SPOTON_FAKEPULSE_LMS_HTTP_PORT);   # seven since 96.4-13; the name stays @SIX
 
     my %envSave = %ENV;
     delete @ENV{ @SIX, 'XDG_RUNTIME_DIR' };
@@ -1757,6 +1759,17 @@ sub _fire_last_timer {
         is($s1env->{SPOTON_FAKEPULSE_DEBUG}, 1, '79-55 S1: SPOTON_FAKEPULSE_DEBUG=1');
         is($s1env->{PIPEWIRE_RUNTIME_DIR}, '/nonexistent', '79-55 S1: PIPEWIRE_RUNTIME_DIR blocked');
         is($s1env->{PIPEWIRE_REMOTE}, '/nonexistent', '79-55 S1: PIPEWIRE_REMOTE blocked');
+        is($s1env->{SPOTON_FAKEPULSE_LMS_HTTP_PORT}, 9000, '96.4-13 D-A S1: SPOTON_FAKEPULSE_LMS_HTTP_PORT is the server pref httpport (9000)');
+        ok(!exists $ENV{SPOTON_FAKEPULSE_LMS_HTTP_PORT}, '96.4-13 D-A S1: SPOTON_FAKEPULSE_LMS_HTTP_PORT is not left in the parent %ENV after the spawn');
+        for my $bad ('abc', '70000', '0', '', '90 00') {
+            Slim::Utils::Prefs::preferences('server')->set('httpport', $bad);
+            Proc::Background::reset_calls();
+            (bless [], $SD)->_spawnProcess([@input], undef, $portFile);
+            my $bcall = $Proc::Background::NEW_CALLS[-1];
+            ok($bcall && !exists $bcall->{env}{SPOTON_FAKEPULSE_LMS_HTTP_PORT},
+               "96.4-13 D-A S1: SPOTON_FAKEPULSE_LMS_HTTP_PORT is absent in the child env for httpport '$bad'");
+        }
+        Slim::Utils::Prefs::preferences('server')->set('httpport', 9000);
         ok(!exists $s1env->{XDG_RUNTIME_DIR}, '79-55 S1: no XDG_RUNTIME_DIR in the child env');
         is_deeply({ %ENV }, \%before, '79-55 S1: parent %ENV restored after the spawn');
     }
@@ -1771,16 +1784,16 @@ sub _fire_last_timer {
         my $call = $Proc::Background::NEW_CALLS[-1];
         my @a = $call ? @{ $call->{args} } : ();
         my @pairs = map { "$_=$s1env->{$_}" } grep { defined $s1env->{$_} } sort @SIX;
-        is(scalar(@pairs), 6, '79-55 S2: all six pair names are defined in the S1 env');
+        is(scalar(@pairs), 7, '79-55 S2: all seven pair names (96.4-13: SPOTON_FAKEPULSE_LMS_HTTP_PORT) are defined in the S1 env');
         is($a[0], $^X, '79-55 S2: ids differ -- argv[0] is $^X');
         is($a[1], '-e', '79-55 S2: ids differ -- argv[1] is -e');
         ok(defined $a[2] && length $a[2], '79-55 S2: ids differ -- argv[2] is a non-empty code string');
         # 79-55 R1 (WR-01): a perl-level -- right after the code ends perl's own
         # switch parsing, so the wrapper's literal -- survives even with zero pairs
         is($a[3], '--', '79-55 R1 S2: argv[3] is the perl-level -- (WR-01)');
-        is_deeply([ @a[4 .. ($#a < 9 ? $#a : 9)] ], \@pairs, '79-55 S2: exactly the six NAME=VALUE items, sorted, with the S1 values');
-        is($a[10], '--', '79-55 S2: a literal -- follows the pairs');
-        is_deeply([ @a[11 .. $#a] ], \@input, '79-55 S2: the input args follow unchanged');
+        is_deeply([ @a[4 .. ($#a < 10 ? $#a : 10)] ], \@pairs, '79-55 S2: exactly the seven NAME=VALUE items, sorted, with the S1 values (incl. SPOTON_FAKEPULSE_LMS_HTTP_PORT)');
+        is($a[11], '--', '79-55 S2: a literal -- follows the pairs');
+        is_deeply([ @a[12 .. $#a] ], \@input, '79-55 S2: the input args follow unchanged');
         # 79-57 N3: the wrapper spawn drops PERL5LIB, PERLLIB and PERL5OPT
         # (set e.g. by a PERL5OPT=-M... harness around this suite); else S1's env.
         my %s2want = %$s1env;
@@ -1913,7 +1926,7 @@ sub _fire_last_timer {
         my $code = $SD->can('_secureExecWrapperCode') ? $SD->_secureExecWrapperCode() : '';
         my @consts = $SD->can('SECURE_EXEC_ENV_NAMES') ? $SD->SECURE_EXEC_ENV_NAMES() : ();
         my $want = 'qw(' . join(' ', @consts) . ')';
-        ok(@consts == 6 && index($code, $want) >= 0, '79-55 R1 S10: the wrapper allowlist is the SECURE_EXEC_ENV_NAMES list, interpolated');
+        ok(@consts == 7 && index($code, $want) >= 0, '79-55 R1 S10: the wrapper allowlist is the seven-name SECURE_EXEC_ENV_NAMES list (incl. SPOTON_FAKEPULSE_LMS_HTTP_PORT), interpolated');
     }
     if ($canBuild) {
         # 79-55 R2 (WR-01 R2): the real-run list comes from the constant,
@@ -1935,8 +1948,8 @@ sub _fire_last_timer {
         my $status = $?;
         open(STDERR, '>&', $saveErr) or die $!;
         my $err = do { local $/; open(my $r, '<', $errFile) or die $!; <$r> };
-        is($out, join('|', $pid, map { "v-$_" } @names) . "\n", '79-55 R1 S10: the real wrapper exports all six names');
-        is($status, 0, '79-55 R1 S10: wrapper exit status 0 with all six names');
+        is($out, join('|', $pid, map { "v-$_" } @names) . "\n", '79-55 R1 S10: the real wrapper exports all seven names (incl. SPOTON_FAKEPULSE_LMS_HTTP_PORT)');
+        is($status, 0, '79-55 R1 S10: wrapper exit status 0 with all seven names');
         # 79-57 (79-REVIEW-55-FIX-R3 IN-01): the complaint is glibc ld.so wording;
         # a musl or macOS perl ignores a failed preload silently.
         SKIP: {

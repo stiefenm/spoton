@@ -258,6 +258,97 @@ PLUGIN_SPOTON_SETTINGS_BACKEND_SECTION
 	PL	Backend odtwarzania
 	SV	Uppspelningsbackend
 
+PLUGIN_SPOTON_SOLOIST_UNPAIR
+	CS	Zrušit spárování
+	DA	Fjern parring
+	DE	Entkoppeln
+	EN	Unpair
+	ES	Desemparejar
+	FR	Dissocier
+	IT	Dissocia
+	NL	Ontkoppelen
+	NO	Fjern paring
+	PL	Rozparuj
+	SV	Koppla från
+
+PLUGIN_SPOTON_SOLOIST_UNPAIR_CONFIRM
+	CS	Zrušit spárování přehrávače %s se Spotify? Přehrávání na tomto přehrávači se zastaví, přihlášení ke Spotify se odstraní a přehrávač se znovu spustí nespárovaný. Pro nové spárování jej stačí jednou vybrat v aplikaci Spotify.
+	DA	Fjern parringen af %s med Spotify? Afspilningen på denne afspiller stopper, Spotify-loginet fjernes, og afspilleren genstarter uparret. For at parre den igen vælges den én gang i Spotify-appen.
+	DE	%s von Spotify entkoppeln? Die Wiedergabe auf diesem Gerät stoppt, die Spotify-Anmeldung wird entfernt und das Gerät startet ungekoppelt neu. Zum erneuten Koppeln wird es einmal in der Spotify-App ausgewählt.
+	EN	Unpair %s from Spotify? Playback on this player stops, its Spotify login is removed and it restarts unpaired. Select it once in the Spotify app to pair it again.
+	ES	¿Desemparejar %s de Spotify? La reproducción en este reproductor se detiene, su inicio de sesión de Spotify se elimina y se reinicia sin emparejar. Para emparejarlo de nuevo, se selecciona una vez en la app de Spotify.
+	FR	Dissocier %s de Spotify ? La lecture sur ce lecteur s'arrête, sa connexion Spotify est supprimée et il redémarre non associé. Pour l'associer à nouveau, il suffit de le sélectionner une fois dans l'application Spotify.
+	IT	Dissociare %s da Spotify? La riproduzione su questo lettore si interrompe, il suo accesso a Spotify viene rimosso e il lettore si riavvia non associato. Per associarlo di nuovo, basta selezionarlo una volta nell'app Spotify.
+	NL	%s ontkoppelen van Spotify? Het afspelen op deze speler stopt, de Spotify-aanmelding wordt verwijderd en de speler start opnieuw op zonder koppeling. Om opnieuw te koppelen wordt deze één keer geselecteerd in de Spotify-app.
+	NO	Fjerne paringen av %s med Spotify? Avspillingen på denne spilleren stopper, Spotify-påloggingen fjernes, og spilleren starter på nytt uten paring. For å pare den igjen velges den én gang i Spotify-appen.
+	PL	Rozparować %s ze Spotify? Odtwarzanie na tym odtwarzaczu zostanie zatrzymane, logowanie do Spotify zostanie usunięte, a odtwarzacz uruchomi się ponownie bez sparowania. Aby sparować go ponownie, wystarczy raz wybrać go w aplikacji Spotify.
+	SV	Koppla från %s från Spotify? Uppspelningen på den här spelaren stoppas, Spotify-inloggningen tas bort och spelaren startar om utan koppling. För att koppla den igen väljs den en gång i Spotify-appen.
+
+PLUGIN_SPOTON_SOLOIST_UNPAIR_RUNNING
+	CS	Spárování se ruší - přehrávač se restartuje.
+	DA	Parringen fjernes - afspilleren genstarter.
+	DE	Wird entkoppelt - das Gerät startet neu.
+	EN	Unpairing - the player restarts.
+	ES	Desemparejando - el reproductor se reinicia.
+	FR	Dissociation en cours - le lecteur redémarre.
+	IT	Dissociazione in corso - il lettore si riavvia.
+	NL	Ontkoppelen - de speler start opnieuw op.
+	NO	Paringen fjernes - spilleren starter på nytt.
+	PL	Rozparowywanie - odtwarzacz uruchamia się ponownie.
+	SV	Kopplar från - spelaren startar om.
+
+PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE
+	CS	Spárování zrušeno - pro nové spárování tento přehrávač stačí jednou vybrat v aplikaci Spotify.
+	DA	Parringen er fjernet - for at parre igen vælges afspilleren én gang i Spotify-appen.
+	DE	Entkoppelt - zum erneuten Koppeln dieses Gerät einmal in der Spotify-App auswählen.
+	EN	Unpaired - select this player once in the Spotify app to pair it again.
+	ES	Desemparejado - para emparejarlo de nuevo, se selecciona este reproductor una vez en la app de Spotify.
+	FR	Dissocié - pour l'associer à nouveau, il suffit de sélectionner ce lecteur une fois dans l'application Spotify.
+	IT	Dissociato - per associarlo di nuovo, basta selezionare questo lettore una volta nell'app Spotify.
+	NL	Ontkoppeld - om opnieuw te koppelen wordt deze speler één keer geselecteerd in de Spotify-app.
+	NO	Paringen er fjernet - for å pare på nytt velges spilleren én gang i Spotify-appen.
+	PL	Rozparowano - aby sparować ponownie, wystarczy raz wybrać ten odtwarzacz w aplikacji Spotify.
+	SV	Frånkopplad - för att koppla igen väljs spelaren en gång i Spotify-appen.
+
+PLUGIN_SPOTON_SOLOIST_UNPAIR_DONE_SYNCED
+	CS	Spárování zrušeno - tento přehrávač je ve skupině synchronizace; pro nové spárování ho stačí vyjmout ze skupiny a jednou vybrat v aplikaci Spotify.
+	DA	Parringen er fjernet - afspilleren er i en synkroniseringsgruppe; for at parre igen fjernes den fra gruppen og vælges én gang i Spotify-appen.
+	DE	Entkoppelt - dieses Gerät ist in einer Sync-Gruppe; zum erneuten Koppeln zuerst aus der Gruppe nehmen, dann einmal in der Spotify-App auswählen.
+	EN	Unpaired - this player is in a sync group; take it out of the group, then select it once in the Spotify app to pair it again.
+	ES	Desemparejado - este reproductor está en un grupo de sincronización; para emparejarlo de nuevo, se saca del grupo y se selecciona una vez en la app de Spotify.
+	FR	Dissocié - ce lecteur fait partie d'un groupe synchronisé ; pour l'associer à nouveau, il suffit de le sortir du groupe puis de le sélectionner une fois dans l'application Spotify.
+	IT	Dissociato - questo lettore fa parte di un gruppo sincronizzato; per associarlo di nuovo, basta toglierlo dal gruppo e selezionarlo una volta nell'app Spotify.
+	NL	Ontkoppeld - deze speler zit in een synchronisatiegroep; om opnieuw te koppelen wordt hij uit de groep gehaald en één keer in de Spotify-app geselecteerd.
+	NO	Paringen er fjernet - spilleren er i en synkroniseringsgruppe; for å pare på nytt tas den ut av gruppen og velges én gang i Spotify-appen.
+	PL	Rozparowano - ten odtwarzacz jest w grupie synchronizacji; aby sparować ponownie, wystarczy wyjąć go z grupy i raz wybrać w aplikacji Spotify.
+	SV	Frånkopplad - spelaren ingår i en synkgrupp; för att koppla igen tas den ur gruppen och väljs en gång i Spotify-appen.
+
+PLUGIN_SPOTON_SOLOIST_UNPAIR_BUSY
+	CS	Zaneprázdněno - zkuste to prosím za chvíli znovu.
+	DA	Optaget - forsøg igen om et øjeblik.
+	DE	Beschäftigt - bitte in einem Moment erneut versuchen.
+	EN	Busy - please try again in a moment.
+	ES	Ocupado - volver a intentarlo en un momento.
+	FR	Occupé - réessayer dans un instant.
+	IT	Occupato - riprovare tra un momento.
+	NL	Bezig - probeer het zo meteen opnieuw.
+	NO	Opptatt - prøv igjen om et øyeblikk.
+	PL	Zajęte - proszę spróbować ponownie za chwilę.
+	SV	Upptagen - försök igen om en stund.
+
+PLUGIN_SPOTON_SOLOIST_UNPAIR_FAILED
+	CS	Zrušení spárování se nezdařilo - viz protokol serveru LMS.
+	DA	Fjernelse af parring mislykkedes - se LMS-serverloggen.
+	DE	Entkoppeln fehlgeschlagen - siehe LMS-Serverlog.
+	EN	Unpairing failed - see the LMS server log.
+	ES	No se pudo desemparejar - consultar el registro del servidor LMS.
+	FR	La dissociation a échoué - voir le journal du serveur LMS.
+	IT	Dissociazione non riuscita - vedere il log del server LMS.
+	NL	Ontkoppelen mislukt - zie het LMS-serverlogboek.
+	NO	Fjerning av paring mislyktes - se LMS-serverloggen.
+	PL	Rozparowanie nie powiodło się - sprawdzić dziennik serwera LMS.
+	SV	Frånkoppling misslyckades - se LMS-serverloggen.
+
 PLUGIN_SPOTON_SOLOIST_PAIRED
 	CS	Spárováno se Spotify
 	DA	Parret med Spotify
