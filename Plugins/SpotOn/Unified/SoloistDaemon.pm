@@ -359,12 +359,14 @@ sub _useSecureExec {
 # right after it; an equal-ids spawn keeps them (byte-identical env).
 use constant SECURE_EXEC_PERL_ENV => qw(PERL5LIB PERLLIB PERL5OPT);
 
-# The seven variables that must reach Soloist through the wrapper's argv,
-# because the wrapper perl itself is exec'd in secure mode and loses LD_*.
+# The variables that must reach Soloist through the wrapper's argv, because
+# the wrapper perl itself is exec'd in secure mode and loses LD_*. The last
+# six are the network proxy variables (Net::proxyEnvNames).
 use constant SECURE_EXEC_ENV_NAMES => qw(
 	LD_LIBRARY_PATH LD_PRELOAD SPOTON_SOLOIST_HTTP_PORT_FILE
 	SPOTON_FAKEPULSE_DEBUG PIPEWIRE_RUNTIME_DIR PIPEWIRE_REMOTE
 	SPOTON_FAKEPULSE_LMS_HTTP_PORT
+	HTTPS_PROXY https_proxy HTTP_PROXY http_proxy NO_PROXY no_proxy
 );
 
 # _secureExecWrapperCode() -- the perl -e program of the wrapper (79-55).
@@ -511,6 +513,21 @@ sub _spawnProcess {
 	$ENV{PIPEWIRE_REMOTE}      = '/nonexistent';
 	delete $ENV{XDG_RUNTIME_DIR};
 
+	# Network proxy: Soloist honours the standard proxy variables (its bundled
+	# libcurl); there is no flag. "Empty = direct" must hold for every
+	# component, so the six names are always removed first -- LMS's own
+	# environment may carry a stale HTTPS_PROXY -- and set only with a proxy.
+	# The inherited values are restored exactly after the spawn.
+	require Plugins::SpotOn::Net;
+	my %savedProxyEnv;
+	for my $name (Plugins::SpotOn::Net::proxyEnvNames()) {
+		$savedProxyEnv{$name} = delete $ENV{$name} if exists $ENV{$name};
+	}
+	{
+		my %proxyEnv = Plugins::SpotOn::Net::proxyEnv();
+		$ENV{$_} = $proxyEnv{$_} for keys %proxyEnv;
+	}
+
 	# 79-55 (#184): with equal ids the argv stays byte-identical; with
 	# differing ids (piCorePlayer) spawn through the secure-exec wrapper so
 	# the loader keeps LD_PRELOAD / LD_LIBRARY_PATH. The LMS parent's ids are
@@ -558,6 +575,8 @@ sub _spawnProcess {
 	else                             { delete $ENV{LD_LIBRARY_PATH}; }
 	if ($hadXdgRuntimeDir) { $ENV{XDG_RUNTIME_DIR} = $savedXdgRuntimeDir; }
 	$ENV{$_} = $savedPerlEnv{$_} for keys %savedPerlEnv;
+	delete $ENV{$_} for Plugins::SpotOn::Net::proxyEnvNames();
+	$ENV{$_} = $savedProxyEnv{$_} for keys %savedProxyEnv;
 
 	tie *STDERR, 'Slim::Utils::Log::Trapper' if $had_stderr_tie;
 

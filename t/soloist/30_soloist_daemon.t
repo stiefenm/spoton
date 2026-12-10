@@ -1926,7 +1926,7 @@ sub _fire_last_timer {
         my $code = $SD->can('_secureExecWrapperCode') ? $SD->_secureExecWrapperCode() : '';
         my @consts = $SD->can('SECURE_EXEC_ENV_NAMES') ? $SD->SECURE_EXEC_ENV_NAMES() : ();
         my $want = 'qw(' . join(' ', @consts) . ')';
-        ok(@consts == 7 && index($code, $want) >= 0, '79-55 R1 S10: the wrapper allowlist is the seven-name SECURE_EXEC_ENV_NAMES list (incl. SPOTON_FAKEPULSE_LMS_HTTP_PORT), interpolated');
+        ok(@consts == 13 && index($code, $want) >= 0, '79-55 R1 S10: the wrapper allowlist is the thirteen-name SECURE_EXEC_ENV_NAMES list (seven + six proxy names), interpolated');
     }
     if ($canBuild) {
         # 79-55 R2 (WR-01 R2): the real-run list comes from the constant,
