@@ -163,6 +163,9 @@ sub initPlugin {
         soloistConsumeLeftovers => 1,  # consume own leftover queue entries with skip_next before a jump in Browse, 0 = off; `pref plugin.spoton:soloistConsumeLeftovers 0|1` on the LMS CLI
         soloistEarlyEndLeadMs => 2500,  # GH #213: the lead the early end tops the players up to (ms behind the daemon), 0 = off; `pref plugin.spoton:soloistEarlyEndLeadMs N` on the LMS CLI
         soloistEarlyEnd      => 1,  # GH #213: with the Soloist backend, end the old stream in the end-of-title gap; no UI, `pref plugin.spoton:soloistEarlyEnd 0|1` on the LMS CLI switches it at runtime
+        networkProxyType     => 'http', # network proxy: type, only 'http' is supported
+        networkProxyHost     => '',    # network proxy host, empty = direct connection
+        networkProxyPort     => '',    # network proxy port (1-65535, not 80)
     });
 
     # D-02: cacheSchemaVersion guard — log when cache namespace version was bumped
