@@ -108,13 +108,14 @@ In a sync group only the group's master runs a Soloist daemon; pair and select t
 - SOCKS (`socks5://`) is not supported. SOCKS clients such as xray, sing-box, or Clash can usually expose an additional HTTP proxy port; use that one.
 - Proxy authentication (`user:pass@`) is not supported yet.
 - There is no automatic fallback: if the proxy fails, SpotOn does not connect directly.
+- An account pairing that is already running keeps the route it started with; start it again after changing the proxy.
 - Cover images (`i.scdn.co`) are fetched by your browser, players, or the LMS image proxy and load directly, not through this proxy.
 - LMS's own **Web proxy** setting is unrelated; LMS ignores it for HTTPS anyway. Use the SpotOn fields.
 - The network proxy is tested with LMS 9.x.
 
 **Log messages** (all transport errors start with `proxy: `):
 - `proxy: CONNECT rejected: 403 Forbidden` - the proxy refused the tunnel; check its `Allow` / ACL rules and that the port to Spotify (443) is permitted
-- `proxy: timeout` - no answer within 5 seconds; wrong host/port, firewall, or the proxy is down
+- `proxy: timeout` - no answer within 5 seconds; wrong host/port, firewall, or the proxy is down. Also when the proxy accepts the tunnel but nothing comes through it (for example an xray/sing-box/Clash HTTP port whose upstream is down)
 - `proxy: cannot connect to <host>:<port>: ...` - the TCP connection to the proxy failed (for example `Connection refused`: nothing listens on that port; or a timeout: the host is unreachable)
 - `proxy: unreachable (recent failure, retry in Ns)` - the proxy timed out or refused the connection less than 30 seconds ago, so SpotOn does not wait for it again until then (this keeps LMS responsive); the **Test** button always tries for real
 - `proxy: connection closed` - the proxy closed the connection before replying
@@ -122,7 +123,7 @@ In a sync group only the group's master runs a Soloist daemon; pair and select t
 - `proxy: TLS setup failed: ...` - the encrypted connection could not be prepared (local TLS/OpenSSL problem in LMS's Perl, before anything is sent)
 - `proxy: TLS handshake failed: ...` - the tunnel was established but the connection to Spotify failed inside it
 
-**Log error "proxy is configured but SpotOn binary lacks proxy support":** a proxy is configured, but the chosen librespot helper was built without proxy support. SpotOn refuses to start the librespot daemon rather than connect directly, and the status page shows the librespot line as blocked. Select the bundled helper in Settings, or clear the proxy. Account pairing needs the same support: with a helper that lacks it, pairing stops at once with "Account pairing needs proxy support in the librespot helper - select the bundled helper or clear the proxy." instead of waiting until it times out. (The same log text appears as "-- not starting pairing".)
+**Log error "proxy is configured but SpotOn binary lacks proxy support":** a proxy is configured, but the chosen librespot helper was built without proxy support. SpotOn refuses to start the librespot daemon rather than connect directly, and the **Network** row on the status page shows `(librespot blocked: ...)`. Select the bundled helper in Settings, or clear the proxy. Account pairing needs the same support: with a helper that lacks it, pairing stops at once with "Account pairing needs proxy support in the librespot helper - select the bundled helper or clear the proxy." instead of waiting until it times out. (The same log text appears as "-- not starting pairing".)
 
 ## Collecting Diagnostic Data
 
