@@ -240,6 +240,7 @@
 				data-failed-text="[% 'PLUGIN_SPOTON_PLAYER_AUTH_FAILED' | string | html %]"
 				data-timeout-text="[% 'PLUGIN_SPOTON_ACCOUNT_PAIR_TIMEOUT' | string | html %]"
 				data-just-paired-text="[% 'PLUGIN_SPOTON_ACCOUNT_PAIR_JUST_PAIRED' | string | html %]"
+				data-proxy-blocked-text="[% 'PLUGIN_SPOTON_NETWORK_PROXY_PAIRING_BLOCKED' | string | html %]"
 				data-window-seconds="[% pairingWindowSeconds | html %]">
 				[% 'PLUGIN_SPOTON_ACCOUNT_PAIR_BUTTON' | string %]
 			</button>
@@ -378,6 +379,45 @@
 	[% END %]
 	</div>
 
+
+	[%# Network proxy: global, outside the librespot-only div (Soloist uses it too). Errors come per
+	    field from handler() as string keys (networkProxyErrors.type/host/port); the Test button
+	    posts the typed, unsaved values. #%]
+	[% WRAPPER setting title="PLUGIN_SPOTON_NETWORK_PROXY" desc="PLUGIN_SPOTON_NETWORK_PROXY_DESC" %]
+		<select class="stdedit" name="pref_networkProxyType" id="pref_networkProxyType">
+			<option value="http" [% IF networkProxyType == 'http' %]selected[% END %]>[% 'PLUGIN_SPOTON_NETWORK_PROXY_TYPE_HTTP' | string %]</option>
+		</select>
+		[% IF networkProxyErrors.type %]
+		<div style="color:orange; margin-top:6px; font-size:0.9em">[% networkProxyErrors.type | string %]</div>
+		[% END %]
+		<div style="margin-top:6px">
+			<label for="pref_networkProxyHost">[% 'PLUGIN_SPOTON_NETWORK_PROXY_HOST' | string %]</label>
+			<input type="text" class="stdedit" name="pref_networkProxyHost" id="pref_networkProxyHost"
+				size="30" placeholder="proxy.example.com" value="[% networkProxyHost | html %]"/>
+		</div>
+		[% IF networkProxyErrors.host %]
+		<div style="color:orange; margin-top:6px; font-size:0.9em">[% networkProxyErrors.host | string %]</div>
+		[% END %]
+		<div style="margin-top:6px">
+			<label for="pref_networkProxyPort">[% 'PLUGIN_SPOTON_NETWORK_PROXY_PORT' | string %]</label>
+			<input type="text" class="stdedit" name="pref_networkProxyPort" id="pref_networkProxyPort"
+				size="6" placeholder="3128" value="[% networkProxyPort | html %]"/>
+		</div>
+		[% IF networkProxyErrors.port %]
+		<div style="color:orange; margin-top:6px; font-size:0.9em">[% networkProxyErrors.port | string %]</div>
+		[% END %]
+		<div style="margin-top:6px">
+			<button type="button" class="submit" id="proxyTestBtn" onclick="spotonProxyTest()"
+				data-ok-text="[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST_OK' | string | html %]">
+				[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST' | string %]
+			</button>
+			<span id="proxy-test-status" style="display:none; margin-left:10px; font-size:0.9em"></span>
+		</div>
+		[% IF proxyBinaryUnsupported %]
+		<div style="color:orange; margin-top:6px; font-size:0.9em">[% 'PLUGIN_SPOTON_NETWORK_PROXY_BINARY_UNSUPPORTED' | string %]</div>
+		[% END %]
+	[% END %]
+
 	<hr style="margin:16px 0; border:0; border-top:1px solid rgba(128,128,128,0.25)"/>
 	<h2>[% 'PLUGIN_SPOTON_SETTINGS_HELP_SECTION' | string %]</h2>
 
@@ -458,6 +498,42 @@
 	[% END %]
 
 	<script type="text/javascript">
+	// Network proxy "Test": posts the values currently typed in the three fields (not the saved
+	// prefs) and shows the answer with textContent only. The endpoint replies exactly once.
+	function spotonProxyTest() {
+		var btn      = document.getElementById('proxyTestBtn');
+		var statusEl = document.getElementById('proxy-test-status');
+		var body = 'type=' + encodeURIComponent(document.getElementById('pref_networkProxyType').value)
+			+ '&host=' + encodeURIComponent(document.getElementById('pref_networkProxyHost').value)
+			+ '&port=' + encodeURIComponent(document.getElementById('pref_networkProxyPort').value);
+
+		btn.disabled = true;
+		var done = function(text, ok) {
+			btn.disabled = false;
+			statusEl.textContent = text;
+			statusEl.style.color = ok ? 'green' : 'orange';
+			statusEl.style.display = 'inline';
+		};
+
+		fetch('/plugins/SpotOn/settings/proxy/test', {
+			method: 'POST',
+			headers: {
+				'X-Requested-With': 'XMLHttpRequest',
+				'Content-Type': 'application/x-www-form-urlencoded'
+			},
+			body: body
+		}).then(function(resp) {
+			return resp.json().then(function(data) { return { status: resp.status, data: data }; },
+				function() { return { status: resp.status, data: null }; });
+		}).then(function(r) {
+			if (r.data && r.data.status === 'ok') {
+				done(btn.dataset.okText.replace('%s', r.data.ms), true);
+			} else {
+				done((r.data && r.data.message) || ('HTTP ' + r.status), false);
+			}
+		}).catch(function() { done('Request failed', false); });
+	}
+
 	// ============================================================
 	// Account pairing: ZeroConf (85-11, D-21/D-22/D-24; was GH #147 plan 65-02)
 	// One button creates the account AND its playback credentials. The page
@@ -538,6 +614,10 @@
 				statusEl.style.display = 'block';
 			} else if (data && data.reason === 'already_running') {
 				spotonPlayerAuthWaiting(windowSeconds);
+			} else if (data && data.reason === 'binary_no_proxy') {
+				// A proxy is set but the librespot helper cannot use it: say so instead of waiting.
+				statusEl.textContent = startBtn.dataset.proxyBlockedText;
+				statusEl.style.display = 'block';
 			} else {
 				statusEl.textContent = startBtn.dataset.failedText;
 				statusEl.style.display = 'block';

@@ -78,7 +78,7 @@ function resetDom() {
     timers = []; requests = []; reloads = 0; fetches = [];
     mkEl('accountPairStartBtn', { dataset: {
         waitingText: 'WAITING', successText: 'SUCCESS', failedText: 'FAILED',
-        timeoutText: 'TIMEOUT', justPairedText: 'JUSTPAIRED', windowSeconds: '300' } });
+        timeoutText: 'TIMEOUT', justPairedText: 'JUSTPAIRED', proxyBlockedText: 'PROXYBLOCKED', windowSeconds: '300' } });
     mkEl('playerAuthCancelBtn', { style: { display: 'none' } });
     mkEl('player-auth-status', { style: { display: 'none' } });
     mkEl('account-pair-countdown', { style: { display: 'none' } });
@@ -194,6 +194,12 @@ pagehide();
 R.pagehideRunning = { n: fetches.length, url: fetches[0] && fetches[0].url,
     xrw: fetches[0] && fetches[0].opts && fetches[0].opts.headers && fetches[0].opts.headers['X-Requested-With'] };
 
+// 11. binary_no_proxy: the proxy-blocked text, no waiting state, no poll
+resetDom();
+api.start();
+lastRequest('/playerauth/start').reply(200, { status: 'error', reason: 'binary_no_proxy' });
+snap('afterBinaryNoProxy');
+
 console.log(JSON.stringify(R));
 NODE_HARNESS
 
@@ -211,11 +217,11 @@ is($node_exit, 0, 'account-pair JS executed under Node without error')
     or diag("Node output: $out");
 
 SKIP: {
-    skip "Node execution failed, cannot parse result", 35 if $node_exit != 0;
+    skip "Node execution failed, cannot parse result", 38 if $node_exit != 0;
 
     my $r = eval { JSON::PP::decode_json($out) };
     ok($r, 'Node result is JSON') or diag($out);
-    skip "no result", 34 unless $r;
+    skip "no result", 37 unless $r;
 
     my $path = '/settings/plugins/SpotOn/settings/basic.html';
 
@@ -258,6 +264,11 @@ SKIP: {
     is($r->{afterTimeout}{reloads} + $r->{afterFailed}{reloads}, 0, 'timeout/failed never reload');
     is($r->{afterAlreadyRunning}{status}, 'WAITING', 'already_running attaches to the running pairing (waiting text)');
     is($r->{afterAlreadyRunning}{livePoll}, 1, 'already_running arms the status poll');
+
+    # --- proxy without helper support ---
+    is($r->{afterBinaryNoProxy}{status}, 'PROXYBLOCKED', 'binary_no_proxy shows the proxy-blocked text, not the generic failure');
+    is($r->{afterBinaryNoProxy}{livePoll}, 0, 'binary_no_proxy arms no poll (no waiting until the timeout)');
+    is($r->{afterBinaryNoProxy}{startDisabled}, JSON::PP::false, 'binary_no_proxy leaves the button usable');
 
     # --- cancel / pagehide ---
     is($r->{cancelMethod}, 'POST', 'cancel POSTs to playerauth/cancel');

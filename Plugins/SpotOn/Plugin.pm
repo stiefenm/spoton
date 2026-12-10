@@ -262,7 +262,8 @@ sub initPlugin {
         Slim::Utils::Timers::setTimer($class, Time::HiRes::time() + 4, \&_startUnifiedDaemons);
 
         # Restart Unified daemons when diagnosticMode changes so RUST_LOG and
-        # stderr routing take effect immediately.
+        # stderr routing take effect immediately; the same for the network proxy
+        # prefs (the proxy reaches librespot as --proxy and Soloist as environment).
         $prefs->setChange( sub {
             if ($INC{'Plugins/SpotOn/Unified/DaemonManager.pm'}) {
                 require Plugins::SpotOn::Unified::DaemonManager;
@@ -274,7 +275,7 @@ sub initPlugin {
                     \&Plugins::SpotOn::Unified::DaemonManager::initHelpers,
                 );
             }
-        }, 'diagnosticMode');
+        }, 'diagnosticMode', 'networkProxyType', 'networkProxyHost', 'networkProxyPort');
     }
 
     # Phase 27: Prefetch hang watchdog — detects when a Browse-mode track stalls
