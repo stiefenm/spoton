@@ -24,7 +24,7 @@ use strict;
 use warnings;
 
 use JSON::XS::VersionOneAndTwo;
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 use Slim::Utils::Cache;
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
@@ -419,7 +419,7 @@ sub _resolveHost {
         return;
     }
 
-    Slim::Networking::SimpleAsyncHTTP->new(
+    Plugins::SpotOn::Net->http(
         sub {
             my $http    = shift;
             my $content = $http->content // '';
@@ -692,7 +692,7 @@ sub _doRequest {
             # T-02-10: never log the Authorization header value -- path+method only.
             main::INFOLOG && $log->info("SpClient: $method " . _logPath($cleanPath));
 
-            my $http = Slim::Networking::SimpleAsyncHTTP->new(
+            my $http = Plugins::SpotOn::Net->http(
                 sub {
                     my $httpResp = shift;
                     my $content  = $httpResp->content // '';

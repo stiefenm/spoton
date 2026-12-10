@@ -889,5 +889,43 @@ SKIP: {
     set_prefs(host => '', port => '');
 }
 
+# Guard (task 3): every plugin HTTP call goes through Plugins::SpotOn::Net->http.
+# No plugin module outside Net.pm / Net/ may instantiate the stock class directly.
+# Files listed in the amputation manifests are optional (absent in an amputated tree).
+{
+    my (@exact, @dirs);
+    for my $side (qw(librespot soloist)) {
+        my $m = "$project_dir/tools/ci/amputation/$side.files";
+        open(my $mfh, '<', $m) or next;
+        while (my $l = <$mfh>) {
+            chomp $l;
+            next if $l =~ /^\s*(?:#|\z)/;
+            if ($l =~ m{/\z}) { push @dirs, $l } else { push @exact, $l }
+        }
+        close($mfh);
+    }
+    require File::Find;
+    no warnings "once";
+    my @offenders;
+    my $scanned = 0;
+    File::Find::find(sub {
+        return unless -f $_ && /\.pm\z/;
+        (my $rel = $File::Find::name) =~ s{\A\Q$project_dir\E/}{};
+        return if $rel =~ m{\APlugins/SpotOn/Net\.pm\z} || $rel =~ m{\APlugins/SpotOn/Net/};
+        open(my $fh, '<', $_) or return;
+        local $/;
+        my $text = <$fh>;
+        close($fh);
+        $scanned++;
+        push @offenders, $rel if $text =~ /Slim::Networking::SimpleAsyncHTTP\s*->\s*new/;
+    }, "$project_dir/Plugins/SpotOn");
+    ok($scanned > 10, "guard: scanned plugin modules ($scanned)");
+    is_deeply([sort @offenders], [], 'guard: no module outside Net routes HTTP via the stock SimpleAsyncHTTP->new')
+        or diag("offenders: @offenders");
+    # absent manifest files are simply not scanned: every listed file that exists was covered above
+    my @missing = grep { !-f "$project_dir/$_" } @exact;
+    diag("optional (amputation), not scanned: @missing") if @missing;
+}
+
 is_deeply(\@warnings, [], 'no warnings');
 done_testing;

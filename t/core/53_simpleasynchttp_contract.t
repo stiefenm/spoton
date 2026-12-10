@@ -208,7 +208,7 @@ sub sweep_response_ban {
 
 # sweep_accessor_shapes(\@files, \%allowed) -- sweep (2): every accessor
 # called on a SimpleAsyncHTTP success-callback object must be in %allowed.
-# Finds callback sites via `Slim::Networking::SimpleAsyncHTTP->new( sub {`,
+# Finds callback sites via `Slim::Networking::SimpleAsyncHTTP->new( sub {` or `Plugins::SpotOn::Net->http( sub {`,
 # extracts the callback body by brace-depth counting, and classifies it as
 # INLINE (`my $VAR = shift|@_` near the start) or NAMED hand-off (the whole
 # body is exactly one call expression, optionally through an invocant --
@@ -226,7 +226,7 @@ sub sweep_accessor_shapes {
         next unless length $text;
         (my $rel = $file) =~ s{\A\Q$root\E/}{};
 
-        while ($text =~ /Slim::Networking::SimpleAsyncHTTP->new\(\s*sub\s*\{/g) {
+        while ($text =~ /(?:Slim::Networking::SimpleAsyncHTTP->new|Plugins::SpotOn::Net->http)\(\s*sub\s*\{/g) {
             my $open_pos   = pos($text) - 1;    # position of the matched '{'
             my $site_line  = line_of($text, $open_pos);
             my ($body, $end_pos) = extract_brace_body($text, $open_pos);

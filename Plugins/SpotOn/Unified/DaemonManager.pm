@@ -14,7 +14,7 @@ use Slim::Utils::Log;
 use Slim::Utils::Prefs;
 use Slim::Utils::Strings qw(cstring);
 use Slim::Utils::Timers;
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 
 use Plugins::SpotOn::Plugin;
 # 84-07 (SEAM-6.2): no compile-time `use` of a backend's daemon class or of
@@ -2725,7 +2725,7 @@ sub _streamAlivePoll {
             $helper->_healthCheckCount($count);
 
             if ($count % 12 == 0) {
-                Slim::Networking::SimpleAsyncHTTP->new(
+                Plugins::SpotOn::Net->http(
                     sub { $class->_onHealthResponse($helper, @_) },
                     sub { $class->_onHealthError($helper, @_) },
                     { timeout => 5 }
@@ -3581,7 +3581,7 @@ sub _attributeAudioKeyDenial {
         return unless ($now // '') eq ($pid // '');
         $class->_fileAudioKeyDenial($helper, $health);
     };
-    Slim::Networking::SimpleAsyncHTTP->new(
+    Plugins::SpotOn::Net->http(
         sub {
             my $http = shift;
             my $json = eval { from_json($http->content // '') };

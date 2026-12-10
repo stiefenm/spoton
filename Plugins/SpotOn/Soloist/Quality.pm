@@ -36,7 +36,7 @@ use strict;
 use warnings;
 
 use File::Spec::Functions qw(catfile);
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 use Slim::Player::Client;
 use Slim::Utils::Cache;
 use Slim::Utils::Log;
@@ -343,7 +343,7 @@ sub _requestUngated {
 
         my $url = PLAYBACK_SETTINGS_URL . $method;
 
-        my $http = Slim::Networking::SimpleAsyncHTTP->new(
+        my $http = Plugins::SpotOn::Net->http(
             sub {
                 my $httpResp = shift;
                 return if $called++;
