@@ -678,7 +678,7 @@ require Plugins::SpotOn::Plugin;
 # Tests
 # ============================================================
 
-plan tests => 165;   # 94 review WR-05: +11 (lazy entry carries health and lastCrash: 6 collect cells, 4 node render cells, 1 source pin); 94-02: +31 (lazyIdle entry, per-account connect row, renderDaemon neutral state and guards); 90.1-04: +4 (status.html Account row 2, librespot account undef 2); 89 review IN-01: +1 (docs anchor against the TROUBLESHOOTING.md slug, unread AUDIOKEY_ constants); 89-02: +27 (audio-key advice rows: 11 collect and parity cells, 16 node render cells); 261111-j57: +2 (capped ok run, skipped 0 keeps the partial text); 261110-k1b: +12 (Library metadata row: 7 collectAll cells, 4 node cells, 1 render order);  79-81 D-54: +1 (Audio Keys not_used branch); 79-63 R1: +1 (Status.pm names no backend-side module); 79-60: +7 (Connect row render, English labels, librespot match); 74b WR-01: +3 hasError level cells; 84-09: 57 before the split; 21 Soloist cells moved to t/soloist/13_status_page_soloist.t
+plan tests => 184;   # 94 review WR-05: +11 (lazy entry carries health and lastCrash: 6 collect cells, 4 node render cells, 1 source pin); 94-02: +31 (lazyIdle entry, per-account connect row, renderDaemon neutral state and guards); 90.1-04: +4 (status.html Account row 2, librespot account undef 2); 89 review IN-01: +1 (docs anchor against the TROUBLESHOOTING.md slug, unread AUDIOKEY_ constants); 89-02: +27 (audio-key advice rows: 11 collect and parity cells, 16 node render cells); 261111-j57: +2 (capped ok run, skipped 0 keeps the partial text); 261110-k1b: +12 (Library metadata row: 7 collectAll cells, 4 node cells, 1 render order);  79-81 D-54: +1 (Audio Keys not_used branch); 79-63 R1: +1 (Status.pm names no backend-side module); 79-60: +7 (Connect row render, English labels, librespot match); 74b WR-01: +3 hasError level cells; 84-09: 57 before the split; 21 Soloist cells moved to t/soloist/13_status_page_soloist.t
 
 # Test 1: Status.pm compiles
 require_ok('Plugins::SpotOn::Status');
@@ -1343,6 +1343,64 @@ SKIP: {
 {
     my $render = eval { extract_js_function($page_js, 'render') } // '';
     ok($render =~ /renderMadeForYou\(data\);\s*renderLibraryMeta\(data\);/, 'k1b T3 page: render() calls renderLibraryMeta(data) right after renderMadeForYou(data)');
+}
+
+# Network proxy (feature/network-proxy-4x, Task 7): collectAll()->{network} { mode, proxy, blocked, title, label, level }
+# from Net::currentProxy / Net::proxyBlockedReason. No request of its own; the page renders one row in the System card
+# with textContent only (the label comes from the server-side strings, no string is injected into the page script).
+{
+    require Plugins::SpotOn::Net;
+    no warnings 'redefine';
+    my $net = sub {
+        my ($proxy, $blocked) = @_;
+        local *Plugins::SpotOn::Net::currentProxy       = sub { return $proxy };
+        local *Plugins::SpotOn::Net::proxyBlockedReason = sub { return $blocked };
+        local *Slim::Utils::Strings::string = sub { return join('|', @_) };
+        return (eval { Plugins::SpotOn::Status::collectAll() } || {})->{network};
+    };
+    my $d = $net->(undef, undef);
+    is($d->{mode}, 'direct', 'proxy status: no proxy -> mode direct');
+    ok(!defined $d->{proxy} && !defined $d->{blocked}, 'proxy status: direct has no proxy and no blocked reason');
+    is($d->{label}, 'PLUGIN_SPOTON_STATUS_DIRECT', 'proxy status: direct label string');
+    is($d->{title}, 'PLUGIN_SPOTON_STATUS_NETWORK', 'proxy status: title string');
+    is($d->{level}, 'ok', 'proxy status: direct level ok');
+
+    my $p = $net->({ type => 'http', host => 'p', port => 3128, url => 'http://p:3128' }, undef);
+    is($p->{mode}, 'proxy', 'proxy status: proxy configured -> mode proxy');
+    is($p->{proxy}, 'p:3128', 'proxy status: proxy is host:port');
+    ok(!defined $p->{blocked}, 'proxy status: usable proxy has no blocked reason');
+    is($p->{label}, 'PLUGIN_SPOTON_STATUS_VIA_PROXY|p:3128', 'proxy status: via-proxy label carries host:port');
+
+    my $b = $net->({ type => 'http', host => 'p', port => 3128, url => 'http://p:3128' }, 'binary_no_proxy');
+    is($b->{blocked}, 'binary_no_proxy', 'proxy status: blocked reason passed through');
+    is($b->{level}, 'warn', 'proxy status: blocked is a warning');
+    is($b->{label}, 'PLUGIN_SPOTON_STATUS_VIA_PROXY|p:3128 (PLUGIN_SPOTON_STATUS_BLOCKED)', 'proxy status: blocked label names the reason');
+
+    my $v6 = $net->({ type => 'http', host => 'fd00::10', port => 8080, url => 'http://[fd00::10]:8080' }, undef);
+    is($v6->{proxy}, '[fd00::10]:8080', 'proxy status: IPv6 host keeps its brackets');
+
+    local *Plugins::SpotOn::Net::currentProxy = sub { die "boom\n" };
+    my $dead = eval { Plugins::SpotOn::Status::collectAll() } || {};
+    ok(ref($dead->{network}) eq 'HASH' && !%{ $dead->{network} } && ref($dead->{madeForYou}) eq 'HASH',
+        'proxy status: a failing Net leaves network empty and the other data in place');
+}
+
+SKIP: {
+    skip 'node unavailable (Test 28 reported it)', 5 unless $NODE;
+    my $payload = sub { return { network => { mode => $_[0], proxy => $_[1], blocked => $_[2], title => 'Network', label => $_[3], level => $_[4] } } };
+    my $r = eval { run_page_render('renderNetwork',
+        $payload->('direct', undef, undef, 'Direct', 'ok'),
+        $payload->('proxy', 'p:3128', undef, "Via proxy p:3128 <b>'x'</b>", 'ok'),
+        $payload->('proxy', 'p:3128', 'binary_no_proxy', 'Via proxy p:3128 (blocked)', 'warn'),
+        {},
+    ) } || do { diag("renderNetwork: $@"); [ [], [], [], [] ] };
+    my ($rd, $rp, $rb, $rn) = @$r;
+    is_deeply($rd->[0], [ 'Network', 'Direct', 'metric-value dot-alive' ], 'proxy status page: direct renders one alive row');
+    is($rp->[0][1], "Via proxy p:3128 <b>'x'</b>", 'proxy status page: the label is set as text (quotes and markup stay literal)');
+    is($rb->[0][2], 'metric-value dot-warn', 'proxy status page: blocked renders the warn dot');
+    is(scalar(@{ $rn || [] }), 0, 'proxy status page: without network no row is rendered');
+    my $render = eval { extract_js_function($page_js, 'render') } // '';
+    ok($render =~ /renderNetwork\(data\);/, 'proxy status page: render() calls renderNetwork(data)');
 }
 
 # ============================================================

@@ -1914,6 +1914,35 @@ sub resolve_raw_route {
         like($body, qr/^Spotify crossfade \(account\): unknown$/m, '96.4 D-16 diag: without the key the line reads unknown');
     }
 
+    # --- network proxy line (feature/network-proxy-4x, Task 7) ------------
+    {
+        require Plugins::SpotOn::Net;
+        no warnings 'redefine';
+        my @old = map { $p->get($_) } qw(networkProxyType networkProxyHost networkProxyPort);
+        $p->set('networkProxyHost', ''); $p->set('networkProxyPort', '');
+        (undef, $body) = $bundle->();
+        like($body, qr/^Network proxy: direct$/m, 'proxy diag: no proxy -> "Network proxy: direct"');
+
+        $p->set('networkProxyType', 'http'); $p->set('networkProxyHost', 'proxy.example'); $p->set('networkProxyPort', '3128');
+        {
+            local *Plugins::SpotOn::Net::proxyBlockedReason = sub { undef };
+            (undef, $body) = $bundle->();
+            like($body, qr{^Network proxy: http://proxy\.example:3128$}m, 'proxy diag: a proxy -> "Network proxy: http://host:port"');
+        }
+        {
+            local *Plugins::SpotOn::Net::proxyBlockedReason = sub { 'binary_no_proxy' };
+            (undef, $body) = $bundle->();
+            like($body, qr{^Network proxy: http://proxy\.example:3128 \(blocked: librespot helper lacks proxy support\)$}m,
+                'proxy diag: blocked -> the reason is appended');
+        }
+        {
+            local *Plugins::SpotOn::Net::currentProxy = sub { die "boom\n" };
+            (undef, $body) = $bundle->();
+            like($body, qr/^Network proxy: \(could not read\)$/m, 'proxy diag: a failing Net does not take the bundle down');
+        }
+        $p->set($_->[0], $_->[1]) for ([networkProxyType => $old[0]], [networkProxyHost => $old[1]], [networkProxyPort => $old[2]]);
+    }
+
     # --- backend librespot -----------------------------------------------
     $p->set('backend', 'librespot');
     (undef, $body) = $bundle->();
@@ -2372,7 +2401,7 @@ sub resolve_raw_route {
     {
         my $all = eval { $realCollectAll->() };
         is(ref($all), 'HASH', '79-72 T3 status: the real collectAll returns the payload hash' . ($@ ? " ($@)" : ''));
-        is_deeply([ sort keys %{ $all || {} } ], [ sort qw(daemons api errors tokens madeForYou libraryMeta system authHealth) ],
+        is_deeply([ sort keys %{ $all || {} } ], [ sort qw(daemons api errors tokens madeForYou libraryMeta network system authHealth) ],
             '79-72 T3 status: collectAll returns the keys _statusDataHandler serves');
     }
     open(my $stfh, '<', "$project_dir/Plugins/SpotOn/Status.pm") or die $!;

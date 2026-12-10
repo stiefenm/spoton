@@ -856,7 +856,22 @@ sub _collectSystem {
         "SpotOn version: " . (Plugins::SpotOn::Plugin->_pluginDataFor('version') || 'unknown'),
         "Active account: $ctx->{redactedId}",
         'diagnosticMode: ' . ($prefs->get('diagnosticMode') ? 1 : 0),
+        _networkProxyLine(),
     );
+}
+
+# "Network proxy: direct" or "Network proxy: http://host:port", with the librespot-blocked reason appended. The proxy
+# has no credentials, so the url is safe to print; the LAN-IP rule of the report still masks an IP host. Eval-guarded:
+# a broken Net must not take the whole bundle down.
+sub _networkProxyLine {
+    my $line = eval {
+        require Plugins::SpotOn::Net;
+        my $cur = Plugins::SpotOn::Net::currentProxy();
+        my $txt = $cur ? "Network proxy: $cur->{url}" : 'Network proxy: direct';
+        $txt .= ' (blocked: librespot helper lacks proxy support)' if $cur && Plugins::SpotOn::Net::proxyBlockedReason();
+        $txt;
+    };
+    return defined $line ? $line : 'Network proxy: (could not read)';
 }
 
 # Backend block (D-07). Every read is eval-guarded: a broken role must not take the whole bundle down.

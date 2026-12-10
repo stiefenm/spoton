@@ -4314,6 +4314,58 @@ PLUGIN_SPOTON_STATUS_PAGE_DESC
 	PL	Otwórz panel stanu SpotOn w nowej karcie.
 	SV	Öppna SpotOn statusdashboard i en ny flik.
 
+PLUGIN_SPOTON_STATUS_NETWORK
+	CS	Síť
+	DA	Netværk
+	DE	Netzwerk
+	EN	Network
+	ES	Red
+	FR	Réseau
+	IT	Rete
+	NL	Netwerk
+	NO	Nettverk
+	PL	Sieć
+	SV	Nätverk
+
+PLUGIN_SPOTON_STATUS_DIRECT
+	CS	přímé připojení
+	DA	direkte forbindelse
+	DE	direkte Verbindung
+	EN	direct connection
+	ES	conexión directa
+	FR	connexion directe
+	IT	connessione diretta
+	NL	directe verbinding
+	NO	direkte tilkobling
+	PL	połączenie bezpośrednie
+	SV	direktanslutning
+
+PLUGIN_SPOTON_STATUS_VIA_PROXY
+	CS	přes proxy %s
+	DA	via proxy %s
+	DE	über Proxy %s
+	EN	via proxy %s
+	ES	mediante proxy %s
+	FR	via le proxy %s
+	IT	tramite proxy %s
+	NL	via proxy %s
+	NO	via proxy %s
+	PL	przez proxy %s
+	SV	via proxy %s
+
+PLUGIN_SPOTON_STATUS_BLOCKED
+	CS	librespot zablokován: pomocný program nepodporuje proxy
+	DA	librespot blokeret: hjælperen understøtter ikke proxy
+	DE	librespot blockiert: Hilfsprogramm unterstützt keinen Proxy
+	EN	librespot blocked: helper does not support proxy
+	ES	librespot bloqueado: el auxiliar no admite proxy
+	FR	librespot bloqué : l'assistant ne prend pas en charge le proxy
+	IT	librespot bloccato: l'helper non supporta il proxy
+	NL	librespot geblokkeerd: helper ondersteunt geen proxy
+	NO	librespot blokkert: hjelperen støtter ikke proxy
+	PL	librespot zablokowany: program pomocniczy nie obsługuje proxy
+	SV	librespot blockerad: hjälparen stöder inte proxy
+
 PLUGIN_SPOTON_STATUS_LIBMETA
 	DE	Bibliotheks-Metadaten
 	EN	Library metadata
