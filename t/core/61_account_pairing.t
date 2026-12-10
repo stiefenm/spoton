@@ -347,6 +347,7 @@ sub reset_all {
     $CREDS->cancelPairing();
     $prefs->set('accounts', {});
     $prefs->set('activeAccount', '');
+    $prefs->set($_, '') for qw(networkProxyType networkProxyHost networkProxyPort);
     for my $c (@Slim::Player::Client::clients) { $prefs->client($c)->remove('activeAccount'); }
     @Slim::Utils::Log::logged = ();
 }
@@ -1093,6 +1094,44 @@ for my $case (
     my $html = _slurp_src('Plugins/SpotOn/HTML/EN/plugins/SpotOn/status.html');
     ok($html =~ /login\.state === 'invalid_credentials'\s*\)\s*\{[^}]*pair the account again/,
         'D-06 wire (consumer pin): status.html maps invalid_credentials to the "pair the account again" row');
+}
+
+# ============================================================
+# Network proxy: --discover-once gets --proxy; fail closed when the binary
+# has no `proxy` capability (reason binary_no_proxy, no spawn, no waiting)
+# ============================================================
+{
+    reset_all();
+    require Plugins::SpotOn::Net;
+    $prefs->set(networkProxyType => 'http');
+    $prefs->set(networkProxyHost => 'p');
+    $prefs->set(networkProxyPort => 3128);
+
+    $Plugins::SpotOn::Helper::caps{proxy} = undef;
+    $Proc::Background::next_alive = 1;
+    is_deeply([ $CREDS->startPairing() ], [0, 'binary_no_proxy'],
+        'proxy set, binary lacks the proxy capability: startPairing refuses with binary_no_proxy');
+    is(scalar(@Proc::Background::spawns), 0, 'no spawn when blocked');
+    isnt($CREDS->pairingStatus()->{state}, 'waiting', 'a blocked pairing never shows as waiting');
+    is(scalar(grep { $_->[0] eq 'error' } @Slim::Utils::Log::logged), 1, 'blocked pairing logs one ERROR');
+    ok(!(grep { $_->[1] =~ /p:3128|--proxy/ } @Slim::Utils::Log::logged), 'the log never carries the proxy url or argv');
+
+    $Plugins::SpotOn::Helper::caps{proxy} = 1;
+    $Proc::Background::next_alive = 1;
+    my ($ok) = $CREDS->startPairing();
+    is($ok, 1, 'capable binary: pairing starts');
+    my @args = @{ $Proc::Background::spawns[0] || [] };
+    my ($pi) = grep { $args[$_] eq '--proxy' } 0 .. $#args;
+    ok(defined $pi && $args[$pi + 1] eq 'http://p:3128', 'spawn args carry --proxy http://p:3128');
+    ok((grep { $_ eq '--discover-once' } @args), 'spawn args still carry --discover-once');
+    $CREDS->cancelPairing();
+
+    reset_all();
+    $Proc::Background::next_alive = 1;
+    ($ok) = $CREDS->startPairing();
+    is($ok, 1, 'no proxy: pairing starts without the capability');
+    ok(!(grep { $_ eq '--proxy' } @{ $Proc::Background::spawns[0] || [] }), 'no proxy: no --proxy in spawn args');
+    $CREDS->cancelPairing();
 }
 
 done_testing();

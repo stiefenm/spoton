@@ -194,6 +194,13 @@ sub reset_stub {
 1;
 END
 
+# Net.pm (loaded by the proxy guard) compiles against the LMS HTTP class.
+write_stub($stub_dir, 'Slim::Networking::SimpleAsyncHTTP', <<'END');
+package Slim::Networking::SimpleAsyncHTTP;
+sub new { return bless {}, shift }
+1;
+END
+
 # Stub: Plugins::SpotOn::Helper -- discover-once capability present by default
 my $fake_helper_path = "$cache_dir/fake-spoton";
 write_stub($stub_dir, 'Plugins::SpotOn::Helper', <<"END");
