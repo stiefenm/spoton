@@ -14,7 +14,6 @@ use Slim::Utils::Log;
 use Slim::Utils::Cache;
 use Slim::Utils::Prefs;
 use Slim::Utils::Timers;
-use Slim::Networking::SimpleAsyncHTTP;
 
 # Seconds; delta threshold to trigger a seek on change events
 use constant SEEK_THRESHOLD => 3;

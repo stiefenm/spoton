@@ -39,7 +39,7 @@ use JSON::XS::VersionOneAndTwo;
 use Slim::Utils::Log;
 use Slim::Utils::OSDetect;
 use Slim::Utils::Prefs;
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 
 # D-05: validated 2026-09-23 against real downloads, per architecture --
 # x86_64: `soloist --version` => "soloist 1.3.8.68 build 1790143294
@@ -560,7 +560,7 @@ sub downloadBinary {
 
     $downloadInFlight = 1;
 
-    Slim::Networking::SimpleAsyncHTTP->new(
+    Plugins::SpotOn::Net->http(
         sub { _onSoloistDownloadDone(shift, $archivePath, $destDir) },
         sub { my ($http, $error) = @_; _onSoloistDownloadError($http, $error, $archivePath) },
         { saveAs => $archivePath, timeout => 30 },
@@ -841,7 +841,7 @@ sub renewBinary {
     main::INFOLOG && $log->is_info && $log->info(
         "Soloist: renewal download starting (reason=" . ($opts{reason} // '?') . "): $url");
 
-    Slim::Networking::SimpleAsyncHTTP->new(
+    Plugins::SpotOn::Net->http(
         sub { _onRenewalDownloadDone(shift, $archivePath, $archInfo, \%opts) },
         sub { my ($http, $error) = @_; _onRenewalDownloadError($http, $error, \%opts) },
         { saveAs => $archivePath, timeout => 30 },

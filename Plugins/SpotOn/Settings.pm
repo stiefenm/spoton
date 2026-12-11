@@ -16,6 +16,8 @@ use Slim::Utils::Prefs;
 use Slim::Utils::Strings qw(string);
 
 use Plugins::SpotOn::Diagnostics ();
+use Plugins::SpotOn::Net ();
+use URI ();
 # 84-08 (SEAM-6.2, G3): no compile-time `use` of a backend or helper module
 # -- the librespot binary status comes from its role's settingsInfo (below),
 # backend modules are loaded only through the registry.
@@ -140,6 +142,12 @@ sub new {
             });
         }
     }
+
+    # Network proxy "Test" button. The path shares no substring with another raw route above.
+    Slim::Web::Pages->addRawFunction(
+        'plugins/SpotOn/settings/proxy/test',
+        \&_proxyTestHandler
+    );
 
     return $self;
 }
@@ -431,6 +439,27 @@ sub handler {
             $prefs->set('streamingMode', $mode);
         }
 
+        # Network proxy: validated manually (not in prefs()) so an invalid value never reaches a
+        # pref. All three fields absent -> untouched (a stale page). Any error -> nothing is saved,
+        # the typed values and the per-field errors go back to the page. A valid save changes the
+        # prefs, and the setChange hook in Plugin.pm restarts the daemons.
+        if (grep { defined $paramRef->{$_} } qw(pref_networkProxyType pref_networkProxyHost pref_networkProxyPort)) {
+            my ($proxy, $errors) = Plugins::SpotOn::Net::validateProxyFields(
+                $paramRef->{pref_networkProxyType}, $paramRef->{pref_networkProxyHost}, $paramRef->{pref_networkProxyPort});
+            if ($errors && %$errors) {
+                $paramRef->{networkProxyErrors} = { map { $_ => _proxyErrorKey($errors->{$_}) } keys %$errors };
+                for my $f (qw(Type Host Port)) {
+                    my $v = $paramRef->{"pref_networkProxy$f"};
+                    $paramRef->{"networkProxy$f"} = defined $v ? $v : '';
+                }
+            }
+            else {
+                $prefs->set('networkProxyType', 'http');
+                $prefs->set('networkProxyHost', $proxy ? $proxy->{host} : '');
+                $prefs->set('networkProxyPort', $proxy ? $proxy->{port} : '');
+            }
+        }
+
         # Save global Spotify streaming-quality default (83.3 D-12/D-13).
         # Deliberately NOT in the prefs() return list (see comment there) --
         # whitelisted here and written directly, then applied async so the
@@ -457,6 +486,14 @@ sub handler {
             }
         }
     }
+
+    # The proxy fields shown: the typed values after a refused save, else the stored prefs.
+    $paramRef->{networkProxyErrors} ||= {};
+    $paramRef->{networkProxyType} //= $prefs->get('networkProxyType') || 'http';
+    $paramRef->{networkProxyHost} //= $prefs->get('networkProxyHost') // '';
+    $paramRef->{networkProxyPort} //= $prefs->get('networkProxyPort') // '';
+    $paramRef->{proxyBinaryUnsupported} =
+        (Plugins::SpotOn::Net::proxyBlockedReason() // '') eq 'binary_no_proxy' ? 1 : 0;
 
     my $serverPrefs = preferences('server');
 
@@ -819,7 +856,22 @@ sub _collectSystem {
         "SpotOn version: " . (Plugins::SpotOn::Plugin->_pluginDataFor('version') || 'unknown'),
         "Active account: $ctx->{redactedId}",
         'diagnosticMode: ' . ($prefs->get('diagnosticMode') ? 1 : 0),
+        _networkProxyLine(),
     );
+}
+
+# "Network proxy: direct" or "Network proxy: http://host:port", with the librespot-blocked reason appended. The proxy
+# has no credentials, so the url is safe to print; the LAN-IP rule of the report still masks an IP host. Eval-guarded:
+# a broken Net must not take the whole bundle down.
+sub _networkProxyLine {
+    my $line = eval {
+        require Plugins::SpotOn::Net;
+        my $cur = Plugins::SpotOn::Net::currentProxy();
+        my $txt = $cur ? "Network proxy: $cur->{url}" : 'Network proxy: direct';
+        $txt .= ' (blocked: librespot helper lacks proxy support)' if $cur && Plugins::SpotOn::Net::proxyBlockedReason();
+        $txt;
+    };
+    return defined $line ? $line : 'Network proxy: (could not read)';
 }
 
 # Backend block (D-07). Every read is eval-guarded: a broken role must not take the whole bundle down.
@@ -1272,6 +1324,89 @@ sub _clearLogsHandler {
     main::INFOLOG && $log->is_info && $log->info("clearLogs: deleted $deleted log file(s)");
 
     _jsonResponse($httpClient, $response, { status => 'ok', deleted => $deleted });
+}
+
+# validateProxyFields error key -> strings.txt key
+sub _proxyErrorKey {
+    my ($err) = @_;
+    my %map = (
+        type              => 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_TYPE',
+        host              => 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_HOST',
+        port              => 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_PORT',
+        port80            => 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_PORT80',
+        port_without_host => 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_PORT_WITHOUT_HOST',
+    );
+    return $map{$err // ''} || 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_HOST';
+}
+
+# Value of one key from a urlencoded POST body; undef when the body or key is absent.
+sub _postParam {
+    my ($request, $key) = @_;
+    return undef unless $request;
+    my $body = $request->content;
+    return undef unless defined $body && length $body;
+    my %params = eval { URI->new("?$body")->query_form };
+    return undef if $@;
+    return $params{$key};
+}
+
+# ============================================================
+# /plugins/SpotOn/settings/proxy/test (POST, CSRF-guarded; params type, host, port)
+# Tests the values currently typed in the form (not the saved prefs) by fetching the Spotify
+# access-point resolver through them; empty fields test a direct connection. Replies exactly once
+# on every path: invalid input (no network request), success, transport error, and an exception
+# inside Net->http (or a callback that fires twice).
+# ============================================================
+sub _proxyTestHandler {
+    my ($httpClient, $response) = @_;
+
+    return unless _csrfCheck($httpClient, $response);
+
+    my $request = $response->request;
+    my ($proxy, $errors) = Plugins::SpotOn::Net::validateProxyFields(
+        map { _postParam($request, $_) } qw(type host port));
+
+    if ($errors && %$errors) {
+        my ($field) = grep { $errors->{$_} } qw(type host port);
+        _jsonResponse($httpClient, $response, {
+            status  => 'error',
+            message => string(_proxyErrorKey($errors->{$field // 'host'})),
+        });
+        return;
+    }
+
+    require Time::HiRes;
+    my $start = Time::HiRes::time();
+
+    my $replied = 0;
+    my $reply = sub {
+        return if $replied++;
+        _jsonResponse($httpClient, $response, $_[0]);
+    };
+
+    # Named callbacks (they read nothing from the response object): the contract sweep of
+    # t/core/53 tracks inline Net->http callbacks, and this site has no accessor to check.
+    my $onOk = sub {
+        my $ms = int((Time::HiRes::time() - $start) * 1000);
+        $reply->({ status => 'ok', ms => $ms });
+    };
+    my $onError = sub {
+        my ($http, $error) = @_;
+        $error = defined $error ? "$error" : '';
+        $reply->({ status => 'error',
+            message => length $error ? $error : string('PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED') });
+    };
+
+    eval {
+        Plugins::SpotOn::Net->http($onOk, $onError, { timeout => 10, proxyOverride => $proxy })
+            ->get('https://apresolve.spotify.com/?type=accesspoint');
+        1;
+    } or do {
+        my $msg = "$@";
+        $msg =~ s/\s+\z//;
+        $reply->({ status => 'error',
+            message => length $msg ? $msg : string('PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED') });
+    };
 }
 
 sub _jsonResponse {

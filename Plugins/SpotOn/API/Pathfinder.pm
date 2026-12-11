@@ -28,7 +28,7 @@ use strict;
 use warnings;
 
 use JSON::XS::VersionOneAndTwo;
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 use Slim::Utils::Cache;
 use Slim::Utils::Log;
 use Time::HiRes;
@@ -366,7 +366,7 @@ sub _post {
     # LMS' cookie jar is shared with the page scrape; keep Spotify cookies out.
     $class->_dropCookies();
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    my $http = Plugins::SpotOn::Net->http(
         sub {
             my $http    = shift;
             my $content = $http->content // '';
@@ -554,7 +554,7 @@ sub _scrape {
     my $fetch;
     $fetch = sub {
         my ($url, $accept, $onBody, $onFail) = @_;
-        my $http = Slim::Networking::SimpleAsyncHTTP->new(
+        my $http = Plugins::SpotOn::Net->http(
             sub { my $h = shift; $onBody->($h->content // '') },
             sub { my ($h, $err) = @_; $onFail->($err // 'error') },
             { timeout => SCRAPE_TIMEOUT, cache => 0 },

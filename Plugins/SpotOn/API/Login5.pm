@@ -17,7 +17,7 @@ use warnings;
 
 use Digest::MD5 qw(md5_hex);
 use MIME::Base64 qw(decode_base64);
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 use Slim::Utils::Cache;
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
@@ -326,7 +326,7 @@ sub _mintToken {
 
     main::INFOLOG && $log->info('Login5: minting token for account ' . _mask($accountId));
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    my $http = Plugins::SpotOn::Net->http(
         sub {
             my $httpResp = shift;
             my $content  = $httpResp->content // '';

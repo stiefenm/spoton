@@ -74,6 +74,9 @@ my $prefs       = preferences('plugin.spoton');
 my $serverPrefs = preferences('server');
 my $log         = logger('plugin.spoton');
 
+# MAC => 1 while start() is refused by the proxy fail-closed guard (log-once).
+my %proxyBlockedLogged;
+
 
 # 84-07 (SEAM-6.2): which backend this daemon belongs to. DaemonManager's
 # `isa('...SoloistDaemon')` sites become `backendName eq 'soloist'` (84-08).
@@ -197,6 +200,24 @@ sub start {
 		return;
 	}
 
+	# Fail closed: never start the daemon directly when a proxy is configured
+	# but the binary cannot route through it. ERROR once per state change per
+	# player (the watchdog calls start() every pass), INFO while it persists;
+	# the state is package-level because DaemonManager deletes the Daemon
+	# object on stopHelper. Never log the proxy url or the argv.
+	require Plugins::SpotOn::Net;
+	if (Plugins::SpotOn::Net::proxyBlockedReason()) {
+		my $msg = "SpotOn Unified daemon: proxy is configured but SpotOn binary lacks proxy support - not starting";
+		if ($proxyBlockedLogged{$self->mac}++) {
+			main::INFOLOG && $log->is_info && $log->info("$msg (still blocked)");
+		}
+		else {
+			$log->error($msg);
+		}
+		return;
+	}
+	delete $proxyBlockedLogged{$self->mac};
+
 	# GH #143: static group suffix instead of composed syncname; single
 	# source of truth lives in DaemonManager::deviceNameForClient (CON-06).
 	require Plugins::SpotOn::Unified::DaemonManager;
@@ -246,6 +267,9 @@ sub start {
 	push @helperArgs, '--bitrate', $bitrate;
 
 	push @helperArgs, '--enable-volume-normalisation' if $prefs->get('normalization');
+
+	# Network proxy (empty list when none is configured).
+	push @helperArgs, Plugins::SpotOn::Net::binaryProxyArgs();
 
 	# D-07 / D-01: Connect is conditional on per-player toggle.
 	# The unified daemon always starts (credential-gated), but --enable-connect

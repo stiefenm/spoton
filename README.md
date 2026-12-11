@@ -45,6 +45,7 @@ SpotOn plays audio through one of two backends, chosen in SpotOn Settings:
 - **Don't Stop The Music** - Automatic queue extension with multi-artist search, diversity pool from your top tracks, and anti-bubble deduplication
 - **Material Skin Integration** - Menu icons for all navigation entries, fallback artwork for grid/cover-view compatibility, and optional home-screen rows (Recently Played, Top Tracks, Made For You, Main Menu, Playlists)
 - **Multi-Account** - Pair more than one Spotify account and switch between them
+- **Network proxy** - Optional HTTP (CONNECT) proxy, set as type, host and port in Settings, for all Spotify traffic: the librespot helper, Soloist and account pairing. A Test button checks it, the status page shows whether SpotOn connects directly or via the proxy, and there is no silent fallback to a direct connection. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 - **Soloist renewal** - Soloist builds expire 90 days after release. SpotOn renews them automatically 14 days before expiry, switches a player to the new build only while it is idle, and rolls back if the new build fails to start. You can also place your own build in `<cachedir>/spoton/soloist/manual/`.
 
 ## Requirements

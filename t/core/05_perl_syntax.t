@@ -220,6 +220,25 @@ sub can { 1 }
 1;
 END
 
+# Stubs: LMS async HTTP / socket classes (needed by the Net::* proxy
+# transport, which subclasses them; Net::AsyncHTTP calls mk_accessor on load)
+write_stub($stub_dir, 'Slim::Networking::Async::HTTP', <<'END');
+package Slim::Networking::Async::HTTP;
+sub new         { bless {}, shift }
+sub mk_accessor { }
+1;
+END
+write_stub($stub_dir, 'Slim::Networking::Async::Socket::HTTP', <<'END');
+package Slim::Networking::Async::Socket::HTTP;
+sub new { bless {}, shift }
+1;
+END
+write_stub($stub_dir, 'Slim::Networking::Async::Socket::HTTPS', <<'END');
+package Slim::Networking::Async::Socket::HTTPS;
+sub new { bless {}, shift }
+1;
+END
+
 # Stub: Slim::Utils::Strings
 write_stub($stub_dir, 'Slim::Utils::Strings', <<'END');
 package Slim::Utils::Strings;

@@ -390,6 +390,7 @@ write_stub($stub_dir, 'Plugins::SpotOn::Helper', <<'END');
 package Plugins::SpotOn::Helper;
 sub get { return '/usr/bin/false' }
 sub init { }
+sub getCapability { return 1 }    # network proxy: Net::proxyBlockedReason asks for the 'proxy' capability
 1;
 END
 
@@ -1913,6 +1914,35 @@ sub resolve_raw_route {
         like($body, qr/^Spotify crossfade \(account\): unknown$/m, '96.4 D-16 diag: without the key the line reads unknown');
     }
 
+    # --- network proxy line (feature/network-proxy-4x, Task 7) ------------
+    {
+        require Plugins::SpotOn::Net;
+        no warnings 'redefine';
+        my @old = map { $p->get($_) } qw(networkProxyType networkProxyHost networkProxyPort);
+        $p->set('networkProxyHost', ''); $p->set('networkProxyPort', '');
+        (undef, $body) = $bundle->();
+        like($body, qr/^Network proxy: direct$/m, 'proxy diag: no proxy -> "Network proxy: direct"');
+
+        $p->set('networkProxyType', 'http'); $p->set('networkProxyHost', 'proxy.example'); $p->set('networkProxyPort', '3128');
+        {
+            local *Plugins::SpotOn::Net::proxyBlockedReason = sub { undef };
+            (undef, $body) = $bundle->();
+            like($body, qr{^Network proxy: http://proxy\.example:3128$}m, 'proxy diag: a proxy -> "Network proxy: http://host:port"');
+        }
+        {
+            local *Plugins::SpotOn::Net::proxyBlockedReason = sub { 'binary_no_proxy' };
+            (undef, $body) = $bundle->();
+            like($body, qr{^Network proxy: http://proxy\.example:3128 \(blocked: librespot helper lacks proxy support\)$}m,
+                'proxy diag: blocked -> the reason is appended');
+        }
+        {
+            local *Plugins::SpotOn::Net::currentProxy = sub { die "boom\n" };
+            (undef, $body) = $bundle->();
+            like($body, qr/^Network proxy: \(could not read\)$/m, 'proxy diag: a failing Net does not take the bundle down');
+        }
+        $p->set($_->[0], $_->[1]) for ([networkProxyType => $old[0]], [networkProxyHost => $old[1]], [networkProxyPort => $old[2]]);
+    }
+
     # --- backend librespot -----------------------------------------------
     $p->set('backend', 'librespot');
     (undef, $body) = $bundle->();
@@ -2371,7 +2401,7 @@ sub resolve_raw_route {
     {
         my $all = eval { $realCollectAll->() };
         is(ref($all), 'HASH', '79-72 T3 status: the real collectAll returns the payload hash' . ($@ ? " ($@)" : ''));
-        is_deeply([ sort keys %{ $all || {} } ], [ sort qw(daemons api errors tokens madeForYou libraryMeta system authHealth) ],
+        is_deeply([ sort keys %{ $all || {} } ], [ sort qw(daemons api errors tokens madeForYou libraryMeta network system authHealth) ],
             '79-72 T3 status: collectAll returns the keys _statusDataHandler serves');
     }
     open(my $stfh, '<', "$project_dir/Plugins/SpotOn/Status.pm") or die $!;
@@ -2705,6 +2735,215 @@ sub resolve_raw_route {
          'TYH-3: the serverlog section of the bundle is no longer empty');
 
     $p->set('diagnosticMode', 0);
+}
+
+# ============================================================
+# Network proxy settings (4.x): per-field validation in handler(), the Test
+# endpoint (typed, unsaved values; exactly one reply on every path), the
+# restart hook and the template wiring.
+# ============================================================
+{
+    require Plugins::SpotOn::Settings;
+    require Plugins::SpotOn::Net;
+    require Slim::Web::HTTP;
+    require JSON::PP;
+    my $pp = Slim::Utils::Prefs::preferences('plugin.spoton');
+    my $S  = 'Plugins::SpotOn::Settings';
+    my $K  = 'PLUGIN_SPOTON_NETWORK_PROXY_ERR_';
+
+    $pp->set('networkProxyType', 'http');
+    $pp->set('networkProxyHost', '');
+    $pp->set('networkProxyPort', '');
+
+    $S->handler(undef, { saveSettings => 1, pref_networkProxyType => 'http',
+                         pref_networkProxyHost => ' P ', pref_networkProxyPort => '3128' }, sub { }, undef, undef);
+    is($pp->get('networkProxyHost'), 'p', 'proxy: host is trimmed and lower-cased on save');
+    is($pp->get('networkProxyPort'), 3128, 'proxy: port is saved');
+    is($pp->get('networkProxyType'), 'http', 'proxy: type is saved');
+
+    my $p = { saveSettings => 1, pref_networkProxyType => 'http', pref_networkProxyHost => 'q', pref_networkProxyPort => '' };
+    $S->handler(undef, $p, sub { }, undef, undef);
+    is($pp->get('networkProxyHost'), 'p', 'proxy: host without port is not saved');
+    is($p->{networkProxyErrors}{port}, $K . 'PORT', 'proxy: host without port -> port error');
+    is($p->{networkProxyHost}, 'q', 'proxy: the typed host is echoed back on error');
+
+    $p = { saveSettings => 1, pref_networkProxyType => 'http', pref_networkProxyHost => '', pref_networkProxyPort => '3128' };
+    $S->handler(undef, $p, sub { }, undef, undef);
+    is($p->{networkProxyErrors}{port}, $K . 'PORT_WITHOUT_HOST', 'proxy: port without host -> port_without_host error');
+    is($pp->get('networkProxyPort'), 3128, 'proxy: port without host leaves prefs untouched');
+
+    $p = { saveSettings => 1, pref_networkProxyType => 'http', pref_networkProxyHost => 'h', pref_networkProxyPort => '80' };
+    $S->handler(undef, $p, sub { }, undef, undef);
+    is($p->{networkProxyErrors}{port}, $K . 'PORT80', 'proxy: port 80 -> port80 error');
+
+    $p = { saveSettings => 1, pref_networkProxyType => 'socks', pref_networkProxyHost => 'h', pref_networkProxyPort => '3128' };
+    $S->handler(undef, $p, sub { }, undef, undef);
+    is($p->{networkProxyErrors}{type}, $K . 'TYPE', 'proxy: unsupported type -> type error');
+
+    $p = { saveSettings => 1, pref_networkProxyType => 'http', pref_networkProxyHost => 'bad host!', pref_networkProxyPort => '3128' };
+    $S->handler(undef, $p, sub { }, undef, undef);
+    is($p->{networkProxyErrors}{host}, $K . 'HOST', 'proxy: bad host -> host error');
+
+    $S->handler(undef, { saveSettings => 1 }, sub { }, undef, undef);
+    is($pp->get('networkProxyHost'), 'p', 'proxy: fields absent -> prefs untouched');
+
+    $p = {};
+    $S->handler(undef, $p, sub { }, undef, undef);
+    ok(!$p->{networkProxyErrors} || !%{ $p->{networkProxyErrors} }, 'proxy: a plain page load has no errors');
+    is($p->{networkProxyHost}, 'p', 'proxy: a page load shows the stored host');
+    is($p->{networkProxyPort}, 3128, 'proxy: a page load shows the stored port');
+    is($p->{networkProxyType}, 'http', 'proxy: a page load shows the stored type');
+    ok(exists $p->{proxyBinaryUnsupported}, 'proxy: proxyBinaryUnsupported is always set');
+
+    $S->handler(undef, { saveSettings => 1, pref_networkProxyType => 'http',
+                         pref_networkProxyHost => '', pref_networkProxyPort => '' }, sub { }, undef, undef);
+    is($pp->get('networkProxyHost'), '', 'proxy: empty host and port clear the proxy');
+    is($pp->get('networkProxyPort'), '', 'proxy: empty port clears the port');
+
+    # proxyBinaryUnsupported follows Net::proxyBlockedReason
+    {
+        no warnings 'redefine';
+        local *Plugins::SpotOn::Net::proxyBlockedReason = sub { 'binary_no_proxy' };
+        $p = {};
+        $S->handler(undef, $p, sub { }, undef, undef);
+        ok($p->{proxyBinaryUnsupported}, 'proxy: binary_no_proxy sets proxyBinaryUnsupported');
+    }
+
+    # ---- Test endpoint ----
+    my ($http_calls, $last_http_params, $die_in_http) = (0, undef, 0);
+    {
+        no warnings 'redefine';
+        *Plugins::SpotOn::Net::http = sub {
+            my ($class, $cb, $ecb, $params) = @_;
+            $http_calls++;
+            $last_http_params = $params;
+            die "boom in http\n" if $die_in_http == 1;
+            return bless { cb => $cb, ecb => $ecb, mode => $die_in_http }, 'FakeProxyHttp';
+        };
+        package FakeProxyHttp;
+        sub get {
+            my ($self) = @_;
+            die "boom in get\n" if $self->{mode} == 2;
+            if ($self->{mode} == 3) { $self->{ecb}->($self, 'proxy: connect failed'); $self->{ecb}->($self, 'again'); return }
+            if ($self->{mode} == 5) { $self->{ecb}->($self, undef); return }    # error without a text
+            die bless({}, 'EmptyProxyErr') if $self->{mode} == 6;               # exception with an empty text
+            $self->{cb}->($self);
+            $self->{cb}->($self) if $self->{mode} == 4;    # a double callback must not double-reply
+        }
+        package EmptyProxyErr;
+        use overload '""' => sub { '' }, fallback => 1;
+        package main;
+    }
+    my $test_endpoint = sub {
+        my (%f) = @_;
+        my $body = join('&', map { "$_=" . ($f{$_} // '') } qw(type host port));
+        @Slim::Web::HTTP::http_responses = ();
+        my $res = FakeSettingsResponse->new(request => FakeSettingsRequest->new(
+            method => 'POST', headers => { 'X-Requested-With' => 'XMLHttpRequest' }, content => $body));
+        Plugins::SpotOn::Settings::_proxyTestHandler('http_client_pt', $res);
+        my $payload = eval { JSON::PP::decode_json(${ $Slim::Web::HTTP::http_responses[0][2] }) } || {};
+        return ($payload, scalar(@Slim::Web::HTTP::http_responses), $res);
+    };
+
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Settings::string = sub { 'S:' . $_[0] };    # the harness string() stub drops its first argument
+    my ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '80');
+    is($r->{status}, 'error', 'proxy test: invalid input answers error');
+    is($http_calls, 0, 'proxy test: invalid input makes no network request');
+    is($r->{message}, 'S:' . $K . 'PORT80', 'proxy test: the invalid-input message is the translated field error');
+    is($n, 1, 'proxy test: invalid input replies once');
+
+    ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
+    is($last_http_params->{proxyOverride}{url}, 'http://h:3128', 'proxy test: tests the typed values via proxyOverride');
+    is($r->{status}, 'ok', 'proxy test: success answers ok');
+    ok(defined $r->{ms}, 'proxy test: success carries ms');
+    is($n, 1, 'proxy test: success replies once');
+
+    ($r, $n) = $test_endpoint->(type => 'http', host => '', port => '');
+    ok(exists $last_http_params->{proxyOverride} && !defined $last_http_params->{proxyOverride},
+       'proxy test: empty fields test a direct connection (proxyOverride present and undef)');
+
+    $die_in_http = 3;
+    ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
+    is($r->{status}, 'error', 'proxy test: transport error answers error');
+    is($r->{message}, 'proxy: connect failed', 'proxy test: the transport error text is passed through');
+    is($n, 1, 'proxy test: a repeated error callback replies once');
+
+    $die_in_http = 4;
+    ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
+    is($n, 1, 'proxy test: a repeated success callback replies once');
+
+    for my $mode (1, 2) {
+        $die_in_http = $mode;
+        ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
+        is($r->{status}, 'error', "proxy test: exception (mode $mode) answers error");
+        is($n, 1, "proxy test: exception (mode $mode) replies once");
+    }
+    is($r->{message}, 'boom in get', 'proxy test: an exception text is passed through');
+
+    # no error text at all: the translated fallback, never an English literal
+    for my $mode (5, 6) {
+        $die_in_http = $mode;
+        ($r, $n) = $test_endpoint->(type => 'http', host => 'h', port => '3128');
+        is($r->{status}, 'error', "proxy test: textless failure (mode $mode) answers error");
+        is($r->{message}, 'S:PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED',
+            "proxy test: textless failure (mode $mode) gets the translated fallback");
+        is($n, 1, "proxy test: textless failure (mode $mode) replies once");
+    }
+    $die_in_http = 0;
+
+    # CSRF
+    {
+        @Slim::Web::HTTP::http_responses = ();
+        my $res = FakeSettingsResponse->new(request => FakeSettingsRequest->new(method => 'GET', headers => {}, content => ''));
+        my $before = $http_calls;
+        Plugins::SpotOn::Settings::_proxyTestHandler('http_client_pt', $res);
+        is($res->code, 403, 'proxy test: a request without the CSRF header is refused');
+        is($http_calls, $before, 'proxy test: a refused request makes no network request');
+    }
+
+    # registration through the route table
+    {
+        Slim::Web::Pages::reset_calls();
+        Plugins::SpotOn::Settings->new();
+        my $h = resolve_raw_route(\@Slim::Web::Pages::registered_raw, 'plugins/SpotOn/settings/proxy/test');
+        is($h, \&Plugins::SpotOn::Settings::_proxyTestHandler, 'proxy test: route resolves to _proxyTestHandler');
+        ok(defined resolve_raw_route(\@Slim::Web::Pages::registered_raw, 'plugins/SpotOn/settings/clearLogs'),
+           'proxy test: registering the route did not displace clearLogs');
+    }
+
+    # the restart hook covers the three proxy prefs
+    {
+        open(my $fh, '<', "$project_dir/Plugins/SpotOn/Plugin.pm") or die $!;
+        my $src = do { local $/; <$fh> };
+        close $fh;
+        my ($names) = $src =~ /\},\s*((?:'[A-Za-z]+',?\s*)+)\);\s*\n\s*\}\s*\n\s*# Phase 27/;
+        $names //= '';
+        for my $n (qw(diagnosticMode networkProxyType networkProxyHost networkProxyPort)) {
+            like($names, qr/'$n'/, "proxy: the daemon restart hook covers $n");
+        }
+    }
+
+    # template wiring (it cannot be rendered here)
+    {
+        my $html_file = "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/basic.html";
+        open(my $fh, '<', $html_file) or die $!;
+        my $html = do { local $/; <$fh> };
+        close $fh;
+        like($html, qr/name="pref_networkProxyType"/, 'proxy template: type select');
+        like($html, qr/name="pref_networkProxyHost"/, 'proxy template: host field');
+        like($html, qr/name="pref_networkProxyPort"/, 'proxy template: port field');
+        like($html, qr{/plugins/SpotOn/settings/proxy/test}, 'proxy template: test endpoint called');
+        like($html, qr/networkProxyErrors\.host/, 'proxy template: host error shown');
+        like($html, qr/proxyBinaryUnsupported/, 'proxy template: unsupported-binary warning');
+        like($html, qr/PLUGIN_SPOTON_NETWORK_PROXY_TEST_OK/, 'proxy template: test ok text');
+        like($html, qr/data-failed-text="\[% 'PLUGIN_SPOTON_NETWORK_PROXY_TEST_FAILED' \| string \| html %\]"/,
+            'proxy template: translated failure text in a data attribute');
+        my ($fn) = $html =~ /(function spotonProxyTest\(\).*?\n\t\}\n)/s;
+        ok(defined $fn && $fn =~ /textContent/ && $fn !~ /innerHTML/, 'proxy template: the test result is written with textContent, never innerHTML');
+        ok(defined $fn && $fn =~ /dataset\.failedText/ && $fn !~ /Request failed/,
+            'proxy template: the JS fallback is the translated text, not an English literal');
+    }
 }
 
 done_testing();

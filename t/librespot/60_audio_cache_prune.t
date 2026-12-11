@@ -122,6 +122,13 @@ sub getClient { return $FAKE_CLIENT; }
 1;
 END
 
+# Net.pm (loaded by the proxy guard) compiles against the LMS HTTP class.
+write_stub($stub_dir, 'Slim::Networking::SimpleAsyncHTTP', <<'END');
+package Slim::Networking::SimpleAsyncHTTP;
+sub new { return bless {}, shift }
+1;
+END
+
 write_stub($stub_dir, 'Slim::Utils::Network', <<'END');
 package Slim::Utils::Network;
 sub serverAddr { return '127.0.0.1'; }

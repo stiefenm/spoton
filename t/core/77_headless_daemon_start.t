@@ -88,7 +88,7 @@ like($outside, qr/setTimer\(\s*\$class\s*,\s*Time::HiRes::time\(\)\s*\+\s*4\s*,\
     '79-61 WR-02: initPlugin arms _startUnifiedDaemons at +4 s outside the WEBUI block (headless LMS starts daemons)');
 unlike($webui, qr/'diagnosticMode'/,
     '79-61 WR-02: the diagnosticMode pref watcher is not inside the main::WEBUI block');
-like($outside, qr/\}\s*,\s*'diagnosticMode'\s*\)/,
+like($outside, qr/\}\s*,\s*'diagnosticMode'(?:\s*,\s*'networkProxy\w+')*\s*\)/,
     '79-61 WR-02: the diagnosticMode pref watcher is registered outside the WEBUI block');
 
 like($outside, qr/if \( !main::SCANNER \) \{\s*(?:#[^\n]*\n\s*)*Slim::Utils::Timers::killTimers\(\$class, \\&_startUnifiedDaemons\)/,

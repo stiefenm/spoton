@@ -155,7 +155,7 @@ sub _statusDataHandler {
 }
 
 # collectAll() -- the payload of /plugins/SpotOn/status/data: daemons, api, errors, tokens, madeForYou, libraryMeta,
-# system, authHealth. Each collector is eval-guarded so a broken module or missing method at startup returns partial
+# network, system, authHealth. Each collector is eval-guarded so a broken module or missing method at startup returns partial
 # data rather than crashing the caller (CR-01).
 sub collectAll {
     my %data;
@@ -211,6 +211,12 @@ sub collectAll {
         main::INFOLOG && $log->is_info && $log->info("Status: libraryMetaStatus failed: $@");
     }
 
+    # --- Network: direct or via the configured proxy (passive prefs read, no request) ---
+    $data{network} = eval { _collectNetwork() } // {};
+    if ($@) {
+        main::INFOLOG && $log->is_info && $log->info("Status: _collectNetwork failed: $@");
+    }
+
     # --- System info (D-05: cached, computed once) ---
     $data{system} = eval { _systemInfo() } // {};
     if ($@) {
@@ -235,6 +241,30 @@ sub collectAll {
     $data{authHealth} = \%authHealth;
 
     return \%data;
+}
+
+# _collectNetwork() -> { mode, proxy, blocked, title, label, level }
+# mode is 'direct' or 'proxy'; proxy is "host:port" (IPv6 host in brackets) or undef; blocked is
+# Net::proxyBlockedReason (undef or 'binary_no_proxy'). title/label/level feed the status page row; the label is
+# built here from the strings so the page script carries no translated text. Holds no credential: the proxy has none.
+sub _collectNetwork {
+    require Plugins::SpotOn::Net;
+    require Slim::Utils::Strings;
+
+    my $cur     = Plugins::SpotOn::Net::currentProxy();
+    my $blocked = Plugins::SpotOn::Net::proxyBlockedReason();
+    my $title   = Slim::Utils::Strings::string('PLUGIN_SPOTON_STATUS_NETWORK');
+
+    unless ($cur) {
+        return { mode => 'direct', proxy => undef, blocked => undef, title => $title, level => 'ok',
+                 label => Slim::Utils::Strings::string('PLUGIN_SPOTON_STATUS_DIRECT') };
+    }
+
+    (my $hostPort = $cur->{url} // '') =~ s{^[a-z]+://}{}i;
+    my $label = Slim::Utils::Strings::string('PLUGIN_SPOTON_STATUS_VIA_PROXY', $hostPort);
+    $label .= ' (' . Slim::Utils::Strings::string('PLUGIN_SPOTON_STATUS_BLOCKED') . ')' if $blocked;
+    return { mode => 'proxy', proxy => $hostPort, blocked => $blocked, title => $title,
+             level => ($blocked ? 'warn' : 'ok'), label => $label };
 }
 
 # _libraryMetaRow($status)

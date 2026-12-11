@@ -95,6 +95,36 @@ With the Soloist backend, each player is paired once, in addition to the account
 
 In a sync group only the group's master runs a Soloist daemon; pair and select the master. If the player is not listed in the Spotify app, see [mDNS / ZeroConf and Pairing](#mdns--zeroconf-and-pairing).
 
+## Using a proxy
+
+**When to use it:** your network cannot reach Spotify directly (restricted region, corporate or ISP filtering) but you have an HTTP proxy that can. Any HTTP proxy that supports `CONNECT` works, for example Squid, tinyproxy, or the HTTP port of an xray/sing-box/Clash client.
+
+**Setup:** in SpotOn Settings, open **Network proxy**, keep **Type** at *HTTP (CONNECT)*, enter the **Host** (a name, an IPv4 address or an IPv6 address) and the **Port** (for example `3128`), and press **Test**. Leave the host empty for a direct connection. When you save a changed proxy (set, changed, or cleared), the running SpotOn daemons restart within a few seconds to pick it up, even during playback; saving without changing it does not restart them. Invalid values are reported next to the field and nothing is saved.
+
+**What goes through the proxy:** all SpotOn traffic to Spotify: the librespot helper, Soloist (SpotOn hands it the proxy when it starts it, and ignores any `HTTPS_PROXY` in the LMS environment when the field is empty), the plugin's own requests, and account pairing. The **Network** line on the status page and the `Network proxy:` line of the diagnostic report show `direct` or the proxy in use.
+
+**Limitations:**
+- Port 80 is not supported (the playback binary cannot use a port-80 proxy); use another port.
+- SOCKS (`socks5://`) is not supported. SOCKS clients such as xray, sing-box, or Clash can usually expose an additional HTTP proxy port; use that one.
+- Proxy authentication (`user:pass@`) is not supported yet.
+- There is no automatic fallback: if the proxy fails, SpotOn does not connect directly.
+- An account pairing that is already running keeps the route it started with; start it again after changing the proxy.
+- Cover images (`i.scdn.co`) are fetched by your browser, players, or the LMS image proxy and load directly, not through this proxy.
+- LMS's own **Web proxy** setting is unrelated; LMS ignores it for HTTPS anyway. Use the SpotOn fields.
+- The network proxy is tested with LMS 9.x.
+
+**Log messages** (all transport errors start with `proxy: `):
+- `proxy: CONNECT rejected: 403 Forbidden` - the proxy refused the tunnel; check its `Allow` / ACL rules and that the port to Spotify (443) is permitted
+- `proxy: timeout` - no answer within 5 seconds; wrong host/port, firewall, or the proxy is down. Also when the proxy accepts the tunnel but nothing comes through it (for example an xray/sing-box/Clash HTTP port whose upstream is down)
+- `proxy: cannot connect to <host>:<port>: ...` - the TCP connection to the proxy failed (for example `Connection refused`: nothing listens on that port; or a timeout: the host is unreachable)
+- `proxy: unreachable (recent failure, retry in Ns)` - the proxy timed out or refused the connection less than 30 seconds ago, so SpotOn does not wait for it again until then (this keeps LMS responsive); the **Test** button always tries for real
+- `proxy: connection closed` - the proxy closed the connection before replying
+- `proxy: malformed response` - the address is not an HTTP proxy (for example a SOCKS port)
+- `proxy: TLS setup failed: ...` - the encrypted connection could not be prepared (local TLS/OpenSSL problem in LMS's Perl, before anything is sent)
+- `proxy: TLS handshake failed: ...` - the tunnel was established but the connection to Spotify failed inside it
+
+**Log error "proxy is configured but SpotOn binary lacks proxy support":** a proxy is configured, but the chosen librespot helper was built without proxy support. SpotOn refuses to start the librespot daemon rather than connect directly, and the **Network** row on the status page shows `(librespot blocked: ...)`. Select the bundled helper in Settings, or clear the proxy. Account pairing needs the same support: with a helper that lacks it, pairing stops at once with "Account pairing needs proxy support in the librespot helper - select the bundled helper or clear the proxy." instead of waiting until it times out. (The same log text appears as "-- not starting pairing".)
+
 ## Collecting Diagnostic Data
 
 SpotOn can write a single text file with everything support needs: system and player information, the status of the Spotify sign-in and the daemons, the transcoding rules, the recent errors, the daemon logs and the matching lines of the LMS server log. It works without enabling anything.

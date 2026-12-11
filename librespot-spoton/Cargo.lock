@@ -2555,6 +2555,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "url",
 ]
 
 [[package]]

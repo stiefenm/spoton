@@ -628,11 +628,26 @@ footer {
         body.appendChild(createMetricRow(lm.title || '', lm.label, cls));
     }
 
+    // Network (feature/network-proxy-4x): one passive row in the System card from collectAll()'s network (direct or via
+    // the configured proxy). The label is built server-side from the strings; textContent only.
+    function renderNetwork(data) {
+        var n = data.network;
+        if (!n || !n.label) return;
+        var body = document.getElementById('system-body');
+        var old = document.getElementById('network-row');
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        var cls = n.level === 'ok' ? 'dot-alive' : (n.level === 'warn' ? 'dot-warn' : 'dot-unknown');
+        var row = createMetricRow(n.title || '', n.label, cls);
+        row.id = 'network-row';
+        body.appendChild(row);
+    }
+
     function render(data) {
         renderDaemon(data);
         renderApi(data);
         renderErrors(data);
         renderSystem(data);
+        renderNetwork(data);
         renderAuthHealth(data);
         renderMadeForYou(data);
         renderLibraryMeta(data);

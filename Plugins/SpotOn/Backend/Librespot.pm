@@ -22,7 +22,7 @@ use JSON::XS::VersionOneAndTwo;
 
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
-use Slim::Networking::SimpleAsyncHTTP;
+require Plugins::SpotOn::Net;
 
 my $prefs = preferences('plugin.spoton');
 my $log   = logger('plugin.spoton');
@@ -444,7 +444,7 @@ sub _sendControlCommand {
     );
     $log->warn("[DIAG] control_cmd_sent: mac=" . $mac . " endpoint=$endpoint body=$jsonBody") if $prefs->get('diagnosticMode');
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    my $http = Plugins::SpotOn::Net->http(
         sub {
             main::DEBUGLOG && $log->is_debug && $log->debug("_sendControlCommand: $endpoint OK");
             $log->warn("[DIAG] control_cmd_ok: mac=" . $mac . " endpoint=$endpoint") if $prefs->get('diagnosticMode');
@@ -713,7 +713,7 @@ sub transferBack {
     $log->warn("[DIAG] control_cmd_sent: mac=" . $mac . " endpoint=/control/transfer body={}") if $prefs->get('diagnosticMode');
 
     weaken(my $weakClient = $client);
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    my $http = Plugins::SpotOn::Net->http(
         sub {
             # 204: dispatched. The record may already be gone (the session's start can
             # arrive before this callback is processed) - then nothing is armed.

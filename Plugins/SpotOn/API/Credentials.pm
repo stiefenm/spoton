@@ -272,7 +272,7 @@ sub pairingDeviceName {
 
 # startPairing($class)
 # -> (1) on started, or (0, $reason) with reason in:
-#    already_running | just_paired | no_binary | no_capability | spawn_failed
+#    already_running | just_paired | no_binary | no_capability | binary_no_proxy | spawn_failed
 #
 # 85-10 (D-05): account-less. There is no account to name before the pairing:
 # the account is CREATED from the credentials the Spotify app hands over
@@ -305,6 +305,15 @@ sub startPairing {
         return (0, 'no_capability');
     }
 
+    # Fail closed: a proxy is configured but the binary cannot take --proxy.
+    # Refuse instead of letting the pairing session connect directly; the
+    # settings page shows the reason rather than waiting for the timeout.
+    require Plugins::SpotOn::Net;
+    if (Plugins::SpotOn::Net::proxyBlockedReason()) {
+        $log->error("Credentials: proxy is configured but SpotOn binary lacks proxy support -- not starting pairing");
+        return (0, 'binary_no_proxy');
+    }
+
     my $name = $class->pairingDeviceName();
 
     # D-01 isolation: pairing output lands in a staging dir first, never in a
@@ -327,6 +336,7 @@ sub startPairing {
             $helperPath, '-n', $name,
             '--cache', $stagingDir,
             '--discover-once',
+            Plugins::SpotOn::Net::binaryProxyArgs(),
         );
     };
     if ($@ || !$proc) {
