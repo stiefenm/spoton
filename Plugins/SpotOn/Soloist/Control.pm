@@ -4276,15 +4276,15 @@ sub _capturePreResetAnchor {
 # _nearTitleEnd($self, $uri) -- 84.2-02 (D-15), pure: 1 when the pre-reset
 # anchor of $uri, carried forward along the daemon's clock (timestamp_ms;
 # wall clock as a fallback) when it was moving, lies within
-# CONTEXT_END_NEAR_MS of the known duration; else 0. An anchor of another
-# uri, an unknown duration or no capture -> 0. No upper bound by design: a
+# CONTEXT_END_NEAR_MS of the effective duration (_effectiveDuration: the smaller
+# of LMS's and the daemon's file length, 97-02 per D-05); else 0. An anchor of
+# another uri, an unknown duration or no capture -> 0. No upper bound by design: a
 # stale speed-1 anchor means the daemon kept playing.
 sub _nearTitleEnd {
     my ($self, $uri) = @_;
     my $pre = $self->observed->{preResetAnchor};
     return 0 unless ref($pre) eq 'HASH' && defined $uri && defined $pre->{uri} && $pre->{uri} eq $uri;
-    my $meta = $self->observed->{meta};
-    my $dur  = (ref($meta) eq 'HASH' && ref($meta->{$uri}) eq 'HASH') ? $meta->{$uri}{duration} : undef;
+    my $dur = $self->_effectiveDuration($uri);
     return 0 unless defined $dur && $dur > 0;
     my $pos = $pre->{position_ms};
     return 0 unless defined $pos;
@@ -4456,7 +4456,7 @@ sub _forwardBrowseTransport {
 # paused` (playback_state or position_sync, whose anchor was just written).
 # The context-end shape (anchor reset to <= CONTEXT_END_RESET_MS, not moving,
 # near the title's known end -- the same evidence _maybeContextEnd plants on)
-# is never forwarded; neither is that shape when the title's duration is unknown
+# is never forwarded; neither is that shape when the title's effective duration is unknown
 # (D-33 WR-01: no evidence either way). A candidate older than 2 s (no position frame came) is
 # dropped, not forwarded: a missed app pause is cheap, a pause LMS did not
 # ask for at a context end wedges the list.
@@ -4478,15 +4478,15 @@ sub _settleBrowsePause {
     # D-33 WR-01 (79-44 Fable review): in the reset shape (anchor <= CONTEXT_END_RESET_MS,
     # not moving) the near-end test is the only evidence, and it answers 0 without a known
     # duration. Unknown is "not decidable", never "an app pause": the carrier's own marker
-    # and a missing duration both keep the shape from being forwarded.
+    # and a missing duration both keep the shape from being forwarded. "Unknown" means
+    # neither side knows the length (_effectiveDuration, 97-02 per D-05b).
     my $a = $self->observed->{anchor};
     if (ref($a) eq 'HASH' && defined $a->{position_ms}
         && $a->{position_ms} <= CONTEXT_END_RESET_MS && !$a->{speed})
     {
         return if ($self->observed->{contextEndPlanted} // '') eq $uri;
         return if $self->_nearTitleEnd($uri);
-        my $meta = $self->observed->{meta};
-        return unless ref($meta) eq 'HASH' && ref($meta->{$uri}) eq 'HASH' && ($meta->{$uri}{duration} // 0) > 0;
+        return unless ($self->_effectiveDuration($uri) // 0) > 0;
     }
 
     $self->wanted->{playing} = 0;
@@ -4776,8 +4776,9 @@ sub _forwardBrowseSkip {
 # for the new one, and no command of Control's own explains it. The frames of
 # a natural advance onto that same prefetched title are identical (79-D34-RULE.md
 # C vs the prefetch hit); only the position tells them apart, so the previous
-# title must be known to have been far from its end. An unknown length or
-# position is left to LMS (it advances by itself): a missed app next is cheap,
+# title must be known to have been far from its end (the effective duration,
+# _effectiveDuration: the smaller of LMS's and the daemon's file length, 97-02 per
+# D-05). An unknown length or position is left to LMS (it advances by itself): a missed app next is cheap,
 # a skip LMS did not ask for cuts a title off.
 sub _forwardBrowseNext {
     my ($self, $uri, $prev, $queuedByUsMatch) = @_;
@@ -4786,8 +4787,7 @@ sub _forwardBrowseNext {
     my $wantedUri = $self->_browseTransportAllowed;
     return 0 unless defined $wantedUri && defined $prev && $prev eq $wantedUri && $uri ne $wantedUri;
 
-    my $meta = $self->observed->{meta};
-    my $dur  = (ref($meta) eq 'HASH' && ref($meta->{$prev}) eq 'HASH') ? $meta->{$prev}{duration} : undef;
+    my $dur  = $self->_effectiveDuration($prev);
     my $pos  = $self->_anchorPositionMs($prev);
     return 0 unless defined $dur && $dur > 0 && defined $pos;
     return 0 if $pos >= $dur * 1000 - CONTEXT_END_NEAR_MS;
@@ -6514,6 +6514,27 @@ sub _effectiveDuration {
     return $min;
 }
 
+# _titleRemainingMs($self, $uri, $posMs) -- 97-01 (D-04, R1): the real remaining time of the title in integer ms:
+# the daemon's file length first (meta.daemon_duration, what the Soloist actually plays), else _effectiveDuration.
+# Floored at 0. undef when uri or position is undefined or neither side knows the length. Only the remaining-time
+# readers use it (the end-gap mark); the guard _hangNearEnd stays on _effectiveDuration (the smaller value), so the
+# replay suppression never shrinks below what 93-01 shipped.
+sub _titleRemainingMs {
+    my ($self, $uri, $posMs) = @_;
+
+    return undef unless defined $uri && defined $posMs;
+    my $meta = $self->observed->{meta};
+    my $m    = (ref($meta) eq 'HASH' && ref($meta->{$uri}) eq 'HASH') ? $meta->{$uri} : undef;
+    return undef unless $m;
+    my $dur  = (defined $m->{daemon_duration} && $m->{daemon_duration} > 0)
+        ? $m->{daemon_duration}
+        : $self->_effectiveDuration($uri);
+    return undef unless defined $dur && $dur > 0;
+    my $remaining = int($dur * 1000 - $posMs);
+    $remaining = 0 if $remaining < 0;
+    return $remaining;
+}
+
 # _hangNearEnd($self, $uri, $posMs) -- 79-78 D-50 / 261111-vi4: 1 when the title's duration is known
 # (_effectiveDuration, seconds) and $posMs lies within HANG_END_MARGIN_MS of its end, else 0. An unknown
 # duration (no meta entry, no duration, 0) or an undefined uri/position is 0: the old behaviour.
@@ -6605,10 +6626,8 @@ sub _postNearEnd {
     my $leftHead = ref($lms) eq 'HASH' && $lms->{ $head->{uri} } && ref($left) eq 'HASH'
         && defined $head->{uid} && ($left->{ $head->{uid} } // '') eq $head->{uri};
     return unless $ownHead || $leftHead;
-    my $dur  = $self->_effectiveDuration($uri);    # 93-01 (D-07a, R2): min(LMS, daemon file length)
-    return unless defined $dur && $dur > 0;
-    my $remaining = int($dur * 1000 - $posMs);
-    $remaining = 0 if $remaining < 0;
+    my $remaining = $self->_titleRemainingMs($uri, $posMs);    # 97-01 (D-04, R1): the file's remaining time, daemon length first
+    return unless defined $remaining;
     # Fable recheck N-05: the shim refused a mark for this title as not the end gap (not_end, a stall
     # further from the end than its sink depth). The same stall again would be refused again; only a
     # position nearer the end (the true end gap) is posted.
@@ -6769,7 +6788,9 @@ sub _playerBufferLead {
 # marker, no pref or constant that switches it); where the player reports none nothing is posted. The bound target +
 # CONNECT_UNDERREAD_MS holds while the read lies at most that far below the real lead; a raw read that is lower than the
 # budget below 0 proves it blown (the real lead cannot be negative), so it posts nothing (`lead unknown`).
-# ff is the target minus the lead, never above what is left of the title and never below 0. Returns the INFO line it
+# ff is the target minus the lead, never above what is left of the title and never below 0. What is left is the file's own remaining
+# time (_titleRemainingMs: the daemon's file length first, else _effectiveDuration; 97-03 per D-07), while the near-end bound (_hangNearEnd)
+# and the end shape (_connectLeadEndShape) keep the minimum. Returns the INFO line it
 # wrote (the tests read it; INFOLOG is a constant 0 there), undef where nothing was decided.
 # 95.1-01 (WR-03, the budget contract of plan 95.1-01): per lead generation (the span between two LMS stream restarts: a seek in LMS,
 # or LMS asking for a title with its players stopped) the reads are held against the top-up applied between them (_connectLeadCheck).
@@ -6821,9 +6842,7 @@ sub _connectLeadTopUp {
             && abs($posMs - $anchor->{position_ms}) >= FROZEN_POSITION_TOLERANCE_MS
             && !$self->_connectLeadEndShape($uri, $posMs, $expected);
     }
-    my $dur = $self->_effectiveDuration($uri);
-    my $remaining = int($dur * 1000 - $posMs);
-    $remaining = 0 if $remaining < 0;
+    my $remaining = $self->_titleRemainingMs($uri, $posMs);    # 97-03 (D-07): the file's own remaining time
     return undef if $remaining > $self->_connectLeadSinkMs + CONNECT_LEAD_STALL_MS;    # 95.1-01 WR-03: a stall frame above the sink depth is no title end
 
     my ($state, $lead, $raw) = $self->_playerBufferLead($uri, $remaining);
@@ -7623,8 +7642,10 @@ sub _onFramePlaybackState {
             # The daemon's own file length is kept apart in meta.daemon_duration, written from EVERY frame that
             # carries a positive value (latest wins), whether or not LMS supplied one: the Soloist plays a FILE
             # whose length differs from LMS's catalog length by several seconds for some titles (5 of 40 titles on
-            # 2026-11-27 on the Pi, 0d42: LMS 534.666 s, file 528.320 s). Only the two end decisions read it,
-            # through _effectiveDuration (the smaller value). It must not go through noteDuration: that releases
+            # 2026-11-27 on the Pi, 0d42: LMS 534.666 s, file 528.320 s). Only the end decisions read it,
+            # through _effectiveDuration (the smaller value) for the guard and, since 97-02 (D-05, D-05b), for the
+            # sibling readers _nearTitleEnd, _forwardBrowseNext and the known-check of _settleBrowsePause, and through
+            # _titleRemainingMs (the file length first, 97-01 D-04) for the end-gap mark's remaining time. It must not go through noteDuration: that releases
             # a held successCb and is overwritten by every LMS call.
             if (ref($playback) eq 'HASH' && defined $playback->{duration_ms} && $playback->{duration_ms} > 0) {
                 $self->observed->{meta}{$uri}{daemon_duration} = $playback->{duration_ms} / 1000;

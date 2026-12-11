@@ -4846,9 +4846,10 @@ sub ch_run {
     $ctl->observed->{queueHead}  = { uri => $CH_NEXT };
     $ctl->observed->{queuedByUs} = { $CH_NEXT => 1 };
     @IO::Socket::INET::NEAR_END_WRITES = ();
-    d50_feed($ctl, \@f, 13, 13);
-
     my %r;
+    d50_feed($ctl, \@f, 13, 13);
+    { my $ne = $ctl->observed->{nearEnd}; $r{ne_rem} = ref($ne) eq 'HASH' ? $ne->{remaining_ms} : undef; }
+
     $r{track}   = $ctl->observed->{track};
     $r{armed}   = $ctl->observed->{hangWatch} ? 1 : 0;
     $r{lms_dur} = $ctl->observed->{meta}{$CH_URI}{duration};
@@ -4888,14 +4889,14 @@ sub ch_run {
 }
 
 # CH-C (reverse deviation, the 5jkm numbers: LMS 173.746 s SHORTER than the file 177.693 s; stall = eof 178193 - 3408).
-# Under R2 both end decisions read the minimum, which is LMS's value: the guard holds (no watch), and the mark keeps
-# today's clamped ms=0. R1 (daemon first) would post the true remaining 2908; that flip is the recorded follow-up
-# (.planning/todos/pending/2026-11-27-d50-reverse-deviation-and-sibling-readers.md): this is the pin to flip.
+# The guard reads the minimum, which is LMS's value: it holds (no watch). The end-gap mark carries the file's
+# remaining time (daemon file length first, 97-01 per D-04), 2908 ms, not LMS's clamped 0.
 {
     my $r = ch_run(mac => 'aa:bb:cc:dd:ee:a3', lms => 173.746, cat_ms => 174000, file_ms => 177693, stall_ms => 174785);
     ok(!$r->{armed}, "93-01 CH-C: LMS shorter than the file -> the guard holds (no watch)");
     is($r->{plays}, 0, "93-01 CH-C: no replay play");
-    is($r->{near_end_ms}, 0, "93-01 CH-C: R2 keeps LMS's clamped ms=0 (R1 would give 2908, follow-up)");
+    is($r->{near_end_ms}, 2908, "97-01 CH-C: the end-gap mark carries the file's remaining (177693 - 174785 = 2908 ms), not LMS's clamped 0");
+    is($r->{ne_rem}, 2908, "97-01 CH-C: the recorded mark (nearEnd.remaining_ms) equals the posted ms");
 }
 
 # CH-D (control): a REAL mid-title stall far from both ends is still answered, also with the incident's mismatch.
@@ -4914,6 +4915,112 @@ sub ch_run {
     ok(!$r->{armed}, "93-01 CH-E: the late LMS value does not undo the daemon's file length: no watch");
     is($r->{plays}, 0, "93-01 CH-E: no replay play");
     is($r->{near_end_ms}, 2908, "93-01 CH-E: the mark carries 2908 ms");
+}
+
+# CH-C2 (concurrency edge, 97-01): the 5jkm numbers with the LMS value arriving AFTER the daemon's frames (noteDuration,
+# unconditional overwrite of meta.duration). The mark stays the file's remaining 2908 ms, meta.duration stays LMS-first,
+# and the recorded mark equals the posted ms (the later not_end comparison reads the same number).
+{
+    my $r = ch_run(mac => 'aa:bb:cc:dd:ee:a6', lms => 173.746, cat_ms => 174000, file_ms => 177693, stall_ms => 174785, late => 1);
+    ok(!$r->{armed}, "97-01 CH-C2: the late LMS value does not arm a watch");
+    is($r->{near_end_ms}, 2908, "97-01 CH-C2: the mark carries the file's remaining 2908 ms");
+    is($r->{lms_dur}, 173.746, "97-01 CH-C2: meta.duration reads the late LMS value (LMS-first unchanged)");
+    is($r->{ne_rem}, 2908, "97-01 CH-C2: the recorded mark equals the posted ms");
+}
+
+# CH-F (empty edge, 97-01): the 5jkm numbers with a daemon that reports no length at all: the LMS value decides as before,
+# one mark with the clamped ms=0.
+{
+    my $r = ch_run(mac => 'aa:bb:cc:dd:ee:a7', lms => 173.746, cat_ms => 174000, file_ms => 177693, stall_ms => 174785, nodur => 1);
+    is($r->{near_end_n}, 1, "97-01 CH-F: a daemon without a length still gets one mark (LMS fallback)");
+    is($r->{near_end_ms}, 0, "97-01 CH-F: the LMS value alone posts ms=0 as before");
+}
+
+# RM table (97-01): _titleRemainingMs over the helper's value table, each row hand-seeded (a pure reader, as D50-22).
+{
+    my $rm = sub {
+        my ($m, $uri, $pos) = @_;
+        my ($ctl) = fresh_control(mac => 'aa:bb:cc:dd:ee:a8', observed => { meta => $m });
+        return $ctl->_titleRemainingMs($uri, $pos);
+    };
+    my $e = sub { return { $CH_URI => { @_ } }; };
+    is($rm->($e->(duration => 173.746, daemon_duration => 177.693), $CH_URI, 174785), 2908, "97-01 RM-1: LMS shorter than the file -> the file's remaining");
+    is($rm->($e->(duration => 534.666, daemon_duration => 528.320), $CH_URI, 525412), 2908, "97-01 RM-2: file first also when the file is shorter");
+    is($rm->($e->(duration => 173.746), $CH_URI, 174785), 0, "97-01 RM-3: no daemon length -> LMS fallback, floored at 0");
+    is($rm->($e->(duration => 173.746, daemon_duration => 0), $CH_URI, 170000), 3746, "97-01 RM-4: a daemon value of 0 counts as unknown");
+    is($rm->($e->(daemon_duration => 177.693), $CH_URI, 174785), 2908, "97-01 RM-5: no LMS length -> the daemon's");
+    is($rm->($e->(), $CH_URI, 174785), undef, "97-01 RM-6: neither side known -> undef");
+    is($rm->($e->(duration => 173.746, daemon_duration => 177.693), $CH_URI, 180000), 0, "97-01 RM-7: past the end -> 0");
+    is($rm->($e->(duration => 173.746, daemon_duration => 177.693), undef, 174785), undef, "97-01 RM-8: uri undef -> undef");
+    is($rm->($e->(duration => 173.746, daemon_duration => 177.693), $CH_URI, undef), undef, "97-01 RM-8: position undef -> undef");
+    is($rm->({}, $CH_URI, 174785), undef, "97-01 RM-9: no meta entry for the uri -> undef");
+}
+
+# --- 97-02 (D-05, IN-01 margin): _forwardBrowseNext judges the end of the previous title on the effective duration
+# (the smaller of LMS's and the daemon's file length). With LMS 536.0 s and a file of 528.320 s the daemon's own change at
+# the natural end (anchor 525412 ms, speed 0) is NOT an app Next. The incident's own LMS 534.666 s holds on the base by
+# 746 ms (characterization); the boundary is LMS - file > 7092 ms.
+# in01_run(mac, lms (s) [, stall (ms), nodur]) -> { ret, fw (forwarded `playlist index +1`), pos, daemon, ws }. The LMS value
+# enters through requestTrack opts.duration, never by hand-seeding meta (93-01 addendum C); the file length through frames 8 and 12.
+sub in01_run {
+    my (%a) = @_;
+    my @f = ch_frames(cat_ms => 535000, file_ms => 528320, stall_ms => ($a{stall} // 525412), nodur => $a{nodur});
+    my ($ctl, $daemon, $ws) = d50_session($a{mac}, $CH_URI, $f[0][0] - 0.05, no_request => 1, observed => { meta => {} });
+    d50_at($f[0][0] - 0.05, sub { $ctl->requestTrack($CH_URI, 0, { duration => $a{lms} }); });
+    d50_feed($ctl, \@f, 0, 13);
+    $ctl->observed->{queuedByUs} = { $CH_NEXT => 1 };
+    d34_reset();
+    local $Slim::Player::Source::PLAYMODE = 'play';
+    my $ret = $ctl->_forwardBrowseNext($CH_NEXT, $CH_URI, 1);
+    my @fw  = grep { $_->[0] eq 'playlist' && $_->[1] eq 'index' && $_->[2] eq '+1' } d34_forwarded();
+    my $pos = $ctl->_anchorPositionMs($CH_URI);
+    d50_done($ctl);
+    Slim::Utils::Timers::killTimers($ctl, \&Plugins::SpotOn::Soloist::Control::_earlyEndFallback);
+    Slim::Utils::Timers::killTimers($ctl, \&Plugins::SpotOn::Soloist::Control::_outcomeWaitFire);
+    return { ret => $ret, fw => scalar(@fw), pos => $pos, daemon => $daemon, ws => $ws };
+}
+
+{
+    my $r = in01_run(mac => 'aa:bb:cc:dd:97:01', lms => 534.666);
+    is($r->{fw}, 0, "97-02 IN01-a: LMS 534.666 s, file 528.320 s, anchor 525412: the daemon's own change is not forwarded");
+}
+{
+    my $r = in01_run(mac => 'aa:bb:cc:dd:97:02', lms => 536.0);
+    is($r->{pos}, 525412, "97-02 IN01-b setup: the anchor sits at 525412");
+    is($r->{fw}, 0, "97-02 IN01-b: LMS 536.0 s (7.7 s beyond the file) must not forward the daemon's own change as an app Next");
+}
+{
+    my $r = in01_run(mac => 'aa:bb:cc:dd:97:03', lms => 528.320);
+    is($r->{fw}, 0, "97-02 IN01-c: LMS equal to the file -> not forwarded");
+}
+{
+    my $r = in01_run(mac => 'aa:bb:cc:dd:97:04', lms => 536.0, stall => 200000);
+    is($r->{fw}, 1, "97-02 IN01-d: an app Next mid-title (200000 ms) with the same mismatch is still forwarded exactly once");
+}
+{
+    my $r = in01_run(mac => 'aa:bb:cc:dd:97:05', lms => 536.0, nodur => 1);
+    is($r->{fw}, 1, "97-02 IN01-e: a daemon without any length leaves LMS's value deciding as before (forwarded)");
+}
+
+# 97-02 NTE table (D-05): _nearTitleEnd over the two sides' values, pre-reset anchor at 180000 ms, not moving. A pure reader,
+# so both fields are hand-seeded (as D50-22); "none" means the key is absent.
+{
+    my $nte = sub {
+        my ($n, %m) = @_;
+        my ($ctl) = fresh_control(
+            mac      => "aa:bb:cc:dd:97:1$n",
+            observed => {
+                meta          => { $CH_URI => { %m } },
+                preResetAnchor => { uri => $CH_URI, position_ms => 180000, speed => 0, timestamp_ms => 1, seen_hr => 1, reset_ts => 2, reset_hr => 2 },
+            },
+        );
+        return $ctl->_nearTitleEnd($CH_URI);
+    };
+    is($nte->(1, duration => 200, daemon_duration => 188), 1, "97-02 NTE-1: LMS 200 / file 188 / pre-reset 180000 -> 1 (the file's end decides)");
+    is($nte->(2, duration => 188, daemon_duration => 200), 1, "97-02 NTE-2: LMS 188 / file 200 -> 1 (the smaller value)");
+    is($nte->(3, daemon_duration => 188), 1, "97-02 NTE-3: no LMS length, file 188 -> 1 (the daemon decides)");
+    is($nte->(4, duration => 200), 0, "97-02 NTE-4: LMS 200, no file length -> 0");
+    is($nte->(5), 0, "97-02 NTE-5: neither side known -> 0");
 }
 
 # --- 93-01 (D-07b): the deadline of 4000 ms and the natural end WITHOUT any usable duration.
@@ -4985,9 +5092,19 @@ sub ns_done {
 # The D50-19 shape: duration 12.195 s, the real 9195 ms stall frame sits 3.0 s before the end.
 # ============================================================
 my $EE_NEXT = 'spotify:track:eeNextTitle0000000000';
+# ee_frames() -- the midtitle frames with the daemon's file length equal to the 12.195 s the EE cells seed (97-01 per D-04: the fixture was inconsistent, the expectations stay).
+sub ee_frames {
+    my @f = map { [ $_->[0], d50_clone($_->[1]) ] } d50_frames('d50-hang-midtitle.frames');
+    for my $fr (@f) {
+        my $it = $fr->[1]{item};
+        next unless ref($it) eq 'HASH' && ref($it->{decorations}) eq 'HASH' && ref($it->{decorations}{playback}) eq 'HASH';
+        $it->{decorations}{playback}{duration_ms} = 12195 if exists $it->{decorations}{playback}{duration_ms};
+    }
+    return @f;
+}
 sub ee_session {
     my ($mac) = @_;
-    my @fx = d50_frames('d50-hang-midtitle.frames');
+    my @fx = ee_frames();
     my ($ctl, $daemon, $ws) = d50_session($mac, $D50_HM, $fx[0][0] - 0.05,
         observed => { meta => { $D50_HM => { duration => 12.195 } } });
     d50_feed($ctl, \@fx, 0, 12);
@@ -5107,7 +5224,7 @@ sub ee_skips {
 # more than the remaining time, and nothing when the lead is already there, the pref is 0 or LMS plays another title.
 sub ee_session_lead {
     my ($mac, $songTime, $playUrl, $before) = @_;
-    my @fx = d50_frames('d50-hang-midtitle.frames');
+    my @fx = ee_frames();
     my ($ctl, $daemon, $ws) = d50_session($mac, $D50_HM, $fx[0][0] - 0.05,
         observed => { meta => { $D50_HM => { duration => 12.195 } } });
     d50_feed($ctl, \@fx, 0, 12);
@@ -16356,7 +16473,7 @@ sub d34_reset { @Slim::Control::Request::EXECUTED = (); @Slim::Player::Client::E
     d34_reset();
     local $Slim::Player::Source::PLAYMODE = 'play';
     my ($ctl, $daemon, $ws) = d34_session('02:d3:40:00:00:51');
-    delete $ctl->observed->{meta}{$D34_T1}{duration};
+    delete $ctl->observed->{meta}{$D34_T1}{$_} for qw(duration daemon_duration);    # 97-02: unknown on BOTH sides
     my $A = d34_case('d34-end-off.log', 'A_off');
     d34_feed($ctl, $A, at => [ [ '15:11:37.100', sub { $ctl->_dispatch('seek', position_ms => 175000, armed => 0) } ] ]);
     is(scalar(d34_forwarded()), 0, "79-44 WR-01: the context end with an unknown duration reaches LMS as no request");
@@ -16369,7 +16486,7 @@ sub d34_reset { @Slim::Control::Request::EXECUTED = (); @Slim::Player::Client::E
     d34_reset();
     local $Slim::Player::Source::PLAYMODE = 'play';
     my ($ctl, $daemon, $ws) = d34_session('02:d3:40:00:00:52');
-    delete $ctl->observed->{meta}{$D34_T1}{duration};
+    delete $ctl->observed->{meta}{$D34_T1}{$_} for qw(duration daemon_duration);    # 97-02: unknown on BOTH sides
     my $E = d34_case('d34-pause-seek.log', 'E');
     d34_feed($ctl, $E, to => '15:15:20.717');
     is_deeply([ d34_forwarded() ], [ ['pause', 1] ], "79-44 WR-01: an app pause mid-title forwards as pause 1 although the duration is unknown");
@@ -16392,6 +16509,41 @@ sub d34_reset { @Slim::Control::Request::EXECUTED = (); @Slim::Player::Client::E
     is($ctl->_nearTitleEnd($D34_T1), 0, "79-44 WR-01 (precondition): the near-end evidence is gone, the duration is still known");
     $ctl->_settleBrowsePause({ type => 'position_sync', position => { position_ms => 0 } });
     is(scalar(d34_forwarded()), 0, "79-44 WR-01: a planted boundary keeps the reset shape from being forwarded as an app pause");
+}
+
+# --- 97-02 SBP (D-05b): the known-check of _settleBrowsePause reads the effective duration ---
+# Setup: the daemon plays T1 (case E of d34-pause-seek.log up to 15:15:03.252, before the app pause at 15:15:20.717), the
+# recorded 17.465 s gap to that pause is aged in (no own-echo window open), no pre-reset evidence and no planted boundary; the
+# anchor is the reset shape (0 ms, not moving) and a pause candidate is open. The meta of T1 is set per row.
+# sbp_run(mac, meta) -> [ forwarded requests ] (daemon and ws kept: Control holds its daemon weakly).
+sub sbp_run {
+    my (%a) = @_;
+    d34_reset();
+    local $Slim::Player::Source::PLAYMODE = 'play';
+    my ($ctl, $daemon, $ws) = d34_session($a{mac});
+    my $E = d34_case('d34-pause-seek.log', 'E');
+    d34_feed($ctl, $E, to => '15:15:03.252');
+    d34_age($ctl, 17.465);
+    delete $ctl->observed->{preResetAnchor};
+    delete $ctl->observed->{contextEndPlanted};
+    $ctl->observed->{anchor} = { position_ms => 0, timestamp_ms => 1, speed => 0, seen_at => time(), seen_hr => Time::HiRes::time(), uri => $D34_T1 };
+    $ctl->observed->{pauseCandidate} = { uri => $D34_T1, hr => Time::HiRes::time() };
+    $ctl->observed->{meta}{$D34_T1} = { %{ $a{meta} } };
+    d34_reset();
+    $ctl->_settleBrowsePause({ type => 'position_sync', position => { position_ms => 0 } });
+    return { fw => [ d34_forwarded() ], daemon => $daemon, ws => $ws };
+}
+{
+    my $r = sbp_run(mac => '02:d3:40:00:97:01', meta => { duration => 203 });
+    is_deeply($r->{fw}, [ ['pause', 1] ], "97-02 SBP-1: LMS length 203 known -> the reset-shape pause away from the end is forwarded (control: the setup reaches the known-check)");
+}
+{
+    my $r = sbp_run(mac => '02:d3:40:00:97:02', meta => { daemon_duration => 203 });
+    is_deeply($r->{fw}, [ ['pause', 1] ], "97-02 SBP-2: only the daemon's length 203 known -> forwarded as pause 1");
+}
+{
+    my $r = sbp_run(mac => '02:d3:40:00:97:03', meta => {});
+    is_deeply($r->{fw}, [], "97-02 SBP-3: neither side knows the length -> nothing forwarded (D-33 WR-01)");
 }
 
 # --- P6: the echo of an LMS pause (Case H) is never forwarded back ---
@@ -18189,7 +18341,7 @@ for my $row ([ 'episode', '79-68-track_changed-episode.jsonl', '6hDIr2Ngy8ijkGk3
             . "\r\nConnection: close\r\n\r\n$body";
     };
     my $mac = 'aa:bb:cc:dd:ee:8a';
-    my @fx = d50_frames('d50-hang-midtitle.frames');
+    my @fx = ee_frames();
     my ($ctl, $daemon, $ws) = d50_session($mac, $D50_HM, $fx[0][0] - 0.05,
         observed => { meta => { $D50_HM => { duration => 12.195 } } });
     d50_feed($ctl, \@fx, 0, 12);
@@ -19594,6 +19746,49 @@ sub rw_run {
         my ($ff, $line, $ctl, $n) = $lt_run->($mac, pos => 12400, buffer => $lt_bytes->(1500));
         is($n, 0, "95-15 LT-6 (WR-07): a frame at the end of the title (remaining 0) with a lead below the target -> no POST");
         $lt_like_line->($line, 1500, 'player_buffer', 0, 'not posted: no time left', $mac, "95-15 LT-6 (WR-07): the line ends `not posted: no time left`", 0);
+    }
+
+    # -- 97-03 per D-07: the top-up reads the file's remaining time (_titleRemainingMs); the near-end bound keeps the minimum --------
+    # LMS 173.746 s, file 177.693 s: the end-gap frame at 174785 ms lies past LMS's value, 2908 ms before the file's end.
+    {
+        my %rv = (observed => { meta => { $LT_T => { duration => 173.746, daemon_duration => 177.693 } } });
+
+        # D07-1: the player holds 600 ms beyond the remaining time -> lead 600, one POST ff=2400 (the base read remaining=0, lead=3508, no POST)
+        my $mac1 = 'aa:97:03:00:00:01';
+        my ($ff1, $line1, $ctl1, $n1) = $lt_run->($mac1, %rv, pos => 174785, buffer => $lt_bytes->(2908 + 600));
+        is($n1, 1, "97-03 D07-1: one POST /top-up for an end-gap frame past LMS's shorter value");
+        is($ff1, 2400, "97-03 D07-1: ff = 3000 - 600, capped by the file's remaining 2908 ms");
+        $lt_like_line->($line1, 600, 'player_buffer', 2400, 'posted', $mac1, "97-03 D07-1: the line names lead=600 and remaining=2908 of the file", 2908);
+
+        # D07-2: 5693 ms before the file's end is no title end: no line, no POST, no latch (the base decided with remaining=1746)
+        my $mac2 = 'aa:97:03:00:00:02';
+        my ($ff2, $line2, $ctl2, $n2, $nl2) = $lt_run->($mac2, %rv, pos => 172000, buffer => $lt_bytes->(5693 + 600));
+        is($n2, 0, "97-03 D07-2: a frame 5693 ms before the file's end posts nothing");
+        is($nl2, 0, "97-03 D07-2: and writes no line");
+        ok(!defined $ctl2->observed->{connectLeadFor}, "97-03 D07-2: and sets no latch, so the real end-gap frame can still decide");
+
+        # D07-3 (control): LMS and the file agree -> nothing changes
+        my $mac3 = 'aa:97:03:00:00:03';
+        my ($ff3, $line3, $ctl3, $n3) = $lt_run->($mac3, observed => { meta => { $LT_T => { duration => 177.693, daemon_duration => 177.693 } } },
+            pos => 174785, buffer => $lt_bytes->(2908 + 600));
+        is($ff3, 2400, "97-03 D07-3: equal lengths -> ff 2400 as before");
+        $lt_like_line->($line3, 600, 'player_buffer', 2400, 'posted', $mac3, "97-03 D07-3: and remaining=2908 as before", 2908);
+
+        # D07-4: the length that decides is the one an EARLIER frame wrote (daemon_duration is written after the top-up call in the same frame)
+        my $mac4 = 'aa:97:03:00:00:04';
+        $lt_reset->();
+        my ($ctl4, $daemon4, $ws4) = $lt_session->($mac4, observed => { meta => { $LT_T => { duration => 173.746 } } }, buffer => $lt_bytes->(2908 + 600));
+        $ctl4->onEvent({ type => 'playback_state', status => 'playing', is_active => JSON::PP::true(),
+            item => { uri => $LT_T, decorations => { playback => { duration_ms => 177693 } } },
+            position => { position_ms => 174785, timestamp_ms => 1, speed => 0 } });
+        is($ctl4->observed->{meta}{$LT_T}{daemon_duration}, 177.693, "97-03 D07-4 setup: the playing frame wrote daemon_duration 177.693");
+        is($ctl4->observed->{meta}{$LT_T}{duration}, 173.746, "97-03 D07-4 setup: and left meta.duration at LMS's 173.746");
+        $lt_reset->();
+        $lt_frame->($ctl4, 174785);
+        my @w4 = @IO::Socket::INET::TOP_UP_WRITES;
+        my ($ff4) = ($w4[0] // '') =~ m{^POST /top-up\?ff=(\d+) HTTP/1\.0\r\n};
+        is($ff4, 2400, "97-03 D07-4: the end-gap buffering frame after the playing frame tops up with ff 2400");
+        $lt_like_line->($LT_LINES[0], 600, 'player_buffer', 2400, 'posted', $mac4, "97-03 D07-4: remaining=2908 from the earlier frame's file length", 2908);
     }
     # ============================================================
     # 95.1-01 (CONN-02, WR-03) -- the report check and the budget mode per lead generation of the Connect lead top-up (LB-1 .. LB-22).
