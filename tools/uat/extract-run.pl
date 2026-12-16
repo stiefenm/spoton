@@ -567,6 +567,20 @@ my @SRV_CATS = (
       pat  => qr/Control: command_result -- command=/,                                 count => 1 },
     { name => 'server.log: D-34 context end without successor (Control.pm _maybeContextEnd)',
       pat  => qr/Control: context end without successor on /,                          count => 1 },
+    # 97.1-11 (D-20, GH #241; plan 11 Task 5 reads it in the restart window): the one line per apply of the Soloist prefs write
+    # module (Soloist/Prefs.pm _logResult, INFO; WARN for the failure reasons), `Soloist prefs: key=<key> changed=<yes|no>
+    # reason=<reason> (<mac>)`. It never carries a value. Before this entry the line was only counted (rule 4). Absence reads
+    # "nicht gefunden im Fenster" and needs plugin.spoton=INFO for the INFO reasons. The title carries none of the literals the
+    # pattern matches.
+    { name => 'server.log: 97.1 Soloist prefs write (Soloist/Prefs.pm, INFO; key and changed only, never a value)',
+      pat  => qr/Soloist prefs: key=audio\.normalize_v2 changed=/,                     count => 1 },
+    # 97.1-07 (plan 97.1-14 counts d34_forwards here): the INFO line of Control.pm _lmsForward when the plugin forwards an app
+    # command to LMS (`Control: forwarded to LMS (D-34): <cmd> (<mac>)`, e.g. `playlist index +1`). Before this entry the line was
+    # only counted (rule 4). Absence reads "nicht gefunden im Fenster" and needs plugin.spoton=INFO, never "nothing was forwarded".
+    # The 96.3 line `LMS play on paused Connect session - not forwarded` is another category and stays out. The title carries none
+    # of the literals the pattern matches.
+    { name => 'server.log: 97.1 D-34 forward to LMS (Control.pm _lmsForward, INFO; plan 14 counts d34_forwards here)',
+      pat  => qr/Control: forwarded to LMS \(D-34\): /,                                count => 1 },
     # 79-78 (D-50): the reactive replay of a mid-title stall (Control.pm _hangReplayFire, WARN, at most two per
     # title). Without a category of its own the line would only be counted (rule 4), never printed, and
     # runners/hang-replay-gate.sh could not be backed by an extract. Sits before the four 84.3 entries (the 84-26
@@ -770,6 +784,18 @@ my @SRV_CATS = (
     #     Absence reads "nicht gefunden im Fenster", never "crossfade is off".
     { name => 'server.log: 96.4 account crossfade state line (SpotOn; plan 96.4-07, D-16)',
       pat  => qr/Spotify account crossfade: /,                                       count => 1 },
+    # 97.1-01 (MEAS-02, rule 4: an uncategorised line is only counted, never printed): the three INFO lines Control.pm writes around
+    # the take-over before a play on a player that is not the active Spotify device -- Control.pm:2919 the activate request
+    # (`Control: not the active Spotify device -- taking the session over (activate) before playing <uri> (<mac>)`), :2947 the
+    # confirmation (`Control: take-over confirmed after <n> ms -- now the active device, playing <uri> (<mac>)`) and :2959 the
+    # refusal when LMS no longer wants the title (`Control: take-over confirmed but LMS no longer wants <uri> -- pausing locally`).
+    # The own-take-over echo `Control: own take-over confirmed by device_changed` stays in the mode-transition category above (its
+    # text has `own` before `take-over confirmed`, which none of the three alternatives matches). Absence reads "nicht gefunden im
+    # Fenster" (the player was already the active device, or the window holds no play), never "no take-over was needed". The title
+    # carries none of the literals the patterns match (an empty block prints the title too). It sits before the 90.1-07 next-title
+    # entry, which stays last (its section is followed by the remainder line).
+    { name => 'server.log: 97.1 Soloist take-over before play (activate, confirmation; MEAS-02 evidence)',
+      pat  => qr/not the active Spotify device -- taking the session over|take-over confirmed after \d+ ms|take-over confirmed but LMS no longer wants/, count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -991,8 +1017,27 @@ my @DMN_CATS = (
     # conditions matched)`) and the preparation it starts for it (`onPrepareTransition(<kind>)`). Before this entry the lines were
     # only counted (rule 4). Absence reads "nicht gefunden im Fenster" (daemon not run verbose, or no title end in the window),
     # never "no transition was chosen". The title carries none of the literals the pattern matches.
+    # 97.1-01 (MEAS-01): the third alternative prints the trigger line (`onTransitionTrigger(<kind>) at <ms>ms (frame ..)`), the
+    # point where the fade starts; the fade length is the title length minus the trigger offset. The title is unchanged.
     { name => 'Daemon-Log: 96.4 Soloist audio transition choice and preparation (D-05 evidence)',
-      pat  => qr/getAudioTransition: |onPrepareTransition\(/,                        count => 1 },
+      pat  => qr/getAudioTransition: |onPrepareTransition\(|onTransitionTrigger\(/,   count => 1 },
+    # 97.1-07 (D-14 ground truth, Soloist daemon with diagnosticMode 1 / -v): the close of a title is a block of five lines
+    # (`Close track (playback_id ..)`, `source_end: ..`, `reason_end: trackdone|endplay|fwdbtn|logout|..`, `next_transition: ..`,
+    # `resumable_session: ..`); the entry prints three of them: the Close track line, the reason_end line and the next_transition
+    # line. source_end and resumable_session stay out. Before this entry the lines were only counted (rule 4). Absence reads
+    # "nicht gefunden im Fenster" (daemon not verbose, or no title end in the window), never "no title ended". The lines are
+    # measurement ground truth only (D-14): no plugin code reads them, and the signal evaluator of meas97 takes the end reason of a
+    # title change from here. The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 97.1 Soloist track close (end reason and next transition; D-14 ground truth)',
+      pat  => qr/Close track \(playback_id |\breason_end: \w|\bnext_transition: \w/,     count => 1 },
+    # 97.1-07 (signal anchor): the shim's receipt of a /boundary POST, `[fakepulse BOUNDARY ts=..] boundary_planted: ..` or
+    # `boundary_early: ..` (fake-libpulse.c, the instant plan 97.1-10's code computes flush_age_ms). The shim prints them only while
+    # the rig switch of meas97 (`--prep boundary-trace-on`, the spike variable read at fake-libpulse.c:4554) is on, so absence
+    # reads "nicht gefunden im Fenster" and means switch off, never "no boundary". The `boundary_reply:` line of the same request
+    # stays out. The count-0 entry above keeps boundary_planted for boundary-gate.sh unchanged (a line may sit in two categories).
+    # The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 97.1 /boundary receipt (boundary_planted / boundary_early; BOUNDARY trace of the rig switch, signal anchor)',
+      pat  => qr/boundary_planted:|boundary_early:/,                                 count => 1 },
     # 96.4-05 (plan 96.4-03): the four helper diag lines of the stream relay, message text only (`[spoton/unified]`): `/stream: late
     # skip armed ..` (a skip that arrived after the relay start left its mark), `/stream: relay start resync cancelled ..` (the GH
     # #128 position resync dropped), `/stream: relay_active was true - taking over relay_gen ..` (a new GET found the old relay
@@ -1081,6 +1126,13 @@ Flags:
                           (Abschnitt 'squeezelite: track start'); ohne die Option
                           bleibt die Ausgabe unveraendert
   --help / -h             diese Hilfe
+
+Komprimierte Logs: fehlt eine der Dateien von --server-log, --daemon-log oder
+--squeezelite-log, aber `<datei>.zst` existiert, wird deren entpackter Inhalt
+gelesen (zstd, per Stdin, ohne Shell); der Aufruf nennt weiter den LOGISCHEN
+Pfad ohne .zst. Existieren beide Formen, gilt die unkomprimierte. Fehlen beide
+Formen in einem vorhandenen Verzeichnis, bricht das Skript mit Exit 1 ab und
+nennt beide Pfade. Die Quelle-Zeilen tragen dann " (gelesen aus <datei>.zst)".
 
 WICHTIG: Laufnamen wie "L1" sind zwischen Messreihen mehrdeutig (z.B. G3-L1
 und G4-L1 sind VERSCHIEDENE Laeufe). Immer MAC+T0+T1 exakt aus der
@@ -1278,6 +1330,8 @@ sub daemon_day_plan {
 sub daemon_end_epoch {
     my ($path, $sudo_bin) = @_;
     my @st = stat($path);
+    return $st[9] if @st;
+    @st = stat("$path.zst");
     return $st[9] if @st;
     my ($out, $rc) = capture_quiet($sudo_bin, '-n', 'stat', '-c', '%Y', $path);
     return ($rc == 0 && defined $out && $out =~ /^\s*([0-9]+)\s*$/) ? $1 + 0 : undef;
@@ -1646,7 +1700,13 @@ sub emit_squeezelite_starts {
     my $file = $a{file};
     push @$out, '--- squeezelite: track start (INFO, output.c:153; time of day of the squeezelite log; last start before the window first as PRECEDING) ---';
     my $fh;
-    if (!-r $file || !open($fh, '<', $file)) {
+    my $form = log_form($file);
+    abort("ABBRUCH: squeezelite-log nicht lesbar: $file (auch $file.zst nicht vorhanden)") if $form eq 'missing';
+    if ($form eq 'zst') {
+        ($fh) = open_zst_quiet("$file.zst");
+        abort("ABBRUCH: squeezelite-log nicht lesbar: $file.zst") unless defined $fh;
+    }
+    elsif (!-r $file || !open($fh, '<', $file)) {
         push @$out, "!! squeezelite-log nicht lesbar: $file";
         push @$out, '';
         return 0;
@@ -1768,6 +1828,35 @@ sub open_pipe_quiet {
     if ($pid == 0) {
         open(STDERR, '>', '/dev/null');
         exec(@cmd) or exit 127;
+    }
+    return ($fh, $pid);
+}
+
+# log_form($path) -- wie ein Log gelesen wird (quick 261213-nv4): 'plain' (die Datei
+# existiert, gewinnt immer), 'zst' (nur `<datei>.zst` existiert), 'missing' (weder
+# noch, im vorhandenen und durchsuchbaren Verzeichnis) oder 'unknown' (Verzeichnis
+# fehlt oder ist nicht durchsuchbar, z.B. das root-eigene LMS-Cache-Verzeichnis:
+# dort sagt -e nichts, der Aufrufer behaelt seinen bisherigen Weg).
+sub log_form {
+    my ($f) = @_;
+    return 'plain' if -e $f;
+    return 'zst'   if -e "$f.zst";
+    my $dir = ($f =~ m{^(.*)/[^/]*$}) ? $1 : '.';
+    $dir = '/' if $dir eq '';
+    return (-d $dir && -x $dir) ? 'missing' : 'unknown';
+}
+
+# open_zst_quiet($zpath) -- liest `<zpath>` entpackt: Kindprozess `zstd -dcq` mit der
+# Datei auf STDIN (Listenform, keine Shell, kein Dateiname auf der Kommandozeile;
+# zstd ignoriert zudem einen als Argument genannten Symlink, per STDIN nicht).
+sub open_zst_quiet {
+    my ($zpath) = @_;
+    my $pid = open(my $fh, '-|');
+    return (undef, undef) unless defined $pid;
+    if ($pid == 0) {
+        open(STDIN, '<', $zpath) or exit 127;
+        open(STDERR, '>', '/dev/null');
+        exec('zstd', '-dcq') or exit 127;
     }
     return ($fh, $pid);
 }
@@ -2968,6 +3057,7 @@ sub main {
 
     my $mac_lower = lc $mac;
     my $daemon_log = $o{daemon_log};
+    my $daemon_explicit = $daemon_log ne '';
     if ($daemon_log eq '') {
         my $flat = $mac_lower;
         $flat =~ s/://g;
@@ -3010,19 +3100,38 @@ sub main {
                        fmt_hms($win_start), fmt_hms($win_end));
     push @out, join(' ', @mid) if @mid;
     push @out, "Zeitbasis: ANNAHME (vom Skript NICHT vorausgesetzt, sondern unten geprueft): server.log, Daemon-Log und Recorder-ts tragen dieselbe LOKALE Zeit -- AUSSER den datumslosen UTC-Tickerzeilen des aktuellen Soloist-Builds (\"HH:MM:SS.mmm [f:N ...] ...\"), die per Systemzeitzone auf lokal umgerechnet und je Zeile als [UTC->lokal ...] markiert werden (WR-11, round 3). Laeuft LMS unter TZ=UTC (Container-Standard), waere die Annahme fuer die UEBRIGEN Quellen falsch -- siehe Abschnitt 'Zeitbasis-Selbsttest'.";
-    push @out, "Quelle server.log: $o{server_log}";
-    push @out, "Quelle Daemon-Log: $daemon_log";
+    my $srv_form = log_form($o{server_log});
+    my $dmn_form = log_form($daemon_log);
+    # the live default path sits in a root-only directory: only an EXPLICIT --daemon-log can be reported as missing in both forms
+    $dmn_form = 'plain' if $dmn_form eq 'unknown' || ($dmn_form eq 'missing' && !$daemon_explicit);
+    abort("ABBRUCH: Daemon-Log nicht lesbar: $daemon_log (auch $daemon_log.zst nicht vorhanden)") if $dmn_form eq 'missing';
+    push @out, "Quelle server.log: $o{server_log}" . ($srv_form eq 'zst' ? " (gelesen aus $o{server_log}.zst)" : '');
+    push @out, "Quelle Daemon-Log: $daemon_log" . ($dmn_form eq 'zst' ? " (gelesen aus $daemon_log.zst)" : '');
     push @out, $o{recorder} ne '' ? "Quelle Recorder: $o{recorder}" : 'Quelle Recorder: NICHT ANGEGEBEN';
     push @out, '';
 
     # ---------------- server.log ----------------
-    abort("ABBRUCH: server.log nicht lesbar: $o{server_log}") unless -r $o{server_log};
-    open my $sfh, '<', $o{server_log}
-        or abort("ABBRUCH: server.log nicht lesbar: $o{server_log} ($!)");
+    my $sfh;
+    if ($srv_form eq 'zst') {
+        ($sfh) = open_zst_quiet("$o{server_log}.zst");
+        abort("ABBRUCH: server.log nicht lesbar: $o{server_log}.zst") unless defined $sfh;
+    }
+    else {
+        abort("ABBRUCH: server.log nicht lesbar: $o{server_log} (auch $o{server_log}.zst nicht vorhanden)")
+            if $srv_form ne 'plain';
+        abort("ABBRUCH: server.log nicht lesbar: $o{server_log}") unless -r $o{server_log};
+        open $sfh, '<', $o{server_log}
+            or abort("ABBRUCH: server.log nicht lesbar: $o{server_log} ($!)");
+    }
     my ($srv_win, $srv_agg) = scan_log(source => 'server', fh => $sfh, %ctx);
-    close $sfh;
+    if ($srv_form eq 'zst') {
+        close($sfh) or abort("ABBRUCH: server.log.zst nicht entpackbar: $o{server_log}.zst");
+    }
+    else {
+        close $sfh;
+    }
 
-    if (!-s $o{server_log}) {
+    if ($srv_form eq 'zst' ? !(($srv_agg->{bytes} || 0) > 0) : !-s $o{server_log}) {
         push @out, "!! server.log hat 0 Bytes: $o{server_log} -- KEIN server.log-Beleg vorhanden (das Fenster ist nicht geprueft, nicht leer).";
     }
     else {
@@ -3056,7 +3165,7 @@ sub main {
     # 84-22 splice fix: erster Durchlauf = Tagesrekonstruktion (daemon_day_plan), zweiter = die Fensterzeilen
     my ($day_scan, $day_plan, $day_end, $day_end_src) = (undef, undef, undef, '-');
     {
-        my ($pfh) = open_pipe_quiet($sudo_bin, '-n', 'cat', $daemon_log);
+        my ($pfh) = $dmn_form eq 'zst' ? open_zst_quiet("$daemon_log.zst") : open_pipe_quiet($sudo_bin, '-n', 'cat', $daemon_log);
         if (defined $pfh) { $day_scan = daemon_day_plan($pfh); close($pfh); }
     }
     if ($o{daemon_end_epoch} ne '') { ($day_end, $day_end_src) = ($o{daemon_end_epoch} + 0, '--daemon-end-epoch'); }
@@ -3066,7 +3175,7 @@ sub main {
     }
     $day_plan = finish_day_plan($day_scan, $day_end)
         if $day_scan && $day_scan->{groups} && ($day_scan->{groups} >= 2 || $o{daemon_end_epoch} ne '');
-    my ($dfh, $dpid) = open_pipe_quiet($sudo_bin, '-n', 'cat', $daemon_log);
+    my ($dfh, $dpid) = $dmn_form eq 'zst' ? open_zst_quiet("$daemon_log.zst") : open_pipe_quiet($sudo_bin, '-n', 'cat', $daemon_log);
     my ($dmn_win, $dmn_agg, $attach_all) = ([], {}, []);
     my $daemon_ok = 0;
     if (defined $dfh) {

@@ -11,6 +11,9 @@
 	[%# 92-03 (GH #232, D-06): a saved daemon setting waits behind playback on this player; the flag is set on every render, the wording follows the rule that holds (live: a title plays now; else: only the health snapshot still counts the daemon as busy) %]
 	[% IF restartDeferred == 'live' %]
 	<p style="margin:0 0 10px 0; font-size:0.9em; color:#888">[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_LIVE' | string %]</p>
+	[%# 97.1-14 WR-2: a Soloist spawn key (normalisation, pairing) also waits while the player is the selected Spotify device or holds a paused or starting title %]
+	[% ELSIF restartDeferred == 'session' %]
+	<p style="margin:0 0 10px 0; font-size:0.9em; color:#888">[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_SESSION' | string %]</p>
 	[% ELSIF restartDeferred %]
 	<p style="margin:0 0 10px 0; font-size:0.9em; color:#888">[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_IDLE' | string %]</p>
 	[% END %]

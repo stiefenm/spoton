@@ -2112,6 +2112,49 @@ sub _fire_last_timer {
     %ENV = %envSave;
 }
 
+# ============================================================
+# 97.1-07 (Fable review H1): the BOUNDARY trace of the fake-libpulse shim is switched on in the RIG only, by a systemd drop-in on the guest LMS
+# (Environment=SPOTON_BOUNDARY_SPIKE=1, tools/vm-rig/cmd/meas97.sh --prep boundary-trace-on). The plugin never sets, names or removes the variable,
+# so with equal ids the soloist child inherits exactly what the LMS process has. BS-1 pins the production default (nothing set in the parent: the
+# child carries nothing), BS-2 pins the inheritance the rig switch relies on (set in the parent: the child carries it). Both pass at the commit
+# that adds them: they are guard cells, their ability to fail is shown by the mutants M07-BSENV (the plugin sets the variable) and M07-BSDEL (the
+# plugin deletes it).
+# ============================================================
+{
+    my $SD = 'Plugins::SpotOn::Unified::SoloistDaemon';
+    my $shimDir = tempdir(CLEANUP => 1);
+    open(my $sf, '>', "$shimDir/libpulse.so.0") or die "97.1-07 shim stub: $!";
+    close($sf);
+
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::libPath       = sub { return $shimDir; };
+    local *Plugins::SpotOn::Soloist::libSearchPath = sub { return $shimDir; };
+    local *Plugins::SpotOn::Unified::SoloistDaemon::_idsDiffer = sub { return 0; };
+
+    my $portFile = "$shimDir/port";
+    my @input    = ('/fake/bin/soloist', '-x');
+    my $name     = 'SPOTON_BOUNDARY_SPIKE';
+
+    {
+        local $ENV{SPOTON_BOUNDARY_SPIKE};
+        delete $ENV{SPOTON_BOUNDARY_SPIKE};
+        my %before = %ENV;
+        Proc::Background::reset_calls();
+        (bless [], $SD)->_spawnProcess([@input], undef, $portFile);
+        my $call = $Proc::Background::NEW_CALLS[-1];
+        ok($call && !exists $call->{env}{$name} && eq_hash({ %ENV }, \%before),
+           '97.1-07 BS-1: the variable is absent in the parent %ENV -> the child env has none and the parent %ENV is unchanged (production default, the plugin never sets it)');
+    }
+    {
+        local $ENV{SPOTON_BOUNDARY_SPIKE} = '1';
+        Proc::Background::reset_calls();
+        (bless [], $SD)->_spawnProcess([@input], undef, $portFile);
+        my $call = $Proc::Background::NEW_CALLS[-1];
+        ok($call && defined $call->{env}{$name} && $call->{env}{$name} eq '1' && ($ENV{SPOTON_BOUNDARY_SPIKE} // '') eq '1',
+           '97.1-07 BS-2: the variable is 1 in the parent %ENV (what the rig drop-in does) -> the child env carries 1 and the parent keeps it (inheritance the rig switch relies on)');
+    }
+}
+
 # ---- 79-57 I-4: the wrapper is never used when the effective uid is 0 ----
 {
     my $SD = 'Plugins::SpotOn::Unified::SoloistDaemon';

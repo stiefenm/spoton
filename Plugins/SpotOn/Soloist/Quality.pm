@@ -861,10 +861,12 @@ sub onLoginFlank {
 }
 
 # 96.4 CROSSFADE_BEGIN
-# D-16 / D-06 route (2), GH #245: the Spotify account's Crossfade setting makes
-# Soloist fade out a title about 10 s early when the next title in the LMS queue
-# is from another album. SpotOn only READS the account state here (never writes
-# it, D-06) and tells the user: log line, diagnostic report, settings notice.
+# D-16 / D-06 route (2), GH #245: the Spotify account's Crossfade setting. Up to
+# 4.2.0-beta.8 titles from SpotOn's menus ended about 10 s early with it on; that
+# was SpotOn's own D-34 skip, fixed in 97.1, and Soloist now crossfades as set.
+# SpotOn only READS the account state here (never writes it, D-06) for an INFO
+# line on each change and the diagnostic report (97.1-14 D-16: the settings
+# notice and the WARN are gone).
 #
 # Read: GetSettingsDeviceSelection, body = field 2 (packed ids 9,10,11) + field
 # 5 = 1 (the bytes of tools/vm-rig/usersettings-read.pl). Answer: user_settings is
@@ -880,16 +882,20 @@ sub onLoginFlank {
 use constant CROSSFADE_TTL      => 600;
 use constant CROSSFADE_FAIL_TTL => 300;
 use constant CROSSFADE_STALE_S  => 120;    # an in-flight read whose answer never came is released after this
-use constant CROSSFADE_KEEP_S   => 86400;  # 96.4-09 WR-03: the last read state is kept this long for display and the report
+# 97.1-02 D-03: the diagnostic report reads the account value fresh (through checkCrossfade, i.e. SpClient->gate) when
+# the stored one is older than this; a younger value causes no request.
+use constant CROSSFADE_REPORT_REFRESH_S => 86400;
 
 my %CROSSFADE_INFLIGHT;    # account => start time of the read in flight
 my %CROSSFADE_FAIL_AT;     # account => time of the last failed or unknown attempt
 my %CROSSFADE_LAST;        # account => last state read (on|off), for the once-per-change log lines
+my %CROSSFADE_WAITERS;     # account => [ done callbacks waiting for the read in flight ] (97.1-02 D-03a)
 
 sub _resetCrossfade {
     %CROSSFADE_INFLIGHT = ();
     %CROSSFADE_FAIL_AT  = ();
     %CROSSFADE_LAST     = ();
+    %CROSSFADE_WAITERS  = ();
 }
 
 sub _encodeUserSettingsRead {
@@ -942,6 +948,17 @@ sub crossfadeState {
     return $entry->{state};
 }
 
+# crossfadeAgeS($class) -> whole seconds since the active account's crossfade state was last read, undef when it was
+# never read (or only failed or unknown). 97.1-02 D-03a: the diagnostic line shows this beside the state, so a value
+# days old is told apart from a fresh one. The cache keeps the entry without expiry (see the write in checkCrossfade),
+# so the age can grow past CROSSFADE_REPORT_REFRESH_S and the stale value is still shown instead of 'unknown'.
+sub crossfadeAgeS {
+    my ($class) = @_;
+    my $entry = $class->_crossfadeEntry or return undef;
+    my $age = int(Time::HiRes::time() - $entry->{at});
+    return $age < 0 ? 0 : $age;
+}
+
 # crossfadeFresh($class) -> 1 while the last read is younger than CROSSFADE_TTL, else 0.
 sub crossfadeFresh {
     my ($class) = @_;
@@ -949,31 +966,62 @@ sub crossfadeFresh {
     return (Time::HiRes::time() - $entry->{at} < CROSSFADE_TTL) ? 1 : 0;
 }
 
-# checkCrossfade($class, $mac) -- fire-and-forget read of the account's
-# crossfade state (login flank, settings render). Reads nothing unless the
+# checkCrossfade($class, $mac, $done) -- read of the account's crossfade state
+# (login flank, settings render, diagnostic report). Reads nothing unless the
 # backend is Soloist, the cached state is older than CROSSFADE_TTL, no read of
 # this account is in flight and the last failed or unknown attempt is older than
 # CROSSFADE_FAIL_TTL.
+#
+# 97.1-02 D-03a: $done is an optional code ref, called EXACTLY ONCE on every path
+# - not Soloist, fresh, failure lock, answer, error, gate refusal, and for a
+# caller that joins the read in flight. It runs after the state, cache and log
+# lines of the read are written, so inside $done crossfadeState and crossfadeAgeS
+# already show the result. Callers without $done (login flank, settings render)
+# behave as before. P-01: one request per account whoever waits - a second
+# caller is queued behind the read in flight, never sends a request of its own.
 sub checkCrossfade {
-    my ($class, $mac) = @_;
+    my ($class, $mac, $done) = @_;
 
-    return unless (($prefs->get('backend') || 'librespot') eq 'soloist');
+    unless (($prefs->get('backend') || 'librespot') eq 'soloist') {
+        $done->() if $done;
+        return;
+    }
 
     my $account = $prefs->get('activeAccount') || '';
     my $now     = Time::HiRes::time();
 
-    return if $class->crossfadeFresh;
-    return if defined $CROSSFADE_INFLIGHT{$account} && $now - $CROSSFADE_INFLIGHT{$account} < CROSSFADE_STALE_S;
-    return if defined $CROSSFADE_FAIL_AT{$account}  && $now - $CROSSFADE_FAIL_AT{$account}  < CROSSFADE_FAIL_TTL;
+    if ($class->crossfadeFresh) {
+        $done->() if $done;
+        return;
+    }
+    if (defined $CROSSFADE_INFLIGHT{$account} && $now - $CROSSFADE_INFLIGHT{$account} < CROSSFADE_STALE_S) {
+        push @{ $CROSSFADE_WAITERS{$account} }, $done if $done;  # join the read in flight
+        return;
+    }
+    if (defined $CROSSFADE_FAIL_AT{$account} && $now - $CROSSFADE_FAIL_AT{$account} < CROSSFADE_FAIL_TTL) {
+        $done->() if $done;
+        return;
+    }
 
     $CROSSFADE_INFLIGHT{$account} = $now;
     $CROSSFADE_FAIL_AT{$account}  = $now;    # the attempt stamp; a successful answer clears it
+    # The waiters of a stale, replaced read stay in the list: this read answers them as well.
+    push @{ $CROSSFADE_WAITERS{$account} }, $done if $done;
+
+    # Each waiting callback runs inside eval: a dying one is logged and does not stop the others.
+    my $drain = sub {
+        my $waiters = delete $CROSSFADE_WAITERS{$account} or return;
+        for my $cb (@$waiters) {
+            eval { $cb->(); 1 } or $log->warn('Spotify account crossfade: a waiting callback died: ' . ($@ // 'unknown'));
+        }
+    };
 
     my $failed = sub {
         my ($why) = @_;
         delete $CROSSFADE_INFLIGHT{$account};
         $CROSSFADE_FAIL_AT{$account} = Time::HiRes::time();
         main::INFOLOG && $log->info("Spotify account crossfade: read failed ($why)");
+        $drain->();
     };
 
     my $answer = sub {
@@ -990,17 +1038,19 @@ sub checkCrossfade {
 
         delete $CROSSFADE_INFLIGHT{$account};
         delete $CROSSFADE_FAIL_AT{$account};
-        $cache->set($class->_crossfadeKey($account), { state => $state, at => Time::HiRes::time() }, CROSSFADE_KEEP_S);
+        $cache->set($class->_crossfadeKey($account), { state => $state, at => Time::HiRes::time() }, 'never');    # 97.1-02 D-03a: without expiry, the report shows a stale value with its age
 
         my $last = $CROSSFADE_LAST{$account} // '';
         $CROSSFADE_LAST{$account} = $state;
         if ($state eq 'on' && $last ne 'on') {
-            $log->warn('Spotify account crossfade: on - Soloist fades out titles about 10 s early when the next title in the LMS queue is from another album (GH #245). '
-                . 'Switch Crossfade off in the Spotify app (Settings - Playback). Spotify Connect playback is not changed by SpotOn.');
+            # 97.1-14 D-16 (user: remove): an INFO like the change back; no WARN any more - the early fade-out it named
+            # was SpotOn's own D-34 forward, fixed in 97.1. The state stays for the diagnostic report (D-03).
+            main::INFOLOG && $log->info('Spotify account crossfade: on');
         }
         elsif ($state eq 'off' && $last eq 'on') {
             main::INFOLOG && $log->info('Spotify account crossfade: off');
         }
+        $drain->();
     };
 
     eval {

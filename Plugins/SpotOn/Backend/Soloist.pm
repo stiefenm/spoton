@@ -989,6 +989,11 @@ my $_initDone;
 sub bootstrap {
     require Plugins::SpotOn::Soloist;
     Plugins::SpotOn::Soloist->init() unless $_initDone++;
+    # 97.1-11 (D-20, GH #241): the setChange hook on 'normalization' stands from plugin init, so a
+    # change before the first daemon start is seen; registerHook guards itself (once per LMS run). A failing
+    # registration never blocks the binary check below.
+    eval { require Plugins::SpotOn::Soloist::Prefs; Plugins::SpotOn::Soloist::Prefs->registerHook(); 1 }
+        or $log->warn("Soloist prefs: normalization hook not registered: " . ($@ || 'unknown error'));
     Plugins::SpotOn::Soloist::ensureBinary() if !main::SCANNER;
     return 'ok';
 }
@@ -1354,6 +1359,28 @@ sub _renewalText {
     return ($text, $phase);
 }
 
+# crossfadeReportRefresh($class, $mac, $done) -- 97.1-02 D-03: the diagnostic report
+# reads the account's crossfade value fresh when the stored one is older than
+# CROSSFADE_REPORT_REFRESH_S (24 h) or missing: it hands $done to checkCrossfade,
+# which sends through SpClient->gate under its own guards (fresh check, failure
+# lock, in-flight join; P-01) and calls $done exactly once. A younger value causes
+# no request: $done runs at once. This method sends nothing itself.
+sub crossfadeReportRefresh {
+    my ($class, $mac, $done) = @_;
+
+    require Plugins::SpotOn::Soloist::Quality;
+    my $Q   = 'Plugins::SpotOn::Soloist::Quality';
+    my $age = $Q->crossfadeAgeS;
+
+    if (!defined $age || $age > $Q->CROSSFADE_REPORT_REFRESH_S) {
+        $Q->checkCrossfade($mac, $done);
+    }
+    else {
+        $done->() if $done;
+    }
+    return;
+}
+
 # settingsInfo($paramRef, %fmt) -- fills the Soloist template keys of the
 # Settings page (moved from Settings.pm::handler in 84-08; the values and
 # their conditions are unchanged). Settings calls every registered
@@ -1534,18 +1561,19 @@ sub settingsInfo {
     }
 
     # 96.4 D-16 (GH #245): the account's Crossfade state (read on the login flank,
-    # cached 600 s). While it reads on, the page shows its own notice in its own
-    # template key; the account-pairing banner {'warning'} is never touched here.
+    # cached 600 s), for the diagnostic report (state and age, 97.1-02 D-03a). 97.1-14 D-16
+    # (user: remove): the page shows no crossfade notice any more - the early fade-out it
+    # named was SpotOn's own D-34 forward, fixed in 97.1.
     # No cached state: ask once, fire-and-forget (checkCrossfade bounds a failed or
     # unknown read by its own CROSSFADE_FAIL_TTL, so a render adds no timer of its own).
-    # 96.4-09 WR-03: the notice shows the last read state whatever its age; a read older than the freshness
-    # window (or none) triggers the re-read, which answers for the next render.
+    # 96.4-09 WR-03: a read older than the freshness window (or none) triggers the re-read,
+    # which answers for the next render.
     my $crossfadeState = $Q->crossfadeState;
     if (!$Q->crossfadeFresh && defined $firstMac) {
         eval { $Q->checkCrossfade($firstMac); 1 };
     }
     $paramRef->{crossfadeState}  = $crossfadeState // 'unknown';
-    $paramRef->{crossfadeNotice} = (($crossfadeState // '') eq 'on') ? $string->('PLUGIN_SPOTON_CROSSFADE_ON_NOTICE') : '';
+    $paramRef->{crossfadeAgeS}   = $Q->crossfadeAgeS;    # 97.1-02 D-03a: how old the stored value is (undef: never read)
 
     # D-09/Pitfall 7: build-expiry warning -- read once here, not per-player
     # (the pinned soloist binary is shared host-wide). 83.3 plan 03: the

@@ -891,4 +891,169 @@ subtest 'i18n: PLUGIN_SPOTON_STREAMING_MODE* keys have all 11 locales' => sub {
     ok(defined $en && $en =~ /disappears from the Spotify app while the player is idle/ && $en !~ /still listed/, '94-02: the EN note says the idle player\'s device disappears from the Spotify app');
 }
 
+# ============================================================
+# 97.1-08 (D-17, option a): the two streaming-mode help texts say only what the code does. Direct applies only where
+# LMS hands the stream on unchanged (Soloist: PCM in Browse and Connect; librespot: PCM and OGG in Browse, only OGG
+# under Spotify Connect), never for grouped players; FLAC and MP3 always go through LMS. Read from the line-anchored
+# strings.txt blocks, raw bytes (no `use utf8` in this file, so the byte patterns below are UTF-8 as well).
+# ============================================================
+subtest '97.1-08 help text' => sub {
+    my $strings_file = "$project_dir/Plugins/SpotOn/strings.txt";
+    open(my $fh, '<:raw', $strings_file) or BAIL_OUT("Cannot read strings.txt: $!");
+    my @lines = <$fh>;
+    close($fh);
+
+    my $block = sub {
+        my ($key) = @_;
+        my %v;
+        my $at;
+        for my $i (0 .. $#lines) { (my $l = $lines[$i]) =~ s/\r?\n\z//; if ($l eq $key) { $at = $i; last } }
+        return \%v unless defined $at;
+        for my $i ($at + 1 .. $#lines) {
+            (my $l = $lines[$i]) =~ s/\r?\n\z//;
+            last if $l eq '';
+            $v{$1} = $2 if $l =~ /^\t([A-Z]{2})\t(.*)\z/;
+        }
+        return \%v;
+    };
+    my @keys = qw(PLUGIN_SPOTON_STREAMING_MODE_DESC PLUGIN_SPOTON_STREAMING_MODE_GLOBAL_DESC);
+    my %t    = map { $_ => $block->($_) } @keys;
+
+    ok(!(grep { ($t{$_}{DE} // '') !~ /gruppierte/i } @keys),
+        '97.1-08 HT-1: the DE value of both keys says "gruppierte" (grouped players)');
+    ok(!(grep { ($t{$_}{EN} // '') !~ /grouped/i } @keys),
+        '97.1-08 HT-2: the EN value of both keys says "grouped"');
+    my @missing = grep { my $v = $t{$_->[0]}{$_->[1]} // ''; $v !~ /PCM/ || $v !~ /OGG/ || $v !~ /FLAC/ || $v !~ /MP3/ }
+                  map { my $k = $_; map { [$k, $_] } qw(DE EN) } @keys;
+    ok(!@missing, '97.1-08 HT-3: DE and EN of both keys name PCM, OGG, FLAC and MP3')
+        or diag('missing in: ' . join(', ', map { "$_->[0]/$_->[1]" } @missing));
+    like($t{PLUGIN_SPOTON_STREAMING_MODE_DESC}{EN} // '', qr/If unsure, leave on Global\.\z/,
+        '97.1-08 HT-4: the EN per-player text still ends with "If unsure, leave on Global."');
+    like($t{PLUGIN_SPOTON_STREAMING_MODE_DESC}{DE} // '', qr/Im Zweifel bei Global belassen\.\z/,
+        '97.1-08 HT-4: the DE per-player text still ends with "Im Zweifel bei Global belassen."');
+    ok(!(grep { ($t{$_}{DE} // '') =~ /synchronisi/i } @keys),
+        '97.1-08 HT-5: neither key in DE uses the word for synchronised players');
+    my @dash;
+    for my $k (@keys) {
+        for my $loc (sort keys %{ $t{$k} }) { push @dash, "$k/$loc" if $t{$k}{$loc} =~ /\xE2\x80[\x93\x94]/ }
+    }
+    ok(!@dash, '97.1-08 HT-6: no value of either key in any language holds an en or em dash')
+        or diag('dash in: ' . join(', ', @dash));
+
+    # HT-7: every one of the eleven languages of both keys names the four formats.
+    my @locs = qw(CS DA DE EN ES FR IT NL NO PL SV);
+    my @lack;
+    for my $k (@keys) {
+        for my $loc (@locs) {
+            my $v = $t{$k}{$loc} // '';
+            push @lack, "$k/$loc" if $v !~ /PCM/ || $v !~ /OGG/ || $v !~ /FLAC/ || $v !~ /MP3/;
+        }
+    }
+    ok(!@lack, '97.1-08 HT-7: all eleven languages of both keys name PCM, OGG, FLAC and MP3')
+        or diag('lacking: ' . join(', ', @lack));
+
+    # HT-8: the old unconditional claim is gone in every language. The old sentences are what each language said at
+    # the phase base 53967d85 (git show 53967d85:Plugins/SpotOn/strings.txt): per-player key = its second sentence,
+    # global key = its "Direct = ..." clause. Held here as raw UTF-8 bytes so the cell needs no git history (a shallow
+    # checkout or an archive tree has none).
+    my %old = (
+        PLUGIN_SPOTON_STREAMING_MODE_DESC => {
+            CS => "P\xC5\x99\xC3\xADm\xC3\xBD streamuje p\xC5\x99\xC3\xADmo z d\xC3\xA9mona SpotOn.",
+            DA => "Direkte streamer direkte fra SpotOn-d\xC3\xA6monen.",
+            DE => "Direkt streamt direkt vom SpotOn-Daemon.",
+            EN => "Direct streams straight from the SpotOn daemon.",
+            ES => "Directo transmite directamente desde el daemon de SpotOn.",
+            FR => "Direct diffuse directement depuis le d\xC3\xA9mon SpotOn.",
+            IT => "Diretto trasmette direttamente dal demone SpotOn.",
+            NL => "Direct streamt rechtstreeks vanaf de SpotOn-daemon.",
+            NO => "Direkte str\xC3\xB8mmer rett fra SpotOn-daemonen.",
+            PL => "Bezpo\xC5\x9Bredni strumieniuje bezpo\xC5\x9Brednio z demona SpotOn.",
+            SV => "Direkt str\xC3\xB6mmar direkt fr\xC3\xA5n SpotOn-demonen.",
+        },
+        PLUGIN_SPOTON_STREAMING_MODE_GLOBAL_DESC => {
+            CS => "P\xC5\x99\xC3\xADm\xC3\xBD = p\xC5\x99ehr\xC3\xA1va\xC4\x8De streamuj\xC3\xAD p\xC5\x99\xC3\xADmo z d\xC3\xA9mona SpotOn",
+            DA => "Direkte = afspillere streamer direkte fra SpotOn-d\xC3\xA6monen",
+            DE => "Direkt = Player streamen direkt vom SpotOn-Daemon",
+            EN => "Direct = players stream straight from the SpotOn daemon",
+            ES => "Directo = los reproductores transmiten directamente desde el daemon de SpotOn",
+            FR => "Direct = les lecteurs diffusent directement depuis le d\xC3\xA9mon SpotOn",
+            IT => "Diretto = i lettori trasmettono direttamente dal demone SpotOn",
+            NL => "Direct = spelers streamen rechtstreeks vanaf de SpotOn-daemon",
+            NO => "Direkte = spillere str\xC3\xB8mmer rett fra SpotOn-daemonen",
+            PL => "Bezpo\xC5\x9Bredni = odtwarzacze strumieniuj\xC4\x85 bezpo\xC5\x9Brednio z demona SpotOn",
+            SV => "Direkt = spelare str\xC3\xB6mmar direkt fr\xC3\xA5n SpotOn-demonen",
+        },
+    );
+    my @kept;
+    for my $k (@keys) {
+        for my $loc (@locs) {
+            my $v = $t{$k}{$loc} // '';
+            push @kept, "$k/$loc" if $v eq '' || index($v, $old{$k}{$loc}) >= 0;
+        }
+    }
+    ok(!@kept, '97.1-08 HT-8: no language of either key keeps the phase-base unconditional "Direct streams straight from the daemon"')
+        or diag('kept: ' . join(', ', @kept));
+};
+
+# ============================================================
+# 97.1-14 (Fable review, answer g): the help texts say nothing the code does not do. Streaming mode: an explicitly
+# chosen PCM under librespot goes through LMS as well (DaemonManager streaming path), so every language names
+# librespot a third time for that case. Volume normalization with Soloist: the restart waits while the player is
+# the selected device in the Spotify app or holds a paused or starting title (97.1-14 WR-2), and a failed write
+# shows on SpotOn's status page (IN-5); every language names Spotify and SpotOn, and EN no longer promises
+# "never in the middle of a title".
+# ============================================================
+subtest '97.1-14 help text' => sub {
+    my $strings_file = "$project_dir/Plugins/SpotOn/strings.txt";
+    open(my $fh, '<:raw', $strings_file) or BAIL_OUT("Cannot read strings.txt: $!");
+    my @lines = <$fh>;
+    close($fh);
+    my $block = sub {
+        my ($key) = @_;
+        my (%v, $at);
+        for my $i (0 .. $#lines) { (my $l = $lines[$i]) =~ s/\r?\n\z//; if ($l eq $key) { $at = $i; last } }
+        return \%v unless defined $at;
+        for my $i ($at + 1 .. $#lines) {
+            (my $l = $lines[$i]) =~ s/\r?\n\z//;
+            last if $l eq '';
+            $v{$1} = $2 if $l =~ /^\t([A-Z]{2})\t(.*)\z/;
+        }
+        return \%v;
+    };
+    my @locs = qw(CS DA DE EN ES FR IT NL NO PL SV);
+    my @short;
+    for my $k (qw(PLUGIN_SPOTON_STREAMING_MODE_DESC PLUGIN_SPOTON_STREAMING_MODE_GLOBAL_DESC)) {
+        my $t = $block->($k);
+        for my $loc (@locs) {
+            my $n = () = ($t->{$loc} // '') =~ /librespot/g;
+            push @short, "$k/$loc($n)" if $n < 3;
+        }
+    }
+    ok(!@short, '97.1-14 HT-9: every language of both streaming keys names the explicit PCM choice under librespot (librespot three times)')
+        or diag('short: ' . join(', ', @short));
+    my $n  = $block->('PLUGIN_SPOTON_NORMALIZATION_DESC');
+    my @miss = grep { ($n->{$_} // '') !~ /Spotify/ || ($n->{$_} // '') !~ /SpotOn/ } @locs;
+    ok(!@miss, '97.1-14 HT-10: every language of the normalization text names the Spotify app and SpotOn\'s status page')
+        or diag('missing in: ' . join(', ', @miss));
+    unlike($n->{EN} // '', qr/never in the middle of a title/, '97.1-14 HT-10: EN no longer promises "never in the middle of a title"');
+    my @dash = grep { ($n->{$_} // '') =~ /\xE2\x80[\x93\x94]/ } @locs;
+    ok(!@dash, '97.1-14 HT-10: no en or em dash in any language') or diag(join(', ', @dash));
+    # 97.1-14 WR-8 / IN-8 (Fable delta review 1): the device wait ends 10 minutes after the last playback, and a
+    # restore that keeps failing has a way out (unpair and pair again) that TROUBLESHOOTING names.
+    my $sess = $block->('PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_SESSION');
+    my @no10 = map { my ($k, $t) = @$_; map { "$k/$_" } grep { ($t->{$_} // '') !~ /\b10\b/ } @locs }
+               (['NORMALIZATION_DESC', $n], ['RESTART_DEFERRED_SESSION', $sess]);
+    ok(!@no10, '97.1-14 HT-12: every language of the normalization text and the waiting note names the 10 minutes')
+        or diag('without 10: ' . join(', ', @no10));
+    # 97.1-14 IN-12: a tree without the file (the mutant scripts' `git archive HEAD Plugins t`) fails this one cell,
+    # it never stops the whole prove run
+    open(my $tf, '<:raw', "$project_dir/TROUBLESHOOTING.md")
+        or do { fail("97.1-14 HT-12: TROUBLESHOOTING.md readable ($!)"); return; };
+    my $tr = do { local $/; <$tf> };
+    close($tf);
+    my ($sec) = $tr =~ /(### Soloist: quieter than librespot.*?)(?=\n### )/s;
+    ok(defined $sec && $sec =~ /10 minutes/ && $sec =~ /restore_pending/ && $sec =~ /unpair/i,
+        '97.1-14 HT-12: TROUBLESHOOTING names the 10 minutes, restore_pending and unpairing as the way out');
+};
+
 done_testing();

@@ -253,7 +253,8 @@ fail("harness: $_") for @fail;
 
 is($run_rc, 0, 'harness exits 0') or diag($out);
 like($out, qr/^All fake-libpulse HTTP mode tests passed$/m, 'harness reports all tests passed');
-cmp_ok(scalar(@ok), '>=', 154, 'harness ran at least the 154 known checks') or diag($out);
+# 97.1-10 (GH #245, D-11 rank 1): four more checks, SH-1..SH-4 (flush_age_ms in the /boundary reply).
+cmp_ok(scalar(@ok), '>=', 158, 'harness ran at least the 158 known checks') or diag($out);
 note("harness main run took ${elapsed}s (wrapper timeout ${limit}s)");
 if ($timeout) {
     cmp_ok($elapsed, '<=', $limit - 15, 'harness main run leaves at least 15 s under the wrapper timeout')
@@ -274,6 +275,8 @@ for my $want (
     qr/^ok: a boundary planted after an unarmed flush-disconnect belongs to the departed client/m,
     # 84-17 (L1 repair): POST /boundary answers with the shim's own skip/natural-end fact,
     # the drained-end placement, the drop counter and pops only up to the marker
+    # 97.1-14 IN-3: a negative flush age reads none
+    qr/^ok: 97\.1-14 SH-5 a stamp ahead of the clock/m,
     qr/^ok: boundary reply body carries via=live/m,
     qr/^ok: boundary reply body carries via=departed/m,
     qr/^ok: boundary reply body carries via=none/m,

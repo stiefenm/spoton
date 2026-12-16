@@ -704,6 +704,21 @@ sub new { my ($class, $mac) = @_; return bless { mac => (ref $mac ? $mac->id : $
 sub mac { return $_[0]->{mac} }
 sub routes       { return [] }
 sub settingsInfo { my ($class, $p) = @_; %$p = (%$p, %SETTINGS_INFO); return 'ok' }
+# 97.1-02 D-03a: the role's report re-read. sync = answers at once (sets the age to REFRESH_AGE when defined, so a
+# fresh read is visible in the line), never = keeps $done in REFRESH_PENDING, die = throws.
+our $REFRESH_MODE = 'sync';
+our $REFRESH_AGE;
+our @REFRESH_PENDING;
+our @REFRESH_CALLS;
+sub crossfadeReportRefresh {
+    my ($class, $mac, $done) = @_;
+    push @REFRESH_CALLS, $mac;
+    die "refresh boom\n" if $REFRESH_MODE eq 'die';
+    if ($REFRESH_MODE eq 'never') { push @REFRESH_PENDING, $done; return; }
+    $SETTINGS_INFO{crossfadeAgeS} = $REFRESH_AGE if defined $REFRESH_AGE;
+    $done->();
+    return;
+}
 sub keyState     { return { supported => 1, present => $KEY_PRESENT } }
 our $START_CHECK = undef;    # 79-57 (GH #177): the role's startCheck() answer
 sub startCheck   { return $START_CHECK }
@@ -1911,6 +1926,92 @@ sub resolve_raw_route {
         delete $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState};
         (undef, $body) = $bundle->();
         like($body, qr/^Spotify crossfade \(account\): unknown$/m, '96.4 D-16 diag: without the key the line reads unknown');
+    }
+
+    # --- 97.1-02 D-03a: the age of the stored value on the crossfade line ---
+    for my $c (
+        [ 'RPT-1', 'on',  300,   qr/^Spotify crossfade \(account\): on \(read 5 min ago\)$/m ],
+        [ 'RPT-2', 'on',  59,    qr/^Spotify crossfade \(account\): on \(read 0 min ago\)$/m ],
+        [ 'RPT-3', 'on',  3599,  qr/^Spotify crossfade \(account\): on \(read 59 min ago\)$/m ],
+        [ 'RPT-4', 'on',  3600,  qr/^Spotify crossfade \(account\): on \(read 1 h ago\)$/m ],
+        [ 'RPT-5', 'off', 90000, qr/^Spotify crossfade \(account\): off \(read 25 h ago\)$/m ],
+    ) {
+        my ($tag, $state, $ageS, $re) = @$c;
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState} = $state;
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeAgeS}  = $ageS;
+        (undef, $body) = $bundle->();
+        like($body, $re, "97.1-02 $tag: state $state, age $ageS s -> the line carries the age");
+    }
+    {
+        delete local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState};
+        delete local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeAgeS};
+        (undef, $body) = $bundle->();
+        like($body, qr/^Spotify crossfade \(account\): unknown$/m, '97.1-02 RPT-6: never read -> unknown without a suffix');
+    }
+
+    # --- 97.1-02 D-03a: the report waits at most 5 s for the fresh read, then sends once ---
+    {
+        my $role = 'Plugins::SpotOn::Backend::Soloist';
+        my $run = sub {
+            @Slim::Web::HTTP::http_responses = ();
+            Slim::Utils::Timers::reset_calls();
+            @Plugins::SpotOn::Backend::Soloist::REFRESH_PENDING = ();
+            @Plugins::SpotOn::Backend::Soloist::REFRESH_CALLS   = ();
+            Plugins::SpotOn::Settings::_diagnosticBundleHandler(undef, FakeSettingsResponse->new());
+        };
+        my $sent = sub { return scalar @Slim::Web::HTTP::http_responses };
+        my $text = sub { my $r = $Slim::Web::HTTP::http_responses[0][2]; return $r ? $$r : '' };
+        my $old = qr/^Spotify crossfade \(account\): on \(read 25 h ago\)$/m;
+
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeState} = 'on';
+        local $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeAgeS}  = 90000;
+
+        # W1: the refresh answers at once and the fresh value is in the report
+        local $Plugins::SpotOn::Backend::Soloist::REFRESH_MODE = 'sync';
+        local $Plugins::SpotOn::Backend::Soloist::REFRESH_AGE  = 3;
+        $run->();
+        is($sent->(), 1, '97.1-02 RPT-W1: a refresh that answers at once -> one response');
+        like($text->(), qr/^Spotify crossfade \(account\): on \(read 0 min ago\)$/m, '97.1-02 RPT-W1: ... with the fresh value and its age');
+        is(scalar(@Slim::Utils::Timers::set_calls), 0, '97.1-02 RPT-W1: ... and no wait timer is armed');
+        $Plugins::SpotOn::Backend::Soloist::REFRESH_AGE = undef;
+
+        # W2: the refresh never answers -> nothing yet, one timer ~5 s ahead; firing it sends once with the stored value
+        $Plugins::SpotOn::Backend::Soloist::REFRESH_MODE = 'never';
+        $Plugins::SpotOn::Backend::Soloist::SETTINGS_INFO{crossfadeAgeS} = 90000;
+        $run->();
+        is($sent->(), 0, '97.1-02 RPT-W2: a refresh that has not answered -> no response yet');
+        is(scalar(@Slim::Utils::Timers::set_calls), 1, '97.1-02 RPT-W2: ... and one wait timer is armed');
+        my $ahead = @Slim::Utils::Timers::set_calls ? $Slim::Utils::Timers::set_calls[0][1] - Time::HiRes::time() : -1;
+        ok($ahead > 4 && $ahead <= 5.5, '97.1-02 RPT-W2: ... about 5 s ahead (' . sprintf('%.2f', $ahead) . ')');
+        ref($Slim::Utils::Timers::set_calls[0][2]) eq 'CODE' and $Slim::Utils::Timers::set_calls[0][2]->();
+        is($sent->(), 1, '97.1-02 RPT-W2: firing the timer sends exactly one response');
+        like($text->(), $old, '97.1-02 RPT-W2: ... with the stored value and its age');
+
+        # W3: the answer arrives first -> one response, the timer is killed with the same callback; a late timer sends nothing
+        $run->();
+        my $cb = $Plugins::SpotOn::Backend::Soloist::REFRESH_PENDING[0];
+        ref($cb) eq 'CODE' and $cb->();
+        is($sent->(), 1, '97.1-02 RPT-W3: the answer sends one response');
+        is(scalar(@Slim::Utils::Timers::kill_calls) && $Slim::Utils::Timers::kill_calls[0][1] == $Slim::Utils::Timers::set_calls[0][2] ? 'same' : 'other', 'same',
+            '97.1-02 RPT-W3: ... and kills the wait timer with the same callback');
+        ref($Slim::Utils::Timers::set_calls[0][2]) eq 'CODE' and $Slim::Utils::Timers::set_calls[0][2]->();
+        ref($cb) eq 'CODE' and $cb->();
+        is($sent->(), 1, '97.1-02 RPT-W3: a timer or answer after that sends nothing more');
+
+        # W4: the refresh dies -> one response at once with the stored value and its age
+        $Plugins::SpotOn::Backend::Soloist::REFRESH_MODE = 'die';
+        $run->();
+        is(scalar(@Plugins::SpotOn::Backend::Soloist::REFRESH_CALLS), 1, '97.1-02 RPT-W4: the refresh was asked for');
+        is($sent->(), 1, '97.1-02 RPT-W4: a dying refresh -> one response at once');
+        like($text->(), $old, '97.1-02 RPT-W4: ... with the stored value and its age');
+
+        # W5: librespot -> no refresh call, one response at once
+        $Plugins::SpotOn::Backend::Soloist::REFRESH_MODE = 'never';
+        $p->set('backend', 'librespot');
+        $run->();
+        is(scalar(@Plugins::SpotOn::Backend::Soloist::REFRESH_CALLS), 0, '97.1-02 RPT-W5: backend librespot -> no refresh call');
+        is($sent->(), 1, '97.1-02 RPT-W5: ... and one response at once');
+        $p->set('backend', 'soloist');
     }
 
     # --- backend librespot -----------------------------------------------

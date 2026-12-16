@@ -7243,4 +7243,222 @@ subtest 'extract-run-96-4' => sub {
     }
 }
 
+# 97.1-01 (MEAS-01, rule 5 of the plan: extract-run is the only log path): the trigger line of the Soloist crossfade is where the fade
+# starts (fade length = title length minus the trigger offset), so the 96.4 transition category prints it beside the decision and the
+# prepare line. The lines are SYNTHETIC, in the Soloist form `<date> <time>: <text>` inside the window of $p90_run.
+my $p971_gat = 'Daemon-Log: 96.4 Soloist audio transition choice and preparation (D-05 evidence)';
+
+subtest 'extract-run-97-1' => sub {
+    my %dl = (
+        gat     => "2026-11-20 12:00:03.000: getAudioTransition: crossfade (crossfade setting < length)",
+        prep    => "2026-11-20 12:00:03.100: Timeline attacher (0x7ff5242ad6d0) onPrepareTransition(crossfade) accepted at 198560ms (frame 8756496)",
+        trig    => "2026-11-20 12:00:04.000: Timeline attacher (0x7ff5242ad6d0) onTransitionTrigger(crossfade) at 203360ms (frame 8968176)",
+        trignear => "2026-11-20 12:00:04.100: Timeline attacher (0x7ff5242ad6d0) onTransition(crossfade) at 1ms (frame 1)",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(
+        daemon => [ map { $dl{$_} } qw(gat prep trig trignear) ],
+    );
+    is($exit, 0, '97.1-01 X-TRIG: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $p971_gat);
+    ok(index($sec, 'onTransitionTrigger(crossfade) at 203360ms') >= 0, '97.1-01 X-TRIG: the trigger line is printed in the 96.4 transition section');
+    ok(index($sec, 'getAudioTransition: crossfade (crossfade setting < length)') >= 0, '97.1-01 X-TRIG: the decision line is still printed there');
+    ok(index($sec, 'onPrepareTransition(crossfade) accepted at 198560ms') >= 0, '97.1-01 X-TRIG: and the prepare line');
+    ok(index($sec, 'onTransition(crossfade) at 1ms') < 0, '97.1-01 X-TRIG: a near-miss line (no Trigger in the name) stays out');
+    like($stdout, qr/^--- \Q$p971_gat\E[^\n]*\(Anzahl: 3 im Fenster/m, '97.1-01 X-TRIG: the section counts decision, prepare and trigger (3)');
+};
+
+# 97.1-01 (MEAS-02): the three Control take-over lines (Control.pm:2919 activate, :2947 confirmation, :2959 refusal) print in a section of
+# their own; the own take-over echo of the mode-transition category stays there. SYNTHETIC lines in the server.log form of $p90_run.
+my $p971_tko = 'server.log: 97.1 Soloist take-over before play (activate, confirmation; MEAS-02 evidence)';
+my @p971_tko_lit = ('taking the session over', 'take-over confirmed after', 'take-over confirmed but LMS no longer wants');
+
+subtest 'extract-run-97-1-takeover' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    my %sl = (
+        act   => "${pfx}1.0000] Plugins::SpotOn::Soloist::Control::_takeoverBeforePlay (2919) Control: not the active Spotify device -- taking the session over (activate) before playing spotify:track:AAAAAAAAAAAAAAAAAAAAAA ($mac)",
+        conf  => "${pfx}2.0000] Plugins::SpotOn::Soloist::Control::_onTakeoverConfirmed (2947) Control: take-over confirmed after 850 ms -- now the active device, playing spotify:track:AAAAAAAAAAAAAAAAAAAAAA ($mac)",
+        refus => "${pfx}3.0000] Plugins::SpotOn::Soloist::Control::_onTakeoverConfirmed (2959) Control: take-over confirmed but LMS no longer wants spotify:track:AAAAAAAAAAAAAAAAAAAAAA -- pausing locally ($mac)",
+        echo  => "${pfx}4.0000] Plugins::SpotOn::Soloist::Control::_onFrameDeviceChanged (8152) Control: own take-over confirmed by device_changed -- staying browse ($mac)",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->( server => [ map { $sl{$_} } qw(act conf refus echo) ] );
+    is($exit, 0, '97.1-01 X-TKO: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $p971_tko);
+    ok(index($sec, $sl{act}) >= 0,   '97.1-01 X-TKO: the activate line (Control.pm:2919) is printed in the take-over section');
+    ok(index($sec, $sl{conf}) >= 0,  '97.1-01 X-TKO: the confirmation line (Control.pm:2947) is printed there too');
+    ok(index($sec, $sl{refus}) >= 0, '97.1-01 X-TKO: the refusal line (Control.pm:2959) is printed there too');
+    ok(index($sec, $sl{echo}) < 0,   '97.1-01 X-TKO: the own take-over echo of device_changed stays out of the take-over section');
+    my $mode = $p90_section->($stdout, 'server.log: Control mode transitions');
+    ok(index($mode, $sl{echo}) >= 0, '97.1-01 X-TKO: and stays in its existing mode-transition section');
+    like($stdout, qr/^--- \Q$p971_tko\E[^\n]*\(Anzahl: 3 im Fenster/m, '97.1-01 X-TKO: the take-over section counts its three lines');
+};
+
+# 97.1-01 static pins (top level on purpose: the plan's gate counts the plain `ok N - 97.1-01 X-TKO: ` lines).
+{
+    my $xr = _slurp($extract_run_script);
+    my $code = join("\n", grep { !/^\s*#/ } split(/\n/, $xr));
+    ok(index($code, 'taking the session over') >= 0, '97.1-01 X-TKO: the take-over pattern is in the code of extract-run.pl, not only in a comment');
+    ok((grep { index($p971_tko, $_) >= 0 } @p971_tko_lit) == 0, '97.1-01 X-TKO: the take-over title carries none of its pattern literals');
+    my ($blk) = $xr =~ /my \@SRV_CATS = \((.*?)\n\);/s;
+    my @names = ($blk // '') =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+    @names = grep { defined } @names;
+    is(scalar(grep { $_ eq $p971_tko } @names), 1, '97.1-01 X-TKO: exactly one @SRV_CATS entry carries the take-over title and it is not the last one');
+    isnt($names[-1], $p971_tko, '97.1-01 X-TKO: the take-over entry is not the last @SRV_CATS entry (the last section is followed by the remainder line)');
+}
+
+# 97.1-01 static pins (top level on purpose, like the 96.4-05 block above: the plan's gate counts the plain `ok N - 97.1-01 X-TRIG: ` lines).
+{
+    my $xr = _slurp($extract_run_script);
+    my $code = join("\n", grep { !/^\s*#/ } split(/\n/, $xr));
+    ok(index($code, 'onTransitionTrigger') >= 0, '97.1-01 X-TRIG: the trigger pattern is in the code of extract-run.pl, not only in a comment');
+    ok((grep { index($p971_gat, $_) >= 0 } ('getAudioTransition: ', 'onPrepareTransition(', 'onTransitionTrigger(')) == 0,
+        '97.1-01 X-TRIG: the 96.4 transition title still carries none of the three literals');
+}
+
+# 97.1-11 (D-20, GH #241): the Soloist prefs write line of Soloist/Prefs.pm _logResult has a section of its own (plan 11 Task 5 reads it in
+# the restart window). Synthetic lines in the form of $p90_run; a value never appears in the module's line.
+my $p9711_pw = 'server.log: 97.1 Soloist prefs write (Soloist/Prefs.pm, INFO; key and changed only, never a value)';
+
+subtest 'extract-run-97-1-soloist-prefs-write' => sub {
+    my $mac = $p90_mac;
+    my %sl = (
+        w  => "${p90_pfx}1.0000] Plugins::SpotOn::Soloist::Prefs::_logResult (250) Soloist prefs: key=audio.normalize_v2 changed=yes reason=written ($mac)",
+        s  => "${p90_pfx}2.0000] Plugins::SpotOn::Soloist::Prefs::_logResult (250) Soloist prefs: key=audio.normalize_v2 changed=no reason=same ($mac)",
+        nm => "${p90_pfx}3.0000] Plugins::SpotOn::Unified::SoloistDaemon::_applySoloistPrefs (777) SpotOn Soloist daemon: prefs write failed for $mac: boom",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->( server => [ @sl{qw(w s nm)} ] );
+    is($exit, 0, '97.1-11 EX-0: extract-run runs on the server.log lines (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $p9711_pw);
+    ok(index($sec, $sl{w}) >= 0 && index($sec, $sl{s}) >= 0 && index($sec, 'prefs write failed') < 0
+        && $stdout =~ /^--- \Q$p9711_pw\E[^\n]*\(Anzahl: 2 im Fenster/m,
+        '97.1-11 EX-1: both module lines are printed in their section and counted 2, the daemon WARN stays out');
+    my ($exit2, $stdout2) = $p90_run->( server => [ $sl{nm} ] );
+    like($stdout2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p9711_pw\E/, '97.1-11 EX-2: a window without the line prints the absence text');
+};
+
+# 97.1-07 (D-14 ground truth, plan 14 d34_forwards, the signal anchor): three sections of their own. (1) the Soloist close-track block: the
+# `Close track (playback_id ..)` line, its `reason_end:` line and its `next_transition:` line (the `source_end:` and `resumable_session:` lines
+# of the same block stay out); (2) the D-34 forward line `Control: forwarded to LMS (D-34): <cmd>` of Control.pm _lmsForward (the 96.3 line
+# `LMS play on paused Connect session - not forwarded` stays out); (3) the shim's /boundary receipt lines `boundary_planted:` and `boundary_early:`
+# (the `boundary_reply:` line of the same request stays out). Synthetic lines in the forms of $p90_run; the close-track text after the time is
+# copied from the real block (c10t5, 020000860001-soloist.log:359-363), the receipt line is the real A_on line (79-46-d34 run-261026-145249).
+my $p9707_ct   = 'Daemon-Log: 97.1 Soloist track close (end reason and next transition; D-14 ground truth)';
+my $p9707_fwd  = 'server.log: 97.1 D-34 forward to LMS (Control.pm _lmsForward, INFO; plan 14 counts d34_forwards here)';
+my $p9707_rcpt = 'Daemon-Log: 97.1 /boundary receipt (boundary_planted / boundary_early; BOUNDARY trace of the rig switch, signal anchor)';
+
+subtest 'extract-run-97-1-close-track' => sub {
+    my $d = '2026-11-20 12:00:03.000: ';
+    my @blk = (
+        "${d}Close track (playback_id 9a87da345fc727d189faa2ec5d862f8f)",
+        "${d}    source_end: unknown",
+        "${d}    reason_end: trackdone",
+        "${d}    next_transition: crossfade",
+        "${d}    resumable_session: false",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->( daemon => \@blk );
+    is($exit, 0, '97.1-07 CT-0: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $p9707_ct);
+    ok(index($sec, 'Close track (playback_id 9a87da345fc727d189faa2ec5d862f8f)') >= 0, '97.1-07 CT-1: the Close track line is printed in the close-track section');
+    ok(index($sec, 'reason_end: trackdone') >= 0,         '97.1-07 CT-2: the reason_end line is printed there');
+    ok(index($sec, 'next_transition: crossfade') >= 0,    '97.1-07 CT-3: the next_transition line is printed there');
+    ok(index($sec, 'source_end: unknown') < 0,            '97.1-07 CT-4: the source_end line of the block stays out (near-miss)');
+    ok(index($sec, 'resumable_session: false') < 0,       '97.1-07 CT-5: the resumable_session line of the block stays out (near-miss)');
+    like($stdout, qr/^--- \Q$p9707_ct\E[^\n]*\(Anzahl: 3 im Fenster/m, '97.1-07 CT-6: the section header counts 3 for one block');
+
+    my ($exit2, $stdout2) = $p90_run->( daemon => [ "${d}Timeline attacher (0x1) onTransition(crossfade) at 1ms (frame 1)" ] );
+    like($stdout2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p9707_ct\E/, '97.1-07 CT-7: a window without a block prints the absence text, never a guess');
+
+    my $mac = $p90_mac;
+    my %sl = (
+        fwd1 => "${p90_pfx}1.8650] Plugins::SpotOn::Soloist::Control::_lmsForward (4369) Control: forwarded to LMS (D-34): playlist index +1 ($mac)",
+        fwd2 => "${p90_pfx}2.8650] Plugins::SpotOn::Soloist::Control::_lmsForward (4369) Control: forwarded to LMS (D-34): playlist index +1 ($mac)",
+        pau  => "${p90_pfx}3.0000] Plugins::SpotOn::Soloist::Control::_onPausedPlay (9999) LMS play on paused Connect session - not forwarded: no_daemon ($mac)",
+    );
+    my ($exit3, $stdout3, $stderr3) = $p90_run->( server => [ @sl{qw(fwd1 fwd2 pau)} ] );
+    is($exit3, 0, '97.1-07 CT-0: extract-run runs on the server.log lines (exit 0)') or diag("stderr: $stderr3");
+    my $fsec = $p90_section->($stdout3, $p9707_fwd);
+    ok(index($fsec, $sl{fwd1}) >= 0 && index($fsec, $sl{fwd2}) >= 0 && $stdout3 =~ /^--- \Q$p9707_fwd\E[^\n]*\(Anzahl: 2 im Fenster/m,
+        '97.1-07 CT-8: both D-34 forward lines are printed in their section and the header counts 2');
+    ok(index($fsec, 'not forwarded') < 0 && index($fsec, 'LMS play on paused') < 0,
+        '97.1-07 CT-9: the 96.3 line `LMS play on paused Connect session - not forwarded` stays out of the forward section (near-miss)');
+
+    my @rc = (
+        "${d}Timeline attacher (0x1) onTransition(crossfade) at 1ms (frame 1)",
+        "[fakepulse BOUNDARY ts=12:00:05.778] boundary_planted: total_pushed=16929704 ring_fill=0 gen=6 via=live anchor=popped seek_arm_reset hold=none hold_at=-1",
+        "[fakepulse BOUNDARY ts=12:00:05.778] boundary_reply: via=live anchor=pushed bytes=180",
+        "[fakepulse BOUNDARY ts=12:00:06.100] boundary_early: nothing planted, the early marker at=123 (gen=4) ended the old stream",
+    );
+    my ($exit4, $stdout4, $stderr4) = $p90_run->( daemon => \@rc );
+    is($exit4, 0, '97.1-07 CT-0: extract-run runs on the shim lines (exit 0)') or diag("stderr: $stderr4");
+    my $rsec = $p90_section->($stdout4, $p9707_rcpt);
+    ok(index($rsec, 'boundary_planted: total_pushed=16929704 ring_fill=0 gen=6 via=live anchor=popped seek_arm_reset hold=none hold_at=-1') >= 0,
+        '97.1-07 CT-10: the boundary_planted receipt line prints in the receipt section');
+    ok(index($rsec, 'boundary_early: nothing planted, the early marker at=123 (gen=4) ended the old stream') >= 0,
+        '97.1-07 CT-11: the boundary_early receipt line prints there too');
+    ok(index($rsec, 'boundary_reply:') < 0, '97.1-07 CT-12: the boundary_reply line of the same request stays out (near-miss)');
+    like($stdout4, qr/^--- \Q$p9707_rcpt\E[^\n]*\(Anzahl: 2 im Fenster/m, '97.1-07 CT-13: the receipt section header counts 2');
+};
+
+# quick 261213-nv4: every log input of extract-run.pl (--server-log, --daemon-log, --squeezelite-log) is read from `<f>.zst` when `<f>` is
+# absent (the rig archives and the log pull store logs as .zst). The inputs are SYNTHETIC lines in the forms of the 97.1-01 subtests above;
+# the compressed run passes the LOGICAL names. A log missing in both forms inside an existing directory aborts naming both paths.
+subtest 'extract-run-nv4-zst' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    my $stubdir = tempdir(CLEANUP => 1);
+    my $sudo_stub = write_sudo_passthrough_stub($stubdir);
+    my $wr = sub { my ($f, @l) = @_; open(my $fh, '>', $f) or die "$f: $!"; print $fh map { "$_\n" } @l; close($fh); };
+    my @srv = (
+        "${p90_pfx}1.0000] Plugins::SpotOn::Soloist::Control::_takeoverBeforePlay (2919) Control: not the active Spotify device -- taking the session over (activate) before playing spotify:track:AAAAAAAAAAAAAAAAAAAAAA ($p90_mac)",
+        "${p90_pfx}2.0000] Plugins::SpotOn::Soloist::Control::_onTakeoverConfirmed (2947) Control: take-over confirmed after 850 ms -- now the active device, playing spotify:track:AAAAAAAAAAAAAAAAAAAAAA ($p90_mac)",
+    );
+    my @dmn = (
+        "2026-11-20 12:00:03.000: getAudioTransition: crossfade (crossfade setting < length)",
+        "2026-11-20 12:00:04.000: Timeline attacher (0x7ff5242ad6d0) onTransitionTrigger(crossfade) at 203360ms (frame 8968176)",
+    );
+    my @sq = (
+        '[11:59:50.000000] _output_frames:153 track start sample rate: 44100 replay_gain: 65536',
+        '[12:00:05.000000] _output_frames:153 track start sample rate: 44100 replay_gain: 65536',
+    );
+    $wr->("$dir/server.log", @srv);
+    $wr->("$dir/daemon.log", @dmn);
+    $wr->("$dir/squeezelite.log", @sq);
+    my $run = sub {
+        my (%a) = @_;
+        return run_perl_tool($extract_run_script,
+            [ $p90_mac, '12:00:00', '12:00:10', '--server-log', $a{srv}, '--daemon-log', $a{dmn}, '--date', '2026-11-20',
+              (defined $a{sq} ? ('--squeezelite-log', $a{sq}) : ()) ],
+            SUDO_BIN => $sudo_stub, TZ => 'Europe/Berlin');
+    };
+    my ($e1, $o1, $r1) = $run->(srv => "$dir/server.log", dmn => "$dir/daemon.log", sq => "$dir/squeezelite.log");
+    is($e1, 0, 'nv4 ZST-01: the plain run exits 0') or diag("stderr: $r1");
+    system('zstd', '-q', '--rm', '--', "$dir/server.log", "$dir/daemon.log", "$dir/squeezelite.log") == 0 or die 'zstd failed';
+    ok(!-e "$dir/server.log" && -e "$dir/server.log.zst", 'nv4 ZST-00: the three inputs now exist only as .zst');
+    my ($e2, $o2, $r2) = $run->(srv => "$dir/server.log", dmn => "$dir/daemon.log", sq => "$dir/squeezelite.log");
+    is($e2, 0, 'nv4 ZST-02: the run on the .zst-only logs (passed by their logical names) exits 0') or diag("stderr: $r2");
+    ok(index($p90_section->($o2, $p971_tko), 'taking the session over') >= 0, 'nv4 ZST-03: the take-over line of the .zst server.log is printed in its section');
+    ok(index($p90_section->($o2, $p971_gat), 'onTransitionTrigger(crossfade) at 203360ms') >= 0, 'nv4 ZST-04: the trigger line of the .zst daemon log is printed in the transition section');
+    my $strip = sub { my ($t) = @_; return join("\n", grep { !/^Quelle (?:server\.log|Daemon-Log): / } split(/\n/, $t)); };
+    is($strip->($o2), $strip->($o1), 'nv4 ZST-05: the report on the .zst logs equals the plain report apart from the two Quelle lines');
+    like($o2, qr/^Quelle server\.log: \Q$dir\E\/server\.log \(gelesen aus \Q$dir\E\/server\.log\.zst\)$/m, 'nv4 ZST-06: the Quelle line keeps the logical path and names the .zst it was read from');
+    like($p90_section->($o2, 'squeezelite: track start'), qr/^\[12:00:05\.000000\] _output_frames:153 track start sample rate: 44100/m, 'nv4 ZST-07: the squeezelite .zst log prints its track start line');
+    my ($e3, $o3, $r3) = $run->(srv => "$dir/nope.log", dmn => "$dir/daemon.log");
+    is($e3, 1, 'nv4 ZST-08: a --server-log missing in both forms inside an existing directory is ABBRUCH (exit 1)');
+    like($r3, qr/nope\.log\b.*nope\.log\.zst/s, 'nv4 ZST-08b: the abort names both paths');
+    my ($e4, $o4, $r4) = $run->(srv => "$dir/server.log", dmn => "$dir/nope-daemon.log");
+    is($e4, 1, 'nv4 ZST-09: a --daemon-log missing in both forms inside an existing directory is ABBRUCH (exit 1)');
+    like($r4, qr/nope-daemon\.log\b.*nope-daemon\.log\.zst/s, 'nv4 ZST-09b: the abort names both paths');
+    $wr->("$dir/empty.log");
+    system('zstd', '-q', '--rm', '--', "$dir/empty.log") == 0 or die 'zstd failed';
+    my ($e5, $o5, $r5) = $run->(srv => "$dir/empty.log", dmn => "$dir/daemon.log");
+    is($e5, 0, 'nv4 ZST-10: an empty server.log.zst is read (exit 0)') or diag("stderr: $r5");
+    like($o5, qr/server\.log hat 0 Bytes: \Q$dir\E\/empty\.log/, 'nv4 ZST-10b: and announced as 0 bytes, never read as "nothing happened"');
+    my $both = tempdir(CLEANUP => 1);
+    $wr->("$both/s.log.src", "${p90_pfx}1.0000] Plugins::SpotOn::Soloist::Control::_takeoverBeforePlay (2919) Control: not the active Spotify device -- taking the session over (activate) before playing spotify:track:ZZZZZZZZZZZZZZZZZZZZZZ ($p90_mac)");
+    system('zstd', '-q', '-o', "$both/s.log.zst", "$both/s.log.src") == 0 or die 'zstd failed';
+    rename("$both/s.log.src", "$both/s.log") or die;
+    $wr->("$both/s.log", "${p90_pfx}1.0000] Plugins::SpotOn::Soloist::Control::_takeoverBeforePlay (2919) Control: not the active Spotify device -- taking the session over (activate) before playing spotify:track:PPPPPPPPPPPPPPPPPPPPPP ($p90_mac)");
+    my ($e6, $o6) = $run->(srv => "$both/s.log", dmn => "$dir/daemon.log");
+    ok(index($o6, 'PPPPPPPPPPPPPPPPPPPPPP') >= 0 && index($o6, 'ZZZZZZZZZZZZZZZZZZZZZZ') < 0, 'nv4 ZST-11: with both forms present the plain file is read, never the .zst');
+};
+
 done_testing();

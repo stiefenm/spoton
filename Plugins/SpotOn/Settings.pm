@@ -22,6 +22,10 @@ use Plugins::SpotOn::Diagnostics ();
 
 use constant SETTINGS_URL => 'plugins/SpotOn/settings/basic.html';
 
+# 97.1-02 D-03a (user 2026-12-11): the diagnostic report waits at most this long for a fresh read of the account's
+# crossfade state (asked for when the stored value is older than a day), then goes out with the stored value and its age.
+use constant CROSSFADE_REPORT_WAIT_S => 5;
+
 # T-71-02/D-11: the Soloist key store exposes no read-back API for the stored
 # spak-key (by design -- the role's keyState/storeKey/clearKey only, 84-13),
 # so the template can only ever show this fixed placeholder when a key is
@@ -771,10 +775,46 @@ sub _bundleContext {
     };
 }
 
+# _diagnosticBundleHandler($httpClient, $response) -- the raw bundle handler. 97.1-02 D-03a: with the Soloist backend
+# the role may first re-read the account's crossfade value (crossfadeReportRefresh; the role decides whether the stored
+# value is old enough, the read goes through SpClient->gate). The report is sent exactly once: when that read reports
+# back, or after CROSSFADE_REPORT_WAIT_S, or at once when nothing is asked for or the ask dies.
 sub _diagnosticBundleHandler {
     my ($httpClient, $response) = @_;
 
     my $ctx = _bundleContext();
+
+    my ($sent, $onTimeout) = (0, undef);
+    my $finish = sub {
+        return if $sent++;
+        if ($onTimeout) {
+            require Slim::Utils::Timers;
+            Slim::Utils::Timers::killTimers($httpClient, $onTimeout);
+            $onTimeout = undef;    # no reference cycle between the timer and this closure survives
+        }
+        require Scalar::Util;
+        return if Scalar::Util::blessed($httpClient) && $httpClient->can('connected') && !$httpClient->connected;
+        _sendDiagnosticBundle($httpClient, $response, $ctx);
+    };
+
+    # UNIVERSAL::can, not ->can (see the collector lookup below)
+    if ($ctx->{isSoloist} && UNIVERSAL::can($ctx->{role}, 'crossfadeReportRefresh')) {
+        eval { $ctx->{role}->crossfadeReportRefresh($ctx->{macs}[0], $finish); 1 } or $finish->();
+        if (!$sent) {
+            require Slim::Utils::Timers;
+            require Time::HiRes;
+            $onTimeout = sub { $finish->() };
+            Slim::Utils::Timers::setTimer($httpClient, Time::HiRes::time() + CROSSFADE_REPORT_WAIT_S, $onTimeout);
+        }
+    }
+    else {
+        $finish->();
+    }
+    return;
+}
+
+sub _sendDiagnosticBundle {
+    my ($httpClient, $response, $ctx) = @_;
 
     require POSIX;
     my $timestamp = POSIX::strftime('%Y%m%d-%H%M%S', localtime);
@@ -822,6 +862,15 @@ sub _collectSystem {
     );
 }
 
+# 97.1-02 D-03a: the age suffix of the crossfade line. Minutes below one hour, whole hours from one hour on (no days,
+# so the 24 h re-read threshold reads directly); '' when the value was never read.
+sub _crossfadeAgeText {
+    my ($ageS) = @_;
+    return '' unless defined $ageS;
+    return ' (read ' . int($ageS / 60) . ' min ago)' if $ageS < 3600;
+    return ' (read ' . int($ageS / 3600) . ' h ago)';
+}
+
 # Backend block (D-07). Every read is eval-guarded: a broken role must not take the whole bundle down.
 sub _collectBackend {
     my ($ctx) = @_;
@@ -843,7 +892,7 @@ sub _collectBackend {
         push @backendLines, 'Soloist key: ' . ($keyState->{present} ? 'present' : 'missing');
         push @backendLines, 'Spotify quality (stored): ' . ($prefs->get('soloistQuality') // 'unknown');
         # 96.4 D-16 (GH #245): the account's Crossfade state, read-only (Soloist only).
-        push @backendLines, 'Spotify crossfade (account): ' . ($info{crossfadeState} // 'unknown');
+        push @backendLines, 'Spotify crossfade (account): ' . ($info{crossfadeState} // 'unknown') . _crossfadeAgeText($info{crossfadeAgeS});
     }
     my $glibc = eval { $DM->glibcVersion() };
     push @backendLines, 'glibc: ' . (defined $glibc ? $glibc : 'not detected');

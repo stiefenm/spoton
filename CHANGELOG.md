@@ -5,6 +5,31 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.0-beta.9] - 2026-12-16
+
+**Installing this beta.** This is the ninth beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta9 as an update over 4.2.0beta8 and the earlier betas, and over 4.1.0. Restart LMS after the update.
+
+### Fixed
+- **Soloist with Crossfade on in the Spotify account: titles played from SpotOn's menus no longer end about 10 seconds early** - SpotOn took the start of the fade for a skip in the Spotify app and moved LMS on. It now tells the fade apart from a real Next in the app, and Soloist crossfades into the next title of the LMS queue. Reported in https://github.com/stiefenm/spoton/issues/245.
+- **Soloist was quieter than librespot** - SpotOn's Volume Normalization setting now also switches Soloist's own normalisation. Reported in https://github.com/stiefenm/spoton/issues/241.
+
+### Changed
+- **Soloist may play louder after the update** - with Volume Normalization off (the default) Soloist now plays as loud as librespot, about 2.7 to 7 dB louder than in 4.2.0beta8. Switch Volume Normalization on for Soloist's own, quieter and more even level. A change takes effect at the next start of the Soloist daemon, which SpotOn waits for while the player is in use. A newly paired player gets the setting through one restart of its Soloist daemon after the pairing.
+- **Soloist: LMS's own player transition is switched off for Soloist titles** - the crossfade, fade-in and fade-out of the player in LMS no longer apply; the Crossfade setting in the Spotify app decides. With it off, titles from different albums can have a pause of about half a second between them.
+- **Soloist: SpotOn cannot set Crossfade per player** - the Crossfade setting in the Spotify app applies to the whole account, so it is the same on every player of that account. The help text of the Soloist quality setting and TROUBLESHOOTING say so.
+- **The settings notice about Crossfade is removed** - with the fix above, Crossfade on in the Spotify account needs no action any more.
+- **The diagnostic report shows when SpotOn last read the account's Crossfade setting** - for example `(read 2 h ago)`, and it reads the setting again first when that is more than a day ago.
+- **The help text of the streaming mode setting explains which players it applies to** - Direct only applies to PCM and, with librespot, OGG; grouped players, FLAC and MP3 always go through LMS.
+
+### Known issues
+- **Soloist with Crossfade on: a Next in the Spotify app while the fade is running can skip one title too many.**
+- **Soloist: when the Spotify app hands a paused session to a player right after its pairing, LMS can show the player as playing at 0:00 while nothing plays.**
+- **Soloist with Spotify Connect: a title that ends less than 12 seconds after you moved the position in LMS can still be followed by the short silence.** SpotOn does not hand the player its reserve for such a title end.
+- **Soloist with Spotify Connect: on a player that does not report its buffered audio correctly, the short silence can come back after about 30 titles in a row.** On such a player SpotOn limits the reserve it hands over, and every title end takes some of it away. The silence can then return until the next start, skip or seek in LMS.
+- **Soloist with Spotify Connect: after a real loss of the reserve the next title end can still be followed by the short silence.** When the player loses its reserve right after SpotOn has filled it (a drop-out of the audio output, a reconnect to Spotify), SpotOn cannot tell that from a wrong report of the player. The next title end then gets only a small reserve, so the short silence can occur once, and the full reserve is back as soon as the report of the player shows the reserve again. When the reserve was lost completely, or a part of it is lost at every title end, SpotOn holds the reserve back until the next start, skip or seek in LMS. A seek in the Spotify app may do the same; that was not measured.
+- **Soloist with Spotify Connect: a player that resamples its output gets no reserve.** SpotOn reads the buffer of such a player as fuller than it is, so the short silence can remain there.
+- **Soloist with Spotify Connect: the progress display of the Spotify app runs ahead of the sound.** With the reserve the display runs about 3 seconds ahead of the sound as a rule, and up to about 4.5 seconds ahead after a jump in the title; on a player whose wrong buffer report SpotOn does not detect, it can be ahead by more.
+
 ## [4.2.0-beta.8] - 2026-12-11
 
 **Installing this beta.** This is the eighth beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta8 as an update over 4.2.0beta7 and the earlier betas, and over 4.1.0. Restart LMS after the update.

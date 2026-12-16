@@ -107,7 +107,12 @@ $IN_CONNECT = 0;
     # 96.4 RR1-IN-02: the stub records every call's arguments, so a call that drops the client
     # argument is visible (the answer alone cannot tell: the stub ignores its arguments).
     sub _inConnectMode { push @main::IN_ARGS, [@_]; return $main::IN_CONNECT ? 1 : 0 }
+    # 97.1-14 (todo soloist-browse-lms-transition-off): the backend predicate, $SOLOIST (default 0: librespot)
+    sub _soloistBackend { push @main::SB_ARGS, [@_]; return $main::SOLOIST ? 1 : 0 }
 }
+our ($SOLOIST, $BACKEND_NAME, $BACKEND_DIES);
+our @SB_ARGS;
+$SOLOIST = 0;
 
 my $CONNECT = 'spoton://connect-1733300000';
 my $TRACK   = '4JOyMhad5dD81uGYLGgKrS';
@@ -258,9 +263,9 @@ for my $t (0 .. 5) {
         next unless defined $u;
         my ($r1, $r0);
         { local $IN_CONNECT = 1; $r1 = tt(song($u, $u), 1); }
-        { local $IN_CONNECT = 0; $r0 = tt(song($u, $u), 1); }
+        { local $IN_CONNECT = 0; local $SOLOIST = 1; $r0 = tt(song($u, $u), 1); }
         ok(defined $r1 && $r1 eq '0', "TT-15: pertrack entry $u in Connect mode -> 0");
-        ok($ok && !defined $r0,       "TT-15: pertrack entry $u outside Connect mode -> undef");
+        ok(defined $r0 && $r0 eq '0', "TT-15: pertrack entry $u outside Connect mode on Soloist -> 0 (97.1-14 ST: was undef)");
     }
 
     # Soloist without an item id
@@ -326,9 +331,111 @@ for my $t (0 .. 5) {
     is($STATE_CALLS, 1, '96.4 RR1-IN-02: the mode connect row reads TT::Role::state exactly once');
 }
 
+# ---- 97.1-14 ST-1..ST-6 (todo soloist-browse-lms-transition-off, user 2026-12-16 "Übernimm das"):
+# on the Soloist backend every spoton://track|episode:<id> title returns 0 (no LMS transition) in Browse
+# as in Connect, so no LMS transition (crossfade, fade-in, fade-out) lies on top of Soloist's change (app
+# crossfade on: Soloist's fade only; off: Soloist's own change, between albums with a pause of about half a
+# second, WR-11). librespot Browse keeps the player's transition (undef). ----
+{
+    local $SOLOIST = 1;
+    for my $u ("spoton://track:$TRACK", "spoton://episode:$EPISODE") {
+        for my $t (0 .. 5) {
+            my $r = tt(song($u, $u), $t);
+            ok(defined $r && $r eq '0', "ST-1: Soloist, Browse $u outside Connect mode, incoming type $t -> 0");
+        }
+        for my $sv ([ 'streamUrl undef', undef ], [ 'relay streamUrl', 'http://127.0.0.1:12345/stream' ]) {
+            my $r = tt(song($u, $sv->[1]), 1);
+            ok(defined $r && $r eq '0', "ST-1: Soloist, Browse $u with $sv->[0] -> 0");
+        }
+    }
+    # a Connect entry translated to Browse plays on Soloist as well
+    my $r = tt(song($CONNECT, "spoton://track:$TRACK"), 1);
+    ok(defined $r && $r eq '0', 'ST-2: Soloist, Connect entry translated to spoton://track:<id> -> 0');
+    $r = tt(song($CONNECT, "spoton://episode:$EPISODE"), 1);
+    ok(defined $r && $r eq '0', 'ST-2: Soloist, Connect entry translated to spoton://episode:<id> -> 0');
+    { local $IN_CONNECT = 1; $r = tt(song($CONNECT, "spoton://track:$TRACK"), 1); }
+    ok(defined $r && $r eq '0', 'ST-2: Soloist, translated Connect entry in Connect mode -> 0');
+    # anything that is not exactly a SpotOn item keeps undef, on Soloist as well
+    for my $u ('spoton://track:abc/def', 'spoton://album:6QaVfG1pHYl1z15ZxkvVDW',
+               'http://host/?u=spoton://track:abc', 'spotify:track:abc') {
+        my $r2 = tt(song($u, $u), 1);
+        ok($ok && !defined $r2, "ST-3: Soloist, $u -> undef");
+    }
+    # the predicate gets the client transitionType got, once, and only for SpotOn items
+    @SB_ARGS = ();
+    tt(song("spoton://track:$TRACK", undef), 1);
+    is_deeply(\@SB_ARGS, [ [ 'client' ] ], 'ST-4: transitionType asks _soloistBackend once, with exactly the client it was given');
+    @SB_ARGS = ();
+    tt(song('spoton://album:6QaVfG1pHYl1z15ZxkvVDW', undef), 1);
+    is(scalar(@SB_ARGS), 0, 'ST-4: a url that is no track or episode does not ask the backend');
+}
+{
+    local $SOLOIST = 0;    # librespot: Browse keeps the player's transition, Connect stays 0
+    my $r = tt(song("spoton://track:$TRACK", "spoton://track:$TRACK"), 1);
+    ok($ok && !defined $r, 'ST-5: librespot, Browse spoton://track:<id> outside Connect mode -> undef');
+    $r = tt(song($CONNECT, "spoton://track:$TRACK"), 1);
+    ok($ok && !defined $r, 'ST-5: librespot, Connect entry translated to Browse -> undef');
+    $r = tt(song($CONNECT, $CONNECT), 1);
+    ok(defined $r && $r eq '0', 'ST-5: librespot, live Connect entry -> 0');
+}
+
+# ---- ST-6: the real _soloistBackend over the stubbed DaemonManager ----
+{
+    package Plugins::SpotOn::Unified::DaemonManager;
+    no warnings 'redefine';
+    sub backendName { push @main::BN_ARGS, [@_]; die "backendName died\n" if $main::BACKEND_DIES; return $main::BACKEND_NAME }
+}
+our @BN_ARGS;
+{
+    my $count_s = () = $handler =~ /^sub _soloistBackend \{$/mg;
+    is($count_s, 1, 'ST-6: ProtocolHandler.pm holds exactly one "sub _soloistBackend {" line');
+    my ($ssrc) = $handler =~ /(sub _soloistBackend \{.*?\n\})\n/s;
+    ok(defined $ssrc, 'ST-6: the source of sub _soloistBackend is extractable');
+    my $sok = defined $ssrc && eval(
+        "package Test::SoloistBackendHarness;\n"
+        . "use strict; use warnings; use Scalar::Util qw(blessed);\n"
+        . $ssrc . "\n1;"
+    );
+    ok($sok, 'ST-6: the real sub _soloistBackend compiles in a scratch package') or diag($@);
+    my @warn;
+    local $SIG{__WARN__} = sub { push @warn, @_ };
+    my $sb = sub {
+        my ($name, $dies) = @_;
+        return 'absent' unless $sok && Test::SoloistBackendHarness->can('_soloistBackend');   ## no critic
+        local $BACKEND_NAME = $name;
+        local $BACKEND_DIES = $dies;
+        my $r = eval { Test::SoloistBackendHarness::_soloistBackend('client') };
+        return $@ ? "died: $@" : $r;
+    };
+    is($sb->('soloist'),   1, 'ST-6: backendName soloist -> 1');
+    is($sb->('librespot'), 0, 'ST-6: backendName librespot -> 0');
+    is($sb->(undef),       0, 'ST-6: backendName undef -> 0');
+    is($sb->('Soloist'),   0, 'ST-6: backendName compared exactly (Soloist -> 0)');
+    is($sb->('soloist', 1), 0, 'ST-6: backendName dies -> 0');
+    is(scalar(@warn), 0, 'ST-6: no warning raised') or diag(join '', @warn);
+    @BN_ARGS = ();
+    $sb->('soloist');
+    is(scalar(@BN_ARGS), 1, 'ST-6: backendName is read once per call');
+}
+
+# ---- ST-7: TROUBLESHOOTING says the LMS player crossfade is not used for Soloist titles ----
+{
+    my $ts = -f "$project_dir/TROUBLESHOOTING.md" ? slurp("$project_dir/TROUBLESHOOTING.md") : '';
+    my ($para) = $ts =~ /^(\*\*Crossfade per player:\*\*[^\n]*)$/m;
+    ok(defined $para && $para =~ /SpotOn switches LMS's own player transition \(crossfade, fade-in, fade-out\) off for Soloist titles/,
+        'ST-7: the "Crossfade per player" paragraph says SpotOn switches every LMS player transition off for Soloist titles');
+    # 97.1-14 WR-11: with the app's Crossfade off, Soloist's own change between albums measured about half a second
+    # of silence (rig lt0, 5/5); no text may promise gapless for that case.
+    ok(defined $para && $para =~ /about half a second/ && $para !~ /off: gapless/,
+        'ST-7 (WR-11): the paragraph names the short pause with Crossfade off and does not promise gapless');
+    my ($tsrc) = $handler =~ /((?:^#[^\n]*\n)+)sub transitionType \{/m;
+    ok(defined $tsrc && $tsrc !~ /plays gapless when the app setting is off/ && $tsrc !~ /turn a gapless change into a fade/,
+        'ST-7 (WR-11): the comment above transitionType does not promise gapless with the app Crossfade off');
+}
+
 # ---- TT-17 (IN-01): package of the two subs, anchored fallback ----
 {
-    for my $name (qw(transitionType _inConnectMode)) {
+    for my $name (qw(transitionType _inConnectMode _soloistBackend)) {
         my $pkg = 'none';
         pos($handler) = 0;    # 96.4 RR1-IN-01: a /g match in scalar context resumes at pos(); without the reset the second sub is missed when it stands before the first
         if ($handler =~ /^sub \Q$name\E \{$/mg) {

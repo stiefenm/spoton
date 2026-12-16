@@ -494,6 +494,17 @@ static atomic_int  g_flush_keep_pending = 0;
 static atomic_long g_flush_keep_at = 0;
 #define SEEK_KEEP_ARM_WINDOW_MS 50
 
+/* 97.1-10 (GH #245, D-11 rank 1): the _mono_ms() stamp of the LAST pa_stream_flush of
+ * any kind (armed, browse keep, unarmed) -- 0 = no flush since start. The daemon
+ * flushes before an app Next (keep and disconnect branch alike, 97.1-SPIKE-245-SIGNAL.md)
+ * and never at a natural crossfade, so the age of this stamp at the title change
+ * tells Control which of the two it was. Written at the top of pa_stream_flush
+ * before any branch (the flush caller's thread), read only by _serve_boundary
+ * (the HTTP thread), which reports it as `flush_age_ms=<n|none>` in every reply
+ * form -- atomic_long, the g_flush_keep_at precedent. g_flush_keep_at keeps its
+ * own meaning (the keep branch's arm-claim window) and is not touched by this. */
+static atomic_long g_flush_any_at = 0;
+
 /* 79-50 (D-34 R2): the connect decision window. In a Connect session an app
  * seek makes the daemon flush on its own, the flush is unarmed, and the
  * disconnect it raises used to run at the HTTP thread's next wake-up, 9 ms
@@ -1842,6 +1853,26 @@ static int _head_line_has(const pending_conn_t *p, const char *needle) {
     return hit != NULL && (eol == NULL || hit < eol);
 }
 
+/* 97.1-10 (GH #245, D-11 rank 1): the age of the last flush of any kind for the
+ * /boundary reply -- `none` when no flush has run since start, else whole ms on
+ * the _mono_ms() clock. Computed once per request. 97.1-14 IN-3 (Fable review):
+ * a negative difference (the 32-bit armhf clock wrapped after 24.8 days) is
+ * `none` too, never 0: Control reads 0 as the surest app Next, and a skip LMS did
+ * not ask for cuts a title off. */
+static void _flush_age_str(char *out, size_t cap) {
+    long at = atomic_load(&g_flush_any_at);
+    if (at == 0) {
+        snprintf(out, cap, "none");
+        return;
+    }
+    long age = _mono_ms() - at;
+    if (age < 0) {
+        snprintf(out, cap, "none");
+        return;
+    }
+    snprintf(out, cap, "%ld", age);
+}
+
 /* Phase 77 Spike 2 (Bounded Endpoint Prototype): POST /boundary is a
  * control request, not a streaming client -- plant the marker and
  * respond WITHOUT running the GET /stream takeover logic, which would
@@ -1883,6 +1914,9 @@ static void _serve_boundary(pending_conn_t *p, int client_fd) {
      * accepted race: an armed seek flush within 2 s of a natural end is
      * taken as the drain point (<= 2 s misattributed, the safe direction:
      * the old stream then ends early rather than late). */
+    /* 97.1-10 (D-11 rank 1): the flush age reported in every reply form below. */
+    char flush_age[24];
+    _flush_age_str(flush_age, sizeof(flush_age));
     int want_drain = _head_line_has(p, "anchor=drain");
     /* 84-17 (found live in the skip regression): the daemon's skip flush has
      * raised g_flush_disconnect, but the disconnect only executes at the loop
@@ -1938,9 +1972,9 @@ static void _serve_boundary(pending_conn_t *p, int client_fd) {
             _hold_log_release(&ehrel);
             char ee_body[320];
             int ee_body_len = snprintf(ee_body, sizeof(ee_body),
-                "via=live boundary=%lld anchor=early ring_fill=%zu total_pushed=%lld total_popped=%lld drops=%lld gen=%lld hold=none hold_at=-1\n",
+                "via=live boundary=%lld anchor=early ring_fill=%zu total_pushed=%lld total_popped=%lld drops=%lld gen=%lld hold=none hold_at=-1 flush_age_ms=%s\n",
                 (long long)ee_at, ee_fill, (long long)ee_pushed, (long long)ee_popped,
-                (long long)ee_drops, (long long)ee_gen);
+                (long long)ee_drops, (long long)ee_gen, flush_age);
             if (ee_body_len < 0) {
                 ee_body_len = 0;
                 ee_body[0] = '\0';
@@ -2079,10 +2113,10 @@ static void _serve_boundary(pending_conn_t *p, int client_fd) {
      * it asynchronously, the old fire-and-forget callers never read it. */
     char reply_body[320];
     int reply_body_len = snprintf(reply_body, sizeof(reply_body),
-        "via=%s boundary=%lld anchor=%s ring_fill=%zu total_pushed=%lld total_popped=%lld drops=%lld gen=%lld hold=%s hold_at=%lld\n",
+        "via=%s boundary=%lld anchor=%s ring_fill=%zu total_pushed=%lld total_popped=%lld drops=%lld gen=%lld hold=%s hold_at=%lld flush_age_ms=%s\n",
         gen_via, (long long)planted, anchor, ring_fill_now,
         (long long)pushed_now, (long long)popped_now, (long long)drops_now,
-        (long long)g_boundary_client_generation, hold_state, (long long)hold_report_at);
+        (long long)g_boundary_client_generation, hold_state, (long long)hold_report_at, flush_age);
     if (reply_body_len < 0) {
         reply_body_len = 0;
         reply_body[0] = '\0';
@@ -2100,10 +2134,10 @@ static void _serve_boundary(pending_conn_t *p, int client_fd) {
     p->fd = -1;
     p->len = 0;
 
-    BOUNDARY("boundary_planted: total_pushed=%lld ring_fill=%zu gen=%lld via=%s anchor=%s seek_arm_reset hold=%s hold_at=%lld",
+    BOUNDARY("boundary_planted: total_pushed=%lld ring_fill=%zu gen=%lld via=%s anchor=%s seek_arm_reset hold=%s hold_at=%lld flush_age_ms=%s",
              (long long)g_boundary_at_pushed, ring_fill_now,
              (long long)g_boundary_client_generation, gen_via, anchor,
-             hold_state, (long long)hold_report_at);
+             hold_state, (long long)hold_report_at, flush_age);
     BOUNDARY("boundary_reply: via=%s anchor=%s bytes=%d", gen_via, anchor, reply_len);
 }
 
@@ -5259,6 +5293,12 @@ pa_operation *pa_stream_flush(pa_stream *s, pa_stream_success_cb_t cb, void *use
         fprintf(stderr, "[fakepulse %s] pa_stream_flush(stream=%p)\n", _ts, (void *)s);
     }
     TRACE2("pa_stream_flush(stream=%p, cb=%p)", (void *)s, (void *)cb);
+    /* 97.1-10 FLUSH_ANY_STAMP_BEGIN (GH #245, D-11 rank 1): every flush, before any branch */
+    {
+        long fa_now = _mono_ms();
+        atomic_store(&g_flush_any_at, fa_now != 0 ? fa_now : 1);   /* 0 = none */
+    }
+    /* 97.1-10 FLUSH_ANY_STAMP_END */
     if (s) {
         BOUNDARY("flush: stream=%p bytes_written=%lld ring_fill=%zu corked=%d",
                  (void *)s, (long long)s->bytes_written,
@@ -6920,7 +6960,8 @@ static void _test_hold_archive(pa_stream *s, int port, int *failures) {
     char k1[64], k2[64], k3[64], k4[128];
     snprintf(k1, sizeof(k1), "hold_armed: at=%lld ", P);
     snprintf(k2, sizeof(k2), "hold_consumed: at=%lld ", P);
-    snprintf(k3, sizeof(k3), "hold=consumed hold_at=%lld\n", P);
+    /* 97.1-10: the boundary_planted trace line now ends with flush_age_ms=<n|none>; a space still ends the number */
+    snprintf(k3, sizeof(k3), "hold=consumed hold_at=%lld flush_age_ms=", P);
     snprintf(k4, sizeof(k4), "wrote=0 total_popped=%lld boundary=%lld trimmed=0", P, P);
     int t1 = strstr(trace, k1) != NULL, t2 = strstr(trace, k2) != NULL;
     int t3 = strstr(trace, k3) != NULL, t4 = strstr(trace, k4) != NULL
@@ -9015,6 +9056,147 @@ static void _test_hold_cases(pa_stream *s, int port, int *failures) {
     _test_hold_off_loopback(s, port, failures);
     _test_hold_gap_zero(s, port, failures);
     _test_hold_negative_clock(s, port, failures);
+}
+
+/* ==================================================================== */
+/* 97.1-10 (GH #245, D-11 rank 1): /boundary reports the age of the last  */
+/* flush of any kind as flush_age_ms=<n|none>, in both reply forms        */
+/* ==================================================================== */
+
+/* SH-1: a flush, then a /boundary POST about 5 ms later. The reported age lies
+ * between the harness's own _mono_ms() readings -- at least (POST sent - flush
+ * returned) - 1, at most (reply read - flush called) + 1 -- so no fixed
+ * real-time bound can fail it on a loaded machine. */
+static void _test_flush_age_numeric(pa_stream *s, int port, int *failures) {
+    const char *name = "97.1-10 SH-1 the /boundary reply carries the age of the last flush";
+    char body[512];
+    body[0] = '\0';
+    long tf0 = _mono_ms();
+    _test_vsink_flush(s);
+    long tf1 = _mono_ms();
+    usleep(5000);
+    long tp = _mono_ms();
+    int post_ok = _test_post_control_body(port, "/boundary", body, sizeof(body));
+    long tr = _mono_ms();
+    char age[24];
+    int has = _test_body_str(body, "flush_age_ms=", age, sizeof(age));
+    int numeric = has && age[0] >= '0' && age[0] <= '9';
+    long long v = numeric ? strtoll(age, NULL, 10) : -1;
+    long lo = tp - tf1 - 1, hi = tr - tf0 + 1;
+    char facts[400];
+    snprintf(facts, sizeof(facts), "post_ok=%d flush_age_ms='%s' (want a number in [%ld, %ld])", post_ok, age, lo, hi);
+    _test_hold_verdict(failures, post_ok && numeric && v >= lo && v <= hi, name, facts);
+    _test_hold_cleanup(port);
+}
+
+/* SH-2: no flush since start (the stamp reset to its start value 0): none. */
+static void _test_flush_age_none(int port, int *failures) {
+    const char *name = "97.1-10 SH-2 with no flush since start the reply reads flush_age_ms=none";
+    char body[512];
+    body[0] = '\0';
+    atomic_store(&g_flush_any_at, 0);
+    int post_ok = _test_post_control_body(port, "/boundary", body, sizeof(body));
+    char age[24];
+    (void)_test_body_str(body, "flush_age_ms=", age, sizeof(age));
+    char facts[300];
+    snprintf(facts, sizeof(facts), "post_ok=%d flush_age_ms='%s' (want none)", post_ok, age);
+    _test_hold_verdict(failures, post_ok && strcmp(age, "none") == 0, name, facts);
+    _test_hold_cleanup(port);
+}
+
+/* SH-3: the early reply form (anchor=early, the end-gap early EOF) carries the
+ * field too; _test_ee_open flushed, so the value is a number. */
+static void _test_flush_age_early(pa_stream *s, int port, int *failures) {
+    const char *name = "97.1-10 SH-3 the early reply form (anchor=early) carries flush_age_ms too";
+    int gotA = 0;
+    char nbody[256], bbody[512];
+    nbody[0] = bbody[0] = '\0';
+    int fd = _test_ee_open(s, port, &gotA);
+    int armed = 0, post_ok = 0;
+    long ms_to_eof = -1;
+    char anchor[16], age[24];
+    anchor[0] = age[0] = '\0';
+    if (fd >= 0 && gotA) {
+        armed = _test_post_control_body(port, "/near-end?ms=2000", nbody, sizeof(nbody));
+        (void)_test_ee_read_until_eof(fd, 2000, &ms_to_eof);
+        close(fd);
+        int fd2 = _test_hold_attach(port);
+        if (fd2 >= 0) {
+            usleep(100000);
+            _test_hold_push(s, _TEST_EE_LEN_B, 0.5f);
+            post_ok = _test_post_control_body(port, "/boundary?anchor=drain", bbody, sizeof(bbody));
+            _test_body_str(bbody, "anchor=", anchor, sizeof(anchor));
+            _test_body_str(bbody, "flush_age_ms=", age, sizeof(age));
+            close(fd2);
+        }
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    int numeric = age[0] >= '0' && age[0] <= '9';
+    char facts[300];
+    snprintf(facts, sizeof(facts), "gotA=%d armed=%d eof_after_ms=%ld post_ok=%d anchor='%s' (want early) flush_age_ms='%s' (want a number)",
+             gotA, armed, ms_to_eof, post_ok, anchor, age);
+    _test_hold_verdict(failures, gotA && armed && post_ok && strcmp(anchor, "early") == 0 && numeric, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
+/* SH-4: an unarmed flush with browse keep off (the disconnect branch, not the
+ * keep branch) stamps the age as well; g_flush_keep_at stays what it was --
+ * it is still written only by the keep branch. */
+static void _test_flush_age_nonkeep(pa_stream *s, int port, int *failures) {
+    const char *name = "97.1-10 SH-4 a flush through the non-keep branch stamps the age, g_flush_keep_at untouched";
+    char body[512];
+    body[0] = '\0';
+    int keep_was = atomic_exchange(&g_browse_keep, 0);
+    long keep_at_was = atomic_load(&g_flush_keep_at);
+    atomic_store(&g_flush_keep_at, 12345);
+    atomic_store(&g_flush_any_at, 0);
+    g_seek_flush_armed = 0;
+    pa_operation *op = pa_stream_flush(s, NULL, NULL);
+    if (op) {
+        pa_operation_unref(op);
+    }
+    long any_at = atomic_load(&g_flush_any_at);
+    long keep_at = atomic_load(&g_flush_keep_at);
+    int post_ok = _test_post_control_body(port, "/boundary", body, sizeof(body));
+    char age[24];
+    (void)_test_body_str(body, "flush_age_ms=", age, sizeof(age));
+    int numeric = age[0] >= '0' && age[0] <= '9';
+    _flush_decide_clear();
+    _test_hold_cleanup(port);
+    atomic_store(&g_flush_keep_at, keep_at_was);
+    atomic_store(&g_browse_keep, keep_was);
+    char facts[300];
+    snprintf(facts, sizeof(facts), "stamp=%ld (want != 0) g_flush_keep_at=%ld (want 12345) post_ok=%d flush_age_ms='%s' (want a number)",
+             any_at, keep_at, post_ok, age);
+    _test_hold_verdict(failures, any_at != 0 && keep_at == 12345 && post_ok && numeric, name, facts);
+}
+
+/* SH-5 (97.1-14 IN-3, Fable review): a stamp AHEAD of the clock (the 32-bit
+ * armhf _mono_ms() wrapped between the flush and the request) gives a negative
+ * difference. It reads none, never 0 - Control takes 0 as the surest app Next. */
+static void _test_flush_age_negative(int *failures) {
+    const char *name = "97.1-14 SH-5 a stamp ahead of the clock (negative age) reads flush_age_ms=none, never 0";
+    long was = atomic_load(&g_flush_any_at);
+    atomic_store(&g_flush_any_at, _mono_ms() + 100000L);
+    char age[24];
+    age[0] = '\0';
+    _flush_age_str(age, sizeof(age));
+    atomic_store(&g_flush_any_at, was);
+    char facts[120];
+    snprintf(facts, sizeof(facts), "flush_age_ms='%s' (want none)", age);
+    _test_hold_verdict(failures, strcmp(age, "none") == 0, name, facts);
+}
+
+static void _test_flush_age_cases(pa_stream *s, int port, int *failures) {
+    _test_flush_age_negative(failures);
+    _test_flush_age_numeric(s, port, failures);
+    _test_flush_age_none(port, failures);
+    pa_sample_format_t saved = s->sample_spec.format;
+    s->sample_spec.format = PA_SAMPLE_FLOAT32LE;
+    _test_flush_age_early(s, port, failures);
+    s->sample_spec.format = saved;
+    _test_flush_age_nonkeep(s, port, failures);
 }
 
 /* ==================================================================== */
@@ -11208,6 +11390,7 @@ int main(void) {
     }
     _test_hold_cases(s, port, &failures);
     _test_early_end_cases(s, port, &failures);
+    _test_flush_age_cases(s, port, &failures);
     if (hold_only) {
         printf("Hold-only run: failures=%d\n", failures);
         unlink(portFilePath);

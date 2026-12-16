@@ -4998,8 +4998,169 @@ sub in01_run {
     is($r->{fw}, 1, "97-02 IN01-d: an app Next mid-title (200000 ms) with the same mismatch is still forwarded exactly once");
 }
 {
-    my $r = in01_run(mac => 'aa:bb:cc:dd:97:05', lms => 536.0, nodur => 1);
+    # 97.1-10: the anchor moved from 525412 (10.6 s before LMS's end, inside the 13.2 s window since #245) to 520000:
+    # 16.0 s before LMS's 536.0 s (forward) but 8.3 s before the file's 528.320 s, so the cell still shows LMS's value deciding.
+    my $r = in01_run(mac => 'aa:bb:cc:dd:97:05', lms => 536.0, stall => 520000, nodur => 1);
     is($r->{fw}, 1, "97-02 IN01-e: a daemon without any length leaves LMS's value deciding as before (forwarded)");
+}
+
+# --- 97.1-10 (GH #245, D-13): the D-34 app-Next window is the constant APP_NEXT_WINDOW_MS 13_200 (Spotify's largest
+# crossfade 12_000 + trigger 200 + slack 1000), not CONTEXT_END_NEAR_MS. Soloist starts a crossfade at dur - (fade + 0.2 s);
+# with a 12 s fade the daemon's own track_changed to the prefetched title arrives 12.2 s before the end and was forwarded as
+# an app Next (#245). The effective duration here is the file's 528.320 s (LMS 536.0 s); the anchor stands at the stall
+# position with speed 0, so the position is exact. No account or device value enters the window (D-06b, Fable review M1).
+{
+    my $dur = 528320;
+    my $aw  = sub { my ($n, $before, %o) = @_; return in01_run(mac => "aa:bb:cc:dd:9a:$n", lms => 536.0, stall => $dur - $before, %o); };
+    my $r1 = $aw->('01', 12200);
+    is($r1->{pos} . '/' . $r1->{fw}, ($dur - 12200) . '/0', "97.1-10 AW-1: change at dur - 12.2 s (a 12 s fade, the #245 case) -> no forward");
+    my $r2 = $aw->('02', 9000);
+    is($r2->{fw}, 0, "97.1-10 AW-2: change at dur - 9 s -> no forward");
+    my $r3 = $aw->('03', 30000);
+    is($r3->{fw}, 1, "97.1-10 AW-3: change at dur - 30 s (an app Next mid-title) -> one `playlist index +1`");
+    my $r4a = $aw->('04', 13200);
+    my $r4b = $aw->('05', 13201);
+    is($r4a->{fw} . '/' . $r4b->{fw}, '0/1', "97.1-10 AW-4: exactly dur - 13.2 s -> no forward; dur - 13.201 s -> forward");
+    my $r5 = $aw->('06', 11000);
+    is($r5->{fw}, 0, "97.1-10 AW-5: change at dur - 11 s -> no forward (D-13: inside the window an app Next counts as natural)");
+    my $r7 = in01_run(mac => 'aa:bb:cc:dd:9a:07', lms => undef, stall => 200000, nodur => 1);
+    is($r7->{fw}, 0, "97.1-10 AW-7: unknown title length on both sides -> no forward (left to LMS)");
+    my ($ctl) = fresh_control(
+        mac      => 'aa:bb:cc:dd:9a:08',
+        observed => {
+            meta           => { $CH_URI => { daemon_duration => 191 } },
+            preResetAnchor => { uri => $CH_URI, position_ms => 180000, speed => 0, timestamp_ms => 1, seen_hr => 1, reset_ts => 2, reset_hr => 2 },
+        },
+    );
+    is($ctl->_nearTitleEnd($CH_URI), 0, "97.1-10 AW-6: _nearTitleEnd with the pre-reset anchor at dur - 11 s -> 0 (still the 10 s constant)");
+}
+
+# --- 97.1-10 (GH #245, D-11 rank 1): the D-34 decision moves into the Browse /boundary reply callback. The shim answers
+# flush_age_ms=<n|none> (time since its last pa_stream_flush); the daemon flushes before an app Next and never at a
+# natural crossfade (97.1-16 F16: natural_min_flush_ms 12123, appnext_max_flush_ms 21). At the frame _forwardBrowseNext
+# only stores the candidate when the POST armed a reply callback (a CODE ref); _resolveForwardCandidate($reply, $seq) is
+# what that callback calls. Without an armed callback ('unavailable', 'failed', or none: the in01_run cells) the window
+# decides at once (Fable review H4). Before a deferred forward the state is re-checked (Fable review M2).
+# fa_run(mac, before (ms before the file's end, 528.320 s), armed => code|unavailable|failed, match => 0|1,
+#        between => sub { $ctl }, reply => {..} | undef) -> { ret, fw0 (forwards at frame time), fw (all), cand (a candidate
+# stored at frame time), left (a candidate left after the reply), pcu (prefetchContinue after), lines (decision lines) }.
+# What the frame itself does after _forwardBrowseNext (observed.track moves on; the continuation mark when nothing was
+# forwarded) is done here by hand, in the frame's order.
+sub fa_run {
+    my (%a) = @_;
+    my @f = ch_frames(cat_ms => 535000, file_ms => 528320, stall_ms => 528320 - $a{before});
+    my ($ctl, $daemon, $ws) = d50_session($a{mac}, $CH_URI, $f[0][0] - 0.05, no_request => 1, observed => { meta => {} });
+    d50_at($f[0][0] - 0.05, sub { $ctl->requestTrack($CH_URI, 0, { duration => 536.0 }); });
+    d50_feed($ctl, \@f, 0, 13);
+    $ctl->observed->{queuedByUs} = { $CH_NEXT => 1 };
+    d34_reset();
+    local $Slim::Player::Source::PLAYMODE = 'play';
+    my @lines;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::Control::_logD34Decision = sub { my (undef, $v, $by) = @_; push @lines, "$v by $by"; return; };
+    my $fwc   = sub { return scalar(grep { $_->[0] eq 'playlist' && $_->[1] eq 'index' && $_->[2] eq '+1' } d34_forwarded()); };
+    my $armed = ($a{armed} // 'code') eq 'code' ? sub { } : $a{armed};
+    my $seq   = $ctl->observed->{trackChangeSeq} // 0;
+    my $ret   = $ctl->_forwardBrowseNext($CH_NEXT, $CH_URI, ($a{match} // 1), $armed);
+    my $fw0   = $fwc->();
+    my $cand  = ref($ctl->observed->{forwardCandidate}) eq 'HASH' ? 1 : 0;
+    $ctl->observed->{prefetchContinue} = { uri => $CH_NEXT, from => $CH_URI, until => Time::HiRes::time() + 10 } unless $ret;
+    $ctl->observed->{track} = $CH_NEXT;
+    $a{between}->($ctl, $seq) if $a{between};
+    eval { $ctl->_resolveForwardCandidate($a{reply}, $seq); 1 } if $a{reply};
+    my $r = { ret => $ret, fw0 => $fw0, fw => $fwc->(), cand => $cand,
+              left => (exists $ctl->observed->{forwardCandidate} ? 1 : 0),
+              pcu => (ref($ctl->observed->{prefetchContinue}) eq 'HASH' ? 1 : 0), lines => join(',', @lines) };
+    d50_done($ctl);
+    Slim::Utils::Timers::killTimers($ctl, \&Plugins::SpotOn::Soloist::Control::_earlyEndFallback);
+    Slim::Utils::Timers::killTimers($ctl, \&Plugins::SpotOn::Soloist::Control::_outcomeWaitFire);
+    return $r;
+}
+
+{
+    my $rp  = sub { return { via => 'live', anchor => 'drain', @_ }; };
+    my $fa  = sub { my ($n, %o) = @_; return fa_run(mac => "aa:bb:cc:dd:9b:$n", %o); };
+    my $r1 = $fa->('01', before => 12200, reply => $rp->(flush_age_ms => 7));
+    is("$r1->{fw0}/$r1->{fw}/$r1->{lines}", '0/1/forward by flush',
+        "97.1-10 FA-1: candidate change at dur - 12.2 s, reply flush_age_ms=7 -> nothing at frame time, one `playlist index +1` from the reply");
+    my $r2a = $fa->('02', before => 12200, reply => $rp->(flush_age_ms => 500));
+    my $r2b = $fa->('03', before => 30000, reply => $rp->(flush_age_ms => 1001));
+    is("$r2a->{fw}/$r2b->{fw}", '1/0', "97.1-10 FA-2: flush_age_ms=500 (equal) -> forward; 1001 (mid-title, above the rule's natural_min_ms) -> no forward");
+    my $r3 = $fa->('04', before => 30000, reply => $rp->(flush_age_ms => 'none'));
+    is("$r3->{fw}/$r3->{lines}", '0/natural by flush', "97.1-10 FA-3: flush_age_ms=none at dur - 30 s -> no forward (natural, the signal outranks the window)");
+    my $r4a = $fa->('05', before => 30000, reply => $rp->());
+    my $r4b = $fa->('06', before => 12200, reply => $rp->());
+    is("$r4a->{fw}/$r4b->{fw}/$r4a->{lines}", '1/0/forward by window',
+        "97.1-10 FA-4: a reply without the field (old shim) -> the window: dur - 30 s forward, dur - 12.2 s no forward");
+    my $r5a = $fa->('07', before => 30000, reply => { via => 'timeout', reason => 'cap' });
+    my $r5b = $fa->('08', before => 12200, reply => { via => 'timeout', reason => 'cap' });
+    my $r5c = $fa->('09', before => 30000, reply => $rp->(flush_age_ms => 'x7'));
+    is("$r5a->{fw}/$r5b->{fw}/$r5c->{fw}", '1/0/1', "97.1-10 FA-5: reply via=timeout (cap) or an unparsable value -> the window decision of frame time");
+    my $r6 = $fa->('0a', before => 30000, reply => $rp->(flush_age_ms => 7),
+        between => sub { my ($c, $s) = @_; $c->observed->{trackChangeSeq} = $s + 2; });    # B -> X -> B before the reply
+    is("$r6->{fw}/$r6->{left}/$r6->{lines}", '0/0/superseded by flush', "97.1-10 FA-6: a newer track_changed before the reply -> the first decision ends without a forward");
+    my $r7a = $fa->('0b', before => 30000, reply => $rp->(flush_age_ms => 7));
+    my $r7b = $fa->('0c', before => 30000, reply => $rp->(flush_age_ms => 'none'));
+    is("$r7a->{fw}/$r7a->{pcu}/$r7b->{fw}/$r7b->{pcu}", '1/0/0/1', "97.1-10 FA-7: a forward from the reply removes the frame's prefetchContinue mark; a natural decision keeps it");
+    my $r8 = $fa->('0d', before => 30000, match => 0, reply => $rp->(flush_age_ms => 7));
+    is("$r8->{cand}/$r8->{fw}", '0/0', "97.1-10 FA-8: a non-candidate change (not SpotOn's queued successor) never forwards, whatever the reply says");
+    my $r9 = $fa->('0e', before => 30000, armed => 'unavailable');
+    is("$r9->{ret}/$r9->{fw0}/$r9->{cand}/$r9->{lines}", '1/1/0/forward by window',
+        "97.1-10 FA-9: POST 'unavailable' -> the window decides at frame time: one `playlist index +1`, no candidate, one decision line by window");
+    my $r10a = $fa->('0f', before => 12200, armed => 'failed');
+    my $r10b = $fa->('10', before => 30000, armed => 'failed');
+    is("$r10a->{fw0}/$r10a->{cand}/$r10b->{fw0}/$r10b->{cand}", '0/0/1/0', "97.1-10 FA-10: POST 'failed' -> dur - 12.2 s no forward, dur - 30 s one forward, no candidate left");
+    my $r11 = $fa->('11', before => 30000, reply => $rp->(flush_age_ms => 7), between => sub { $_[0]->wanted->{uri} = $CH_NEXT; });
+    is("$r11->{fw}/$r11->{lines}", '0/superseded by flush', "97.1-10 FA-11: LMS moved to the next title by itself before the reply -> no forward (no double skip)");
+    my $r12 = $fa->('12', before => 30000, reply => $rp->(flush_age_ms => 7), between => sub { $_[0]->mode('connect'); });
+    is($r12->{fw}, 0, "97.1-10 FA-12: the session left browse before the reply -> no forward");
+    my $r13a = $fa->('13', before => 30000, reply => $rp->(flush_age_ms => 7),
+        between => sub { $_[0]->observed->{expectEcho} = { until => Time::HiRes::time() + 5 }; });
+    my $r13b = $fa->('14', before => 30000, reply => $rp->(flush_age_ms => 7), between => sub { $_[0]->observed->{is_active} = 0; });
+    is("$r13a->{fw}/$r13b->{fw}", '0/0', "97.1-10 FA-13: an own echo opened or the daemon inactive before the reply -> no forward");
+
+    # 97.1-14 WR-3 (Fable review): the age is taken when the shim serves the POST, which Control sends when LMS's loop
+    # reaches the frame. Between the pre-registered limits of meas97-signal.json (app_next_max_ms 500, natural_min_ms
+    # 1000) the flush alone does not decide: the window decision of frame time does (it does not depend on the loop).
+    my $b1 = $fa->('15', before => 30000, reply => $rp->(flush_age_ms => 501));
+    my $b2 = $fa->('16', before => 30000, reply => $rp->(flush_age_ms => 1000));
+    my $b3 = $fa->('17', before => 12200, reply => $rp->(flush_age_ms => 750));
+    my $b4 = $fa->('18', before => 30000, reply => $rp->(flush_age_ms => 1001));
+    is("$b1->{fw}/$b1->{lines}|$b2->{fw}/$b2->{lines}|$b3->{fw}/$b3->{lines}|$b4->{fw}/$b4->{lines}",
+        '1/forward by band|1/forward by band|0/natural by band|0/natural by flush',
+        "97.1-14 FA-14: flush_age_ms 501..1000 -> the window decides (dur - 30 s forward, dur - 12.2 s natural); 1001 -> natural by flush");
+
+    # 97.1-14 IN-4 (Fable review): a reply cut inside its last field (EOF before the line's newline) can carry a
+    # truncated number (12 of 12123); the field is trusted only from a complete line, else the window decides.
+    my $head = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 140\r\nConnection: close\r\n\r\n";
+    my $line = "via=departed boundary=0 anchor=pushed ring_fill=0 total_pushed=0 total_popped=0 drops=0 gen=1 hold=none hold_at=-1 flush_age_ms=12";
+    my $cut  = Plugins::SpotOn::Soloist::Control::_parseBoundaryReply($head . $line, 'eof_without_via');
+    my $full = Plugins::SpotOn::Soloist::Control::_parseBoundaryReply($head . $line . "123\n");
+    my $p1 = $fa->('19', before => 12200, reply => $cut);
+    my $p2 = $fa->('1a', before => 12200, reply => $full);
+    is("$p1->{fw}/$p1->{lines}|$p2->{fw}/$p2->{lines}", '0/natural by window|0/natural by flush',
+        "97.1-14 FA-15: a reply cut inside flush_age_ms (EOF, no newline) -> the window decides; the complete line -> by flush");
+
+    # 97.1-14 IN-9 (Fable delta review 1): above natural_min_ms a numeric age outranks a window that says forward (the
+    # registered limit stays); that disagreement - a loop stall above 1 s on a real app Next - writes one INFO line
+    # (verdict, age, no title data) so a rig run or a user log can count it. Agreement writes none.
+    my @info;
+    no warnings 'redefine';
+    my $dis = Plugins::SpotOn::Soloist::Control->can('_logD34Disagree');
+    local *Plugins::SpotOn::Soloist::Control::_logD34Disagree = sub { my $l = $dis ? $dis->(@_) : ''; push @info, $l; return $l; };
+    my $cnt = sub { my $n = grep { /D-34 natural by flush against the window/ } @info; my @l = @info; @info = (); return ($n, @l); };
+    my $d1 = $fa->('1b', before => 30000, reply => $rp->(flush_age_ms => 1500));
+    my ($n1, @l1) = $cnt->();
+    my $d2 = $fa->('1c', before => 12200, reply => $rp->(flush_age_ms => 1500));
+    my ($n2) = $cnt->();
+    my $d3 = $fa->('1d', before => 30000, reply => $rp->(flush_age_ms => 7));
+    my ($n3) = $cnt->();
+    is("$d1->{fw}/$n1|$d2->{fw}/$n2|$d3->{fw}/$n3", '0/1|0/0|1/0',
+        "97.1-14 FA-16: flush natural against a window forward (age 1500) writes one INFO line; agreement writes none");
+    my ($dl) = grep { /D-34 natural by flush against the window/ } @l1;
+    ok(defined $dl && $dl =~ /flush_age_ms=1500\b/ && $dl !~ /spotify:/,
+        "97.1-14 FA-16: the line names the age and no title") or diag($dl // 'no line');
+    # (INFOLOG is a constant 0 in this file: the cell reads the text _logD34Disagree returns, as EE-10 does)
 }
 
 # 97-02 NTE table (D-05): _nearTitleEnd over the two sides' values, pre-reset anchor at 180000 ms, not moving. A pure reader,
@@ -6019,7 +6180,9 @@ sub ee_change_first {
     open(my $fh, '<', "$project_dir/Plugins/SpotOn/Soloist/Control.pm") or die "Control.pm: $!";
     my $src = do { local $/; <$fh> };
     close($fh);
-    like($src, qr/BOUNDARY_PATH_PLAIN : BOUNDARY_PATH_DRAIN;\s*\$self->_postBoundaryRead\(\$path, sub \{.*?\$self->_outcomeWaitResolve\(\$reply->\{anchor\}\);/s,
+    # 97.1-10: the POST's return value is kept in $armed (after the frame's trackChangeSeq) and the callback also
+    # resolves the deferred D-34 candidate.
+    like($src, qr/BOUNDARY_PATH_PLAIN : BOUNDARY_PATH_DRAIN;\s*my \$seq\s+= [^;]+;\s*\$armed = \$self->_postBoundaryRead\(\$path, sub \{.*?\$self->_outcomeWaitResolve\(\$reply->\{anchor\}\);[^\n]*\n\s*\$self->_resolveForwardCandidate\(\$reply, \$seq\);/s,
         "EE-OW5: the browse boundary reply resolves the held-back outcome line with its anchor");
 }
 
@@ -16364,6 +16527,7 @@ sub d34_age {
     $o->{expectEcho}{until} -= $gap if ref($o->{expectEcho}) eq 'HASH' && defined $o->{expectEcho}{until};
     $o->{seekIssued}{at}    -= $gap if ref($o->{seekIssued}) eq 'HASH' && defined $o->{seekIssued}{at};
     $o->{ctxForeign}{hr}    -= $gap if ref($o->{ctxForeign}) eq 'HASH' && defined $o->{ctxForeign}{hr};
+    $o->{succArrival}{at}   -= $gap if ref($o->{succArrival}) eq 'HASH' && defined $o->{succArrival}{at};    # 97.1-14 fix round 4
 }
 
 my %D34_LAST;
@@ -16680,11 +16844,254 @@ for my $case (
     $ctl->observed->{queuedByUs} = { $D34_T2 => 1 };
     my $frames = d34_case($file, $c);
     my $sent = scalar @{ $ws->sent };
+    @Slim::Networking::Select::READS = ();
     d34_feed($ctl, $frames, to => $to);
+    if ($what eq 'next') {
+        # 97.1-10 (D-11 rank 1): the app next's /boundary POST armed a reply callback, so the decision waits for the
+        # shim's answer; the reply the shim gives right after the daemon's skip flush (a few ms old) moves LMS on.
+        # This is the frame -> POST -> reply callback -> _resolveForwardCandidate wiring, end to end.
+        is(scalar(d34_forwarded()) . '/' . scalar(@Slim::Networking::Select::READS), '0/1',
+            "97.1-10 K3: ($c) nothing forwarded at the frame, one /boundary reply pending");
+        my $body = "via=departed boundary=0 anchor=pushed ring_fill=0 total_pushed=0 total_popped=0 drops=0 gen=1 hold=none hold_at=-1 flush_age_ms=7\n";
+        $IO::Socket::INET::READ_REPLY = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " . length($body)
+            . "\r\nConnection: close\r\n\r\n" . $body;
+        Slim::Networking::Select::deliver();
+    }
     is_deeply([ d34_forwarded() ], $want, "D-34 K3: app $what with Autoplay $state ($c) becomes LMS $want->[0][1] $want->[0][2]");
     is($Slim::Control::Request::EXECUTED[0]{source}, $D34_SRC, "D-34 K3: ($c) the request carries the source marker");
     is($ctl->mode, 'browse', "D-34 K3: ($c) no takeover, the session stays Browse");
     is(scalar(grep { ref($_) eq 'ARRAY' && $_->[0] eq 'spottyconnect' && $_->[1] ne 'volume' } @Slim::Player::Client::EXECUTED), 0, "D-34 K3: ($c) nothing emitted to Connect (the browse volume echo aside)");
+}
+
+# --- 97.1-14 K3c (WR-6, Fable review): the sequence pairing of the deferred D-34 decision at frame level. The app next
+# of C_off arms reply A; then a second real frame arrives before A's reply. Pins the bump in _onFrameTrackChanged,
+# the pairing guard in _resolveForwardCandidate (a reply decides only its own frame's candidate) and the re-check of
+# observed.track before the forward (a playback_state frame moves the track without a sequence bump).
+sub k3c_reply {
+    my ($age) = @_;
+    my $body = "via=departed boundary=0 anchor=pushed ring_fill=0 total_pushed=0 total_popped=0 drops=0 gen=1 hold=none hold_at=-1 flush_age_ms=$age\n";
+    $IO::Socket::INET::READ_REPLY = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " . length($body)
+        . "\r\nConnection: close\r\n\r\n" . $body;
+    return;
+}
+sub k3c_run {
+    my ($mac, $between, $after) = @_;
+    d34_reset();
+    local $Slim::Player::Source::PLAYMODE = 'play';
+    my ($ctl, $daemon, $ws) = d34_settled($mac);
+    $ctl->observed->{queuedByUs} = { $D34_T2 => 1 };
+    my $frames = d34_case('d34-next-prev-off.log', 'C_off');
+    @Slim::Networking::Select::READS = ();
+    my @lines;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::Control::_logD34Decision = sub { my (undef, $v, $by) = @_; push @lines, "$v by $by"; return; };
+    d34_feed($ctl, $frames, to => '15:12:53.200');
+    my $r = { reads0 => scalar(@Slim::Networking::Select::READS),
+              cand0  => (ref($ctl->observed->{forwardCandidate}) eq 'HASH' ? 1 : 0) };
+    my $readA = $Slim::Networking::Select::READS[0];
+    $between->($ctl, $r) if $between;
+    $after->($ctl, $r, $readA) if $after;
+    $r->{fw}    = scalar(grep { $_->[0] eq 'playlist' && $_->[1] eq 'index' } d34_forwarded());
+    $r->{lines} = join(',', @lines);
+    $r->{left}  = exists $ctl->observed->{forwardCandidate} ? 1 : 0;
+    return $r;
+}
+{
+    my $T3 = 'spotify:track:4oQIk7g86Y9Ma4ngSsILc0';
+    my $deliverA = sub { my (undef, undef, $readA) = @_; k3c_reply(7); $readA->[1]->($readA->[0]) if $readA; };
+    # frame B: the daemon moves on to T3, a title SpotOn queued as well (a foreign one would sit in the 90-05 burst hold)
+    my $frameB = sub { $_[0]->observed->{queuedByUs}{$T3} = 1; $_[0]->onEvent({ type => 'track_changed', item => { uri => $T3 } }); };
+
+    my $r0 = k3c_run('02:d3:40:00:03:c0', undef, $deliverA);
+    is("$r0->{reads0}/$r0->{cand0}/$r0->{fw}/$r0->{lines}", '1/1/1/forward by flush',
+        "97.1-14 K3c-0: (control) the app next's reply A (flush_age_ms=7) with nothing in between forwards once");
+
+    my $r1 = k3c_run('02:d3:40:00:03:c1',
+        $frameB, $deliverA);
+    is("$r1->{fw}/$r1->{left}/$r1->{lines}", '0/0/superseded by flush',
+        "97.1-14 K3c-1: a second real track_changed frame before reply A -> A ends as superseded, no forward");
+
+    my $r2 = k3c_run('02:d3:40:00:03:c2',
+        $frameB,
+        sub {
+            my ($ctl, $r, $readA) = @_;
+            my ($readB) = grep { !$readA || $_ != $readA } @Slim::Networking::Select::READS;
+            $r->{readB} = $readB ? 1 : 0;
+            if ($readB) { k3c_reply(7); $readB->[1]->($readB->[0]); }
+            $r->{leftAfterB} = exists $ctl->observed->{forwardCandidate} ? 1 : 0;
+            $deliverA->($ctl, $r, $readA);
+        });
+    is("$r2->{readB}/$r2->{leftAfterB}/$r2->{fw}/$r2->{left}/$r2->{lines}", '1/1/0/0/superseded by flush',
+        "97.1-14 K3c-2: replies in the order B, A -> B's reply leaves A's candidate alone, A's own reply ends it as superseded");
+
+    # B -> X -> B: the daemon leaves T2 and comes back to it before reply A (observed.track is T2 again)
+    my $r4 = k3c_run('02:d3:40:00:03:c4',
+        sub { $frameB->($_[0]); $_[0]->onEvent({ type => 'track_changed', item => { uri => $D34_T2 } }); }, $deliverA);
+    is("$r4->{fw}/$r4->{lines}", '0/superseded by flush',
+        "97.1-14 K3c-4: the daemon leaves the new title and comes back to it before reply A -> superseded, no forward");
+
+    my $r3 = k3c_run('02:d3:40:00:03:c3',
+        sub { $_[0]->onEvent({ type => 'playback_state', item => { uri => $T3 }, status => 'playing', position => { position_ms => 1000 } }); },
+        $deliverA);
+    is("$r3->{fw}/$r3->{lines}", '0/superseded by flush',
+        "97.1-14 K3c-3: a playback_state frame moved observed.track (no sequence bump) before reply A -> no forward");
+}
+
+# --- 97.1-14 RR (fix round 4, rig x4 and L2, 2026-12-15): one app Next that lands on the daemon right after its own
+# change to the queued successor. Frame A is the change T1 -> T2 (queued by us, its /boundary reply A pending); the
+# app's Next then skips T2 on the daemon, which restarts its one-title context and stops: frame B (T2 -> T1, paused,
+# position 0), 23 ms (x4) to 261 ms (L2) after A. Orders: x4 = reply A first with a flush age of the Next's own flush
+# (7 ms, forward by flush) and LMS's synchronous move to T2 behind the forward, then B; L2 = reply A first with the
+# natural change's age (12381 ms), then B while LMS is still on T1; pre = B before reply A. Wanted for every order:
+# exactly one LMS advance (the forward of A or LMS's own), no `pause 1` to LMS, no pause of the daemon, no
+# /boundary for B (it cut LMS's fresh T2 client in x4), and the daemon brought back to T2 with one play.
+sub rr_frame_b {
+    my ($ctl, $uri, $tcOnly) = @_;
+    my $ts = int(Time::HiRes::time() * 1000);
+    $ctl->onEvent({ type => 'track_changed', item => { uri => $uri } });
+    return if $tcOnly;    # round 5 (IN-13, RR-15): the track_changed of frame B alone
+    $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+    $ctl->onEvent({ type => 'playback_state', item => { uri => $uri }, status => 'paused',
+                    position => { position_ms => 0, timestamp_ms => $ts, speed => 0 } });
+    $ctl->onEvent({ type => 'position_sync', position => { position_ms => 0, timestamp_ms => $ts, speed => 0 } });
+    return;
+}
+sub rr_run {
+    my ($mac, $order, %o) = @_;
+    d34_reset();
+    local $Slim::Player::Source::PLAYMODE = 'play';
+    my ($ctl, $daemon, $ws) = d34_settled($mac);
+    $ctl->observed->{queuedByUs} = $o{queued} // { $D34_T2 => 1 };
+    $ctl->_browseKeepEnsure;    # round 5 (WR-10): the rig's browse session holds the shim's keep from its first requestTrack on
+    $o{before_a}->($ctl) if $o{before_a};
+    my $frames = d34_case('d34-next-prev-off.log', 'C_off');
+    @Slim::Networking::Select::READS = ();
+    my @lines;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::Control::_logD34Decision = sub { my (undef, $v, $by) = @_; push @lines, "$v by $by"; return; };
+    d34_feed($ctl, $frames, to => '15:12:53.200', at => [ $o{at_a} ? ([ '15:12:52.669', sub { $o{at_a}->($ctl) } ]) : () ]);    # frame A is 15:12:52.669
+    my $readA  = $Slim::Networking::Select::READS[0];
+    my $replyA = sub { k3c_reply($_[0]); $readA->[1]->($readA->[0]) if $readA; };
+    my @preB;
+    if ($order eq 'x4') {
+        $replyA->(7);
+        # round 6 (Fable round-5 review IN-14): right after the natural change the daemon's frames leave the status at
+        # paused (rig rr5a2: `buffering -> paused via position_sync speed=0`, still paused at frame B), so LMS's
+        # getNextTrack behind the forward lands in the hit branch with "not playing" and SpotOn resumes the daemon
+        # with a bare `play` before frame B (the x4 hit: `command_result -- command=play`, `playing 1ZOK`)
+        $ctl->observed->{status} = 'paused' unless $o{x4_playing};
+        my $sentR = scalar @{ $ws->sent };
+        $ctl->requestTrack($D34_T2, 0, { successCb => sub { } });    # LMS's synchronous getNextTrack behind `playlist index +1`
+        @preB = map { $_->[0] . ((ref($_->[1]) eq 'HASH' && defined $_->[1]{uri}) ? "($_->[1]{uri})" : '') }
+            @{ $ws->sent }[ $sentR .. $#{ $ws->sent } ];
+    }
+    elsif ($order eq 'L2') {
+        $replyA->(12381);
+    }
+    $o{before_b}->($ctl) if $o{before_b};
+    my $sent0 = scalar @{ $ws->sent };
+    @IO::Socket::INET::SYSWRITE_CALLS = ();
+    rr_frame_b($ctl, $o{b_uri} // $D34_T1, $o{b_tc_only});
+    $replyA->(7) if $order eq 'pre';    # sampled after the Next's flush, read after frame B
+    $o{after_b}->($ctl) if $o{after_b};
+    my @after = @{ $ws->sent }[ $sent0 .. $#{ $ws->sent } ];
+    my @fw = d34_forwarded();
+    my %r;
+    $r{index}   = scalar(grep { $_->[0] eq 'playlist' && $_->[1] eq 'index' } @fw);
+    $r{pause1}  = scalar(grep { $_->[0] eq 'pause' && ($_->[1] // '') eq '1' } @fw);
+    $r{dpause}  = scalar(grep { $_->[0] eq 'pause' } @after);
+    $r{playT2}  = scalar(grep { $_->[0] eq 'play' && ref($_->[1]) eq 'HASH' && ($_->[1]{uri} // '') eq $D34_T2 } @after);
+    $r{plantsB} = scalar(grep { m{^POST /boundary} } @IO::Socket::INET::SYSWRITE_CALLS);
+    $r{playAny} = scalar(grep { $_->[0] eq 'play' } @after);
+    $r{armB}    = scalar(grep { m{^POST /seek-arm} } @IO::Socket::INET::SYSWRITE_CALLS);    # round 5 (WR-10)
+    my $pend    = $ctl->pending;
+    $r{from}    = ($pend && ($pend->{cmd} // '') eq 'play') ? ($pend->{fromTrack} // 'undef') : '-';
+    $r{track}   = $ctl->observed->{track} // 'undef';
+    $r{preB}    = join(',', @preB);
+    $r{lines}   = join(',', @lines);
+    $r{s}       = "$r{index}/$r{pause1}/$r{dpause}/$r{plantsB}/$r{playT2}";
+    return \%r;
+}
+{
+    # index/pause1/dpause/plantsB/playT2
+    my $x4 = rr_run('02:d3:40:00:03:e1', 'x4');
+    is("$x4->{s}/$x4->{armB}", '1/0/0/0/1/0',
+        "97.1-14 RR-1: (x4) forward of A, then the Next lands on T2 -> one advance, no daemon pause, no /boundary for B, T2 played again, unarmed under browse keep (WR-10)")
+        or diag("lines=$x4->{lines}");
+    is($x4->{preB}, 'play',
+        "97.1-14 RR-1b: (x4, IN-14) the daemon paused after the natural change -> LMS's getNextTrack behind the forward resumes it with a bare play before frame B");
+    my $x4p = rr_run('02:d3:40:00:03:e0', 'x4', x4_playing => 1);
+    is("$x4p->{preB}|$x4p->{s}/$x4p->{armB}", '|1/0/0/0/1/0',
+        "97.1-14 RR-1c: (x4 with the daemon still playing, the round-4 model) no resume before frame B, same result as RR-1");
+    my $l2 = rr_run('02:d3:40:00:03:e2', 'L2');
+    is("$l2->{s}/$l2->{armB}/$l2->{from}/$l2->{track}", "0/0/0/0/1/0/$D34_T1/$D34_T1",
+        "97.1-14 RR-2: (L2) A natural, then the Next lands on T2 -> no `pause 1`, no /boundary for B, T2 played again (LMS advances by itself), unarmed under browse keep (WR-10), from the daemon's title T1")
+        or diag("lines=$l2->{lines}");
+    my $pre = rr_run('02:d3:40:00:03:e3', 'pre');
+    is("$pre->{s}/$pre->{lines}", '0/0/0/0/1/superseded by flush',
+        "97.1-14 RR-3: (B before reply A) A ends superseded, no `pause 1`, no /boundary for B, T2 played again");
+    # pins of the bound: frame B 1.2 s after A, or to a title SpotOn queued itself, is no race and keeps today's path
+    my $late = rr_run('02:d3:40:00:03:e4', 'L2', before_b => sub { d34_age($_[0], 1.2); });
+    is("$late->{plantsB}/$late->{playT2}", '1/0',
+        "97.1-14 RR-4: frame B 1.2 s after A -> today's path (a /boundary for B, no play of T2)");
+    my $T3 = 'spotify:track:4oQIk7g86Y9Ma4ngSsILc0';
+    my $own = rr_run('02:d3:40:00:03:e5', 'L2', b_uri => $T3, before_b => sub { $_[0]->observed->{queuedByUs}{$T3} = 1; });
+    is("$own->{plantsB}/$own->{playT2}", '1/0',
+        "97.1-14 RR-5: frame B to a title SpotOn queued -> no race (a /boundary for B, no play of T2)");
+
+    # --- round 5 (Fable round-4 review WR-10, IN-13): the arm rule of the race play and the remaining guards
+    # (playAny = any play after frame B, armB = /seek-arm POSTs after frame B)
+    my $nokeep = rr_run('02:d3:40:00:03:e6', 'L2', before_b => sub { $_[0]->_browseKeepClear('rr6'); });
+    is("$nokeep->{playT2}/$nokeep->{armB}", '1/1',
+        "97.1-14 RR-6: (WR-10) without browse keep the race play stays armed (an unarmed flush would cut LMS's client)");
+    my $mir = rr_run('02:d3:40:00:03:e7', 'L2', before_b => sub { $_[0]->observed->{is_active} = 0; });
+    is("$mir->{playAny}/$mir->{armB}/$mir->{plantsB}", '0/0/1',
+        "97.1-14 RR-7: (IN-13) frame B while the daemon only mirrors the account (is_active 0) -> today's path (a /boundary, no race play)");
+    my $mirA = rr_run('02:d3:40:00:03:e8', 'L2',
+        at_a => sub { $_[0]->observed->{is_active} = 0; }, before_b => sub { $_[0]->observed->{is_active} = 1; });
+    is("$mirA->{playAny}/$mirA->{armB}", '0/0',
+        "97.1-14 RR-8: (IN-13) frame A while the daemon only mirrored the account records no arrival -> no race play at B");
+    my $con = rr_run('02:d3:40:00:03:e9', 'L2', before_b => sub { $_[0]->mode('connect'); });
+    is("$con->{playAny}/$con->{armB}", '0/0',
+        "97.1-14 RR-9: (IN-13) frame B in a Connect session -> no race play");
+    my $conA = rr_run('02:d3:40:00:03:ea', 'L2',
+        before_a => sub { $_[0]->mode('connect'); }, before_b => sub { $_[0]->mode('browse'); });
+    is("$conA->{playAny}/$conA->{armB}", '0/0',
+        "97.1-14 RR-10: (IN-13) frame A in a Connect session records no arrival -> no race play at B");
+    my $T4 = 'spotify:track:7Czqx71RfPJeHsIwIQ3K0W';
+    my $ownp = rr_run('02:d3:40:00:03:eb', 'L2', before_b => sub {
+        $_[0]->pending({ cmd => 'play', uri => $T4, sentAt => Time::HiRes::time(), lastSentCmd => 'play' }); });
+    is("$ownp->{playT2}/$ownp->{plantsB}", '0/1',
+        "97.1-14 RR-11: (IN-13) frame B with an own play in flight -> today's path (a /boundary for B, no play of T2)");
+    my $other = rr_run('02:d3:40:00:03:ec', 'L2', before_b => sub {
+        $_[0]->onEvent({ type => 'playback_state', item => { uri => $T4 }, status => 'playing', position => { position_ms => 1000 } }); });
+    is("$other->{playAny}/$other->{plantsB}", '0/1',
+        "97.1-14 RR-12: (IN-13) frame B leaving another title than the arrival's -> today's path (a /boundary, no play)");
+    my $twice = rr_run('02:d3:40:00:03:ed', 'L2', after_b => sub {
+        my ($ctl) = @_;
+        my $ts = int(Time::HiRes::time() * 1000);
+        $ctl->onEvent({ type => 'track_changed', item => { uri => $D34_T2 } });    # echo of the race play
+        $ctl->onEvent({ type => 'playback_state', item => { uri => $D34_T2 }, status => 'playing',
+                        position => { position_ms => 0, timestamp_ms => $ts, speed => 1 } });
+        rr_frame_b($ctl, $D34_T1);    # the daemon leaves the successor again, inside the bound
+    });
+    is("$twice->{playT2}/$twice->{plantsB}", '1/1',
+        "97.1-14 RR-13: (IN-13) the race consumes the arrival: a second exit from the successor takes today's path (one race play, a /boundary)");
+    my $unq = rr_run('02:d3:40:00:03:ee', 'L2', queued => {});
+    is("$unq->{playT2}", '0',
+        "97.1-14 RR-14: (IN-13) frame A to a title SpotOn did not queue records no arrival -> no race play at B");
+    # the race moves observed.track to the daemon's title, so the echo of the race play (T1 -> T2) is a title change
+    # of its own and bumps the change sequence a deferred D-34 decision is taken under (frame B's track_changed alone:
+    # the playback_state behind it would move observed.track as well)
+    my ($seqB, $seqE);
+    my $echo = rr_run('02:d3:40:00:03:ef', 'L2', b_tc_only => 1, after_b => sub {
+        my ($ctl) = @_;
+        $seqB = $ctl->observed->{trackChangeSeq} // 0;
+        $ctl->onEvent({ type => 'track_changed', item => { uri => $D34_T2 } });    # echo of the race play
+        $seqE = $ctl->observed->{trackChangeSeq} // 0;
+    });
+    is(($seqE - $seqB) . "/$echo->{playT2}", '1/1',
+        "97.1-14 RR-15: (IN-13) after the race play the daemon's title is T1, so its echo T1 -> T2 bumps the change sequence");
 }
 
 # --- K3b: a natural advance onto the prefetched title (the daemon at its end) is LMS's own and is not forwarded ---

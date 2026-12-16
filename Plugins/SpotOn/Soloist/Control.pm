@@ -230,6 +230,46 @@ use constant OWN_QUEUE_MAX => 16;
 use constant CONTEXT_END_RESET_MS => 1000;
 use constant CONTEXT_END_NEAR_MS  => 10_000;
 
+# 97.1-10 (GH #245, D-13): the D-34 app-Next window of _forwardBrowseNext. Soloist starts a crossfade at
+# duration - (fade + 0.2 s); with a 12 s fade its own track_changed to SpotOn's prefetched title arrives 12.2 s
+# before the end, which the 10 s CONTEXT_END_NEAR_MS read as an app Next and skipped LMS a title on (#245).
+# 13_200 = 12_000 (Spotify's largest crossfade, the 12 s fade plan 16 measured) + 200 (trigger) + 1000 (slack).
+# A constant on purpose: the account crossfade value does not predict the daemon's fade (D-06b: account off,
+# app 0 s, the daemon faded 5 s), and a fresh value left only 1.0 s slack on a wall-clock position (Fable
+# review M1). An app Next in the last 13.2 s counts as natural (D-13: a missed app Next is cheap).
+# _nearTitleEnd and the context-end carrier keep CONTEXT_END_NEAR_MS (10 s, the off-1 evidence above).
+use constant APP_NEXT_WINDOW_MS   => 13_200;
+
+# 97.1-10 (GH #245, D-11 rank 1): the flush signal. The shim answers every /boundary POST with
+# flush_age_ms=<n|none>, the time since its last pa_stream_flush of any kind on its own monotonic
+# clock. The daemon flushes before an app Next and never at a natural crossfade: at or below
+# FLUSH_APP_NEXT_MS the title change is an app Next (equal counts), above it or `none` it is natural.
+# The value is the runtime limit app_next_max_ms of the pre-registered rule
+# tools/vm-rig/gate/rules/meas97-signal.json; the rig measured natural_min_flush_ms 12123 and
+# appnext_max_flush_ms 21 over 72 changes (97.1-16-FINDINGS.md SPIKE_VERDICT_97_1_R3
+# question=signal_rank1_union verdict=GO). A reply without the field (an older shim), the cap
+# timeout or an unparsable value fall back to APP_NEXT_WINDOW_MS, decided at frame time.
+use constant FLUSH_APP_NEXT_MS    => 500;
+
+# 97.1-14 WR-3 (Fable review): the shim samples the age when it receives the POST (fake-libpulse.c loads the
+# stamp at the entry of _serve_boundary, before its waits), but Control sends the POST only when LMS's single
+# loop reaches the track_changed frame; a loop stall (library query, artwork, a blocking plugin) adds to the
+# age, and the frame carries no daemon time, so no shim-side sample can take that stall out. Above
+# FLUSH_APP_NEXT_MS and up to FLUSH_NATURAL_MIN_MS (the rule's natural_min_ms, every natural change measured
+# lay above it: natural_min_flush_ms 12123) the flush alone does not decide: the window decision of frame
+# time does, which does not depend on the loop (the anchor position runs on the wall clock). Both
+# pre-registered limits stay as registered; only the gap between them, which the rule leaves open, is
+# decided by the window.
+use constant FLUSH_NATURAL_MIN_MS => 1000;
+
+# 97.1-14 fix round 4 (rig x4 and L2, 2026-12-15): an app Next whose command reaches the daemon right after the
+# daemon's own change to the successor SpotOn queued skips that successor (Close track reason_end fwdbtn on the title
+# just opened); with nothing more queued the daemon restarts its one-title context and stops. Measured 23 ms (x4) and
+# 261 ms (L2) after the change. A change away from the just-reached successor to a title SpotOn did not queue within
+# this bound is that Next landing late: Control plays the successor again instead of mirroring the move
+# (_raceReturn). The bound keeps a later, deliberate move (and the app's pick of another title) on the normal path.
+use constant RACE_RETURN_MS       => 1000;
+
 # 84-17 (L1 repair) -- the hold on a natural end. Defined ONCE here and
 # referenced from Connect.pm (Plugins::SpotOn::Soloist::Control::HOLD_*), so
 # both sides compute the same instants. Justification in
@@ -4780,8 +4820,18 @@ sub _forwardBrowseSkip {
 # _effectiveDuration: the smaller of LMS's and the daemon's file length, 97-02 per
 # D-05). An unknown length or position is left to LMS (it advances by itself): a missed app next is cheap,
 # a skip LMS did not ask for cuts a title off.
+# 97.1-10 (GH #245, D-13): "far from its end" means before dur - APP_NEXT_WINDOW_MS (13.2 s, the largest
+# crossfade + trigger + slack); exactly at the edge there is no forward. A change inside the window is the
+# daemon's crossfade or an app Next in the last seconds, both left to LMS.
+#
+# 97.1-10 (D-11 rank 1, Fable review H4): the candidate test above is synchronous and unchanged (an unknown
+# length or position is still no candidate). $armed is the frame's Browse /boundary POST result: a CODE ref
+# means its reply callback will run, so the candidate is stored (observed.forwardCandidate, with the window
+# decision of frame time and the frame's trackChangeSeq) and 0 is returned -- _resolveForwardCandidate
+# decides on the shim's flush age. Anything else ('unavailable', 'failed', undef) means no reply will
+# come: the window decides at once and its forward result is returned.
 sub _forwardBrowseNext {
-    my ($self, $uri, $prev, $queuedByUsMatch) = @_;
+    my ($self, $uri, $prev, $queuedByUsMatch, $armed) = @_;
 
     return 0 unless $queuedByUsMatch;
     my $wantedUri = $self->_browseTransportAllowed;
@@ -4790,9 +4840,149 @@ sub _forwardBrowseNext {
     my $dur  = $self->_effectiveDuration($prev);
     my $pos  = $self->_anchorPositionMs($prev);
     return 0 unless defined $dur && $dur > 0 && defined $pos;
-    return 0 if $pos >= $dur * 1000 - CONTEXT_END_NEAR_MS;
+    my $windowForward = ($pos >= $dur * 1000 - APP_NEXT_WINDOW_MS) ? 0 : 1;
 
+    if (ref($armed) eq 'CODE') {
+        $self->observed->{forwardCandidate} = {
+            uri            => $uri,
+            prev           => $prev,
+            window_forward => $windowForward,
+            seq            => ($self->observed->{trackChangeSeq} // 0),
+        };
+        return 0;
+    }
+
+    $self->_logD34Decision($windowForward ? 'forward' : 'natural', 'window', 'n/a');
+    return 0 unless $windowForward;
     return $self->_forwardBrowseSkip('+1');
+}
+
+# _resolveForwardCandidate($self, $reply, $seq) -- 97.1-10 (D-11 rank 1): the deferred D-34 decision, called
+# from the Browse /boundary reply callback of the frame that took sequence $seq. A candidate of another
+# frame is left alone (its own reply decides it). The candidate is consumed; a newer title change since
+# ($seq no longer the current trackChangeSeq) ends it as superseded. Decision contract: a numeric
+# flush_age_ms at most FLUSH_APP_NEXT_MS is an app Next, one above FLUSH_NATURAL_MIN_MS or `none` is natural,
+# one in between takes the window decision of frame time (by band, 97.1-14 WR-3); no field
+# (an older shim), via=timeout (the cap) or an unparsable value take the window decision of frame time.
+# Before a forward the state is re-checked part by part (Fable review M2; _browseTransportAllowed itself
+# cannot run here, the frame already moved observed.track to the new title): still browse, LMS still on
+# the old title (wanted.uri, so a forward never doubles a move LMS made by itself), the daemon on the new
+# one and active, no own echo open. A forward first removes the continuation mark the frame set for the
+# new title (it is no gapless continuation), then moves LMS on.
+sub _resolveForwardCandidate {
+    my ($self, $reply, $seq) = @_;
+
+    my $c = $self->observed->{forwardCandidate};
+    return 0 unless ref($c) eq 'HASH';
+    return 0 unless defined $seq && $c->{seq} == $seq;
+    delete $self->observed->{forwardCandidate};
+
+    # 97.1-14 IN-4: the field of a partial line (no line end) is not trusted: the window decides
+    my $age = (ref($reply) eq 'HASH' && !$reply->{_partial}) ? $reply->{flush_age_ms} : undef;
+    my ($by, $forward);
+    if (defined $age && $age =~ /^[0-9]+$/ && $age <= FLUSH_APP_NEXT_MS) {
+        ($by, $forward) = ('flush', 1);
+    }
+    elsif (defined $age && $age =~ /^[0-9]+$/ && $age <= FLUSH_NATURAL_MIN_MS) {
+        ($by, $forward) = ('band', $c->{window_forward} ? 1 : 0);    # 97.1-14 WR-3
+    }
+    elsif (defined $age && $age =~ /^[0-9]+$/) {
+        ($by, $forward) = ('flush', 0);
+        # 97.1-14 IN-9: the registered limit outranks a window that says forward (a loop stall above 1 s on a
+        # real app Next); one INFO line per case, age only, so a rig run or a user log can count it
+        $self->_logD34Disagree($age) if $c->{window_forward};
+    }
+    elsif (defined $age && $age eq 'none') {
+        ($by, $forward) = ('flush', 0);
+    }
+    else {
+        ($by, $forward) = ('window', $c->{window_forward} ? 1 : 0);
+    }
+    my $ageText = defined $age ? $age : 'absent';
+
+    if ($c->{seq} != ($self->observed->{trackChangeSeq} // 0)) {
+        $self->_logD34Decision('superseded', $by, $ageText);
+        return 0;
+    }
+    unless ($forward) {
+        $self->_logD34Decision('natural', $by, $ageText);
+        return 0;
+    }
+    my $still = $self->mode eq 'browse'
+        && ($self->wanted->{uri} // '') eq $c->{prev}
+        && ($self->observed->{track} // '') eq $c->{uri}
+        && $self->observed->{is_active}
+        && !$self->_ownEchoOpen;
+    unless ($still) {
+        $self->_logD34Decision('superseded', $by, $ageText);
+        return 0;
+    }
+    $self->_logD34Decision('forward', $by, $ageText);
+    my $pc = $self->observed->{prefetchContinue};
+    delete $self->observed->{prefetchContinue} if ref($pc) eq 'HASH' && ($pc->{uri} // '') eq $c->{uri};
+    return $self->_forwardBrowseSkip('+1');
+}
+
+# _logD34Decision($self, $verdict, $by, $age) -- 97.1-10: the one debug line per D-34 decision
+# (forward|natural|superseded, by flush|band|window).
+# _logD34Disagree($age) -- 97.1-14 IN-9: the INFO line for a flush age above FLUSH_NATURAL_MIN_MS against a
+# window that said forward (age only, never a title); returns the text it writes.
+sub _logD34Disagree {
+    my ($self, $age) = @_;
+    my $line = "Control: D-34 natural by flush against the window (flush_age_ms=$age above "
+        . FLUSH_NATURAL_MIN_MS . " ms, window said forward) (" . ($self->mac // '?') . ")";
+    main::INFOLOG && $log->is_info && $log->info($line);
+    return $line;
+}
+
+sub _logD34Decision {
+    my ($self, $verdict, $by, $age) = @_;
+    main::DEBUGLOG && $log->is_debug && $log->debug(
+        "Control: D-34 decision $verdict by $by flush_age_ms=" . ($age // 'n/a')
+        . " window_ms=" . APP_NEXT_WINDOW_MS . " (" . ($self->mac // '?') . ")");
+    return;
+}
+
+# _raceReturn($self, $uri, $prev, $mirrored) -- 97.1-14 fix round 4 (rig x4 and L2): 1 when this foreign frame is an
+# app Next that reached the daemon right after the daemon's own change to the successor SpotOn queued, and has been
+# handled. Conditions: browse, the daemon's own frame (not mirrored), no own play in flight, the daemon leaves exactly
+# the title of the recorded arrival (observed.succArrival, set in _onFrameTrackChanged) within RACE_RETURN_MS, and the
+# new title is none SpotOn queued (a queued title is the normal D-34 path). Then the successor is played again (from
+# 0) and nothing else happens for this frame: one press means one advance, and LMS already has it - the forward
+# of the first change, or LMS's own move at the first change's boundary. The arrival is consumed either way once
+# the daemon has left that title.
+# Fix round 5 (Fable round-4 review WR-10): the play goes out UNARMED while the shim's browse keep stands
+# (observed.browseKeep). In the L2 order the daemon has just flushed for the app's Next and sits paused on the wrap
+# title; the play of the successor from there brought no second flush on the rig (rr4a2, rr4a6), so an arm stayed
+# pending and the shim popped nothing for LMS's attached client of the successor until seek_arm_expired (2.6 s,
+# 2.7 s). In the x4 order the daemon does not sit paused: LMS's getNextTrack behind the forward has already resumed
+# it with a bare `play` (the status was still paused from the natural change), so it plays the wrap title when the
+# race play arrives and that play's flush is to be expected; what it wrote of the wrap title before the flush can
+# reach LMS's fresh client of the successor (at most a drain step or two, about 0.1 s; not measured, the x4 gap
+# was never hit on the rig). Under browse keep a flush that does come keeps the client (flush-keep), so no arm is
+# needed; the unarmed worst case is that short piece, the armed one the 3 s above. Without browse keep an unarmed
+# flush would close the client: armed as before.
+sub _raceReturn {
+    my ($self, $uri, $prev, $mirrored) = @_;
+
+    my $sa = $self->observed->{succArrival};
+    return 0 unless ref($sa) eq 'HASH';
+    return 0 unless $self->mode eq 'browse' && !$mirrored;
+    return 0 unless defined $prev && ($sa->{uri} // '') eq $prev && $uri ne $prev;
+    delete $self->observed->{succArrival};
+    my $ms = int((Time::HiRes::time() - ($sa->{at} // 0)) * 1000);
+    return 0 if $ms > RACE_RETURN_MS;
+    return 0 if $self->_queuedHit($uri);
+    my $p = $self->pending;
+    return 0 if $p && ($p->{cmd} // '') eq 'play';
+
+    main::INFOLOG && $log->is_info && $log->info(
+        "Control: app next landed on the successor $prev ${ms} ms after the daemon reached it (daemon now on $uri) -- "
+        . "playing $prev again, no second advance (" . ($self->mac // '?') . ")");
+    $self->observed->{track} = $uri;
+    $self->_dispatch('play', uri => $prev, position_ms => 0, armed => (defined $self->observed->{browseKeep} ? 0 : 1),
+        awaitMeta => 0, fromTrack => $uri);
+    return 1;
 }
 
 # _noteLoadState($self, $uri, $status) -- 79-52: the dedicated per-title marker of
@@ -5659,6 +5849,12 @@ sub _onFrameTrackChanged {
         return unless $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)$/;
         my $id = $1;
 
+        # 97.1-10 (D-11 rank 1): every real title change (another uri than the observed one) bumps the
+        # sequence a deferred D-34 decision (observed.forwardCandidate) was taken under; a newer change
+        # before that decision's /boundary reply supersedes it.
+        $self->observed->{trackChangeSeq} = ($self->observed->{trackChangeSeq} // 0) + 1
+            unless defined $self->observed->{track} && $self->observed->{track} eq $uri;
+
         # Leftover consume: the echo of one of our own skip_next commands that consumed an own leftover
         # queue entry before a play (_reconcilePlan). Not a title change of ours -- no hang watch or
         # mark, no app-next detection, no prefetch, no boundary: the play right behind it brings the
@@ -6043,6 +6239,11 @@ sub _onFrameTrackChanged {
         # context_changed and stay with the guard further down.
         $self->_browseTakeover($uri) if $self->mode eq 'browse';
 
+        # 97.1-14 fix round 4: an app Next that landed on the successor the daemon has just reached is no title
+        # change of its own - no boundary (it would end LMS's fresh client of the successor), no guard pause, no
+        # app-pause candidate (the own play below keeps the echo open), no forward; the successor is played again.
+        return if $self->_raceReturn($uri, $prev, $mirrored);
+
         # Foreign track / auto-advance: plant a boundary (today's rule --
         # only the confirmation of our OWN play skips it) 1:1 from
         # SoloistWS::_onTrackChanged:637-678 (82-03 Connect column). 82-42B:
@@ -6076,11 +6277,16 @@ sub _onFrameTrackChanged {
         else {
             # 79-31 D-26: browse/idle natural end -> drain anchor; the first
             # frame of a Connect session (`start`) keeps the plain path.
+            # 97.1-10 (D-11 rank 1): the return value is kept -- a CODE ref means the reply callback will
+            # run and decides a D-34 candidate of this frame (_forwardBrowseNext stores it under $seq);
+            # 'unavailable' / 'failed' mean it never runs and the window decides at once (Fable review H4).
             my $path = $self->mode eq 'connect' ? BOUNDARY_PATH_PLAIN : BOUNDARY_PATH_DRAIN;
-            $self->_postBoundaryRead($path, sub {
+            my $seq  = $self->observed->{trackChangeSeq} // 0;
+            $armed = $self->_postBoundaryRead($path, sub {
                 my $reply = shift;
                 main::DEBUGLOG && $log->is_debug && $log->debug($self->_boundaryReplyLine($reply));
                 $self->_outcomeWaitResolve($reply->{anchor});    # end-gap early EOF: the held-back outcome line
+                $self->_resolveForwardCandidate($reply, $seq);    # 97.1-10: the deferred D-34 decision
             });
         }
 
@@ -6115,6 +6321,12 @@ sub _onFrameTrackChanged {
         # 90.1-08 (D-21): a dedupe claim (queuedByLms) is a hit as well; the
         # key is consumed from the set that held it.
         my $queuedByUsMatch = $self->_consumeQueuedHit($uri);
+
+        # 97.1-14 fix round 4: the daemon reached the successor SpotOn queued (by itself or by the app's Next);
+        # _raceReturn reads this arrival for the frame that may follow within RACE_RETURN_MS.
+        if ($self->mode eq 'browse' && $queuedByUsMatch && !$mirrored) {
+            $self->observed->{succArrival} = { uri => $uri, prev => $prev, at => Time::HiRes::time() };
+        }
 
         # wr03 (83.1-07 Group D, .planning/todos/pending/wr03-...): a
         # foreign frame landing INSIDE the still-open late-echo window
@@ -6173,7 +6385,9 @@ sub _onFrameTrackChanged {
         # D-34 (79-48): the daemon moved to the title SpotOn queued for LMS's next
         # entry while LMS has not asked for it and the title was nowhere near
         # its end -- the app's next. LMS moves within its own list.
-        my $forwardedNext = $self->mode eq 'browse' ? $self->_forwardBrowseNext($uri, $prev, $queuedByUsMatch) : 0;
+        # 97.1-10 (D-11 rank 1): with an armed /boundary reply the decision is deferred to it (0 here, so
+        # the frame proceeds as for a natural advance); without one the window decides now.
+        my $forwardedNext = $self->mode eq 'browse' ? $self->_forwardBrowseNext($uri, $prev, $queuedByUsMatch, $armed) : 0;
 
         # 90-07: the daemon changed by itself to the successor SpotOn queued (no app next forwarded, nothing of
         # Control's own pending): a gapless continuation, LMS's stream of it gets the continuation threshold.
@@ -9693,6 +9907,9 @@ sub _parseBoundaryReply {
     my %f;
     if (defined $body) {
         $f{$1} = $2 while $body =~ /\b(\w+)=(\S+)/g;
+        # 97.1-14 IN-4: a body without its line end (EOF or a read error inside the line) may end in a
+        # truncated value; _resolveForwardCandidate does not trust its flush_age_ms
+        $f{_partial} = 1 unless $body =~ /\n/;
     }
     my $via = $f{via};
     if (!defined $via || $via !~ /^(?:live|departed|none)$/) {

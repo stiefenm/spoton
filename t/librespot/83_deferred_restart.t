@@ -773,12 +773,12 @@ sub reasons { my @r = eval { $DM->pendingRestartReasons($client) }; return $@ ? 
 # PR-5: template, strings, wording
 {
     my $html = do { open(my $fh, '<', "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/player.html") or die "player.html: $!"; local $/; <$fh> };
-    like($html, qr/\[% IF restartDeferred == 'live' %\]\s*<p[^>]*>\[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_LIVE' \| string %\]<\/p>\s*\[% ELSIF restartDeferred %\]\s*<p[^>]*>\[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_IDLE' \| string %\]<\/p>\s*\[% END %\]/,
-        'PR-5: player.html shows the LIVE wording for restartDeferred == live and the IDLE wording otherwise');
+    like($html, qr/\[% IF restartDeferred == 'live' %\]\s*<p[^>]*>\[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_LIVE' \| string %\]<\/p>\s*\[%#[^%]*%\]\s*\[% ELSIF restartDeferred == 'session' %\]\s*<p[^>]*>\[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_SESSION' \| string %\]<\/p>\s*\[% ELSIF restartDeferred %\]\s*<p[^>]*>\[% 'PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_IDLE' \| string %\]<\/p>\s*\[% END %\]/,
+        'PR-5: player.html shows the LIVE wording for restartDeferred == live, the SESSION wording for session (97.1-14 WR-2) and the IDLE wording otherwise');
 
     my $str = do { open(my $fh, '<:encoding(UTF-8)', "$project_dir/Plugins/SpotOn/strings.txt") or die "strings.txt: $!"; local $/; <$fh> };
     my @langs = qw(CS DA DE EN ES FR IT NL NO PL SV);
-    for my $k (qw(PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_LIVE PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_IDLE)) {
+    for my $k (qw(PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_LIVE PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_IDLE PLUGIN_SPOTON_PLAYER_RESTART_DEFERRED_SESSION)) {
         my ($block) = $str =~ /^\Q$k\E\n((?:\t[A-Z]{2}\t[^\n]*\n)+)/m;
         ok(defined $block, "PR-5: strings.txt has $k") or next;
         my @have = $block =~ /^\t([A-Z]{2})\t/mg;

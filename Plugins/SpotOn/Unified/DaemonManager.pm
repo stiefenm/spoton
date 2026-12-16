@@ -1211,8 +1211,15 @@ sub _pendingChanges {
     my $expectedName = $class->deviceNameForClient($client);
     $chg{name} = $expectedName if ($helper->name || '') ne $expectedName;
 
-    # a Soloist helper has no librespot spawn values: only its name is compared
-    return %chg if ($helper->backendName // '') eq 'soloist';
+    # a Soloist helper has no librespot spawn values: its name is compared, and the
+    # spawn-time values it reports itself (97.1-11, D-20: its prefs file keys) are merged
+    if (($helper->backendName // '') eq 'soloist') {
+        if ($helper->can('pendingSpawnChanges')) {
+            my %own = eval { $helper->pendingSpawnChanges($client) };
+            %chg = (%chg, %own);
+        }
+        return %chg;
+    }
 
     my $wantConnect = _isConnectEnabled($client) ? 1 : 0;
     $chg{connect} = $wantConnect if ($helper->_connectEnabled // -1) != $wantConnect;
@@ -1250,6 +1257,54 @@ sub _restartUnlessStreaming {
     $class->stopHelper($clientId);
     return 1;
 }
+
+# _spawnKeysWait($class, $helper, $client) -> '' when a Soloist spawn key (97.1-11
+# normalisation, 261214-wm0 pairing) may restart the daemon now, else why it waits:
+# 'stream' (_isStreamActive, the name rule), 'busy' (_lazyBusy: a SpotOn title paused or
+# starting, a track request in flight) or 'device' (the daemon is the account's active
+# Spotify device, or the player holds the Connect claim). 97.1-14 WR-2 (Fable review): the
+# tap in the app's device picker that pairs the player also makes the daemon the active
+# device with nothing playing; a restart then drops the app's freshly selected device, and a
+# restart in LMS's TRACKWAIT releases a start the user asked for. The name rule itself keeps
+# _isStreamActive alone. Any failing read counts as waiting (keeping a daemon is the safe side).
+#
+# 97.1-14 WR-8 (Fable delta review 1): the 'device' wait has an end SpotOn controls. SpotOn's
+# own Browse start makes the daemon the active device and a stop leaves it so (leaveBrowse sends
+# nothing), so is_active alone could hold a saved change for good. With $mark (the watchdog's
+# startHelper pass) the first pass that waits on the device alone starts a clock per player
+# (%SPAWN_DEVICE_SINCE); stream or busy, or the device released, clears it, so the clock counts
+# from the end of the last playback or start. After SPAWN_DEVICE_WAIT_S the device no longer
+# holds the restart. A time bound rather than a `deactivate` first: it ends by construction,
+# needs no unmeasured Spotify-side effect, and a device unused for that long is no fresh pick
+# in the app. Without $mark (the settings page, a pure read) no clock is started or cleared.
+use constant SPAWN_DEVICE_WAIT_S => 600;
+our %SPAWN_DEVICE_SINCE;   # mac -> time() of the first pass that waited on the device alone
+our %SPAWN_WAIT_LOGGED;    # mac -> "<reason> <keys>" of the deferred line written for the current wait
+
+sub _spawnKeysWait {
+    my ($class, $helper, $client, $mark) = @_;
+    my $mac = (eval { $helper->mac }) // '';
+    my $wait = $class->_isStreamActive($helper, $client) ? 'stream'
+             : $class->_lazyBusy($client)                 ? 'busy'
+             :                                              '';
+    if (!$wait) {
+        my $active = eval { $helper->can('activeDevice') ? ($helper->activeDevice ? 1 : 0) : 0 };
+        my $claimed = eval {
+            require Plugins::SpotOn::Connect;
+            Plugins::SpotOn::Connect->isSpotifyConnect($client) ? 1 : 0;
+        };
+        if (!defined $active || $active || !defined $claimed || $claimed) {
+            $SPAWN_DEVICE_SINCE{$mac} //= time() if $mark;
+            my $since = $SPAWN_DEVICE_SINCE{$mac};
+            return 'device' unless defined $since && time() - $since >= SPAWN_DEVICE_WAIT_S;
+            return '';
+        }
+    }
+    delete $SPAWN_DEVICE_SINCE{$mac} if $mark;
+    return $wait;
+}
+
+my %SPAWN_WAIT_TEXT = (stream => 'stream active', busy => 'title paused or starting', device => 'active Spotify device');
 
 # _connectOffEndsSession($class, $client, $chg) -> 1 when the pending change set
 # ($chg, the hash ref form of _pendingChanges) turns Spotify Connect OFF while this
@@ -1291,12 +1346,18 @@ sub pendingRestartReasons {
     # D-05: Connect OFF with the claim held stops the whole daemon at once (startHelper), the fresh spawn
     # carries every wanted value - nothing waits, whatever else changed (92-08, WR-02)
     return if $class->_connectOffEndsSession($owner, \%chg);
-    return unless %chg && $class->_isStreamActive($helper, $owner);
-
-    return {
-        branch  => ($class->_isLivePlayback($owner) ? 'live' : 'snapshot'),
-        reasons => [ sort keys %chg ],
-    };
+    return unless %chg;
+    if ($class->_isStreamActive($helper, $owner)) {
+        return {
+            branch  => ($class->_isLivePlayback($owner) ? 'live' : 'snapshot'),
+            reasons => [ sort keys %chg ],
+        };
+    }
+    # 97.1-14 WR-2: the Soloist spawn keys (no name change pending: that one restarts at once and carries
+    # them) also wait while a title is paused or starting or the daemon is the active Spotify device
+    return unless ($helper->backendName // '') eq 'soloist' && !exists $chg{name};
+    return unless $class->_spawnKeysWait($helper, $owner);
+    return { branch => 'session', reasons => [ sort keys %chg ] };
 }
 
 # _helperSessionPaired($class, $helper) -> 1 when the helper's current session is
@@ -4121,6 +4182,43 @@ sub startHelper {
                     $helper = undef;
                 }
             }
+            elsif (my @keys = grep { $_ ne 'name' } sort keys %chg) {
+                # 97.1-11 (D-20, GH #241): a spawn-time key the helper reports itself (its prefs file) takes
+                # the name's rule: it waits while the player pulls audio (the 60 s watchdog retries) and is
+                # never applied mid-title; the restart's start writes it. Keys only in the log, never values.
+                # 97.1-14 WR-2: and while a title is paused or starting or the daemon is the active device.
+                # 97.1-14 WR-8: the device wait ends SPAWN_DEVICE_WAIT_S after the last playback or start; the
+                # deferred line is written once per wait (reason and keys), not on every 60 s pass.
+                my $what = join(',', @keys);
+                my $hmac = $helper->mac // $clientId;
+                if (my $wait = $class->_spawnKeysWait($helper, $client, 1)) {
+                    if (($SPAWN_WAIT_LOGGED{$hmac} // '') ne "$wait $what") {
+                        $SPAWN_WAIT_LOGGED{$hmac} = "$wait $what";
+                        main::INFOLOG && $log->is_info && $log->info(
+                            "Soloist spawn setting ($what) change for $clientId deferred - $SPAWN_WAIT_TEXT{$wait}; watchdog will retry"
+                        );
+                    }
+                }
+                else {
+                    my $bound = exists $SPAWN_DEVICE_SINCE{$hmac}
+                        ? ' (active Spotify device ' . int(SPAWN_DEVICE_WAIT_S / 60) . ' min without playback)' : '';
+                    delete $SPAWN_DEVICE_SINCE{$hmac};
+                    delete $SPAWN_WAIT_LOGGED{$hmac};
+                    main::INFOLOG && $log->is_info && $log->info(
+                        "Soloist spawn setting ($what) changed for $clientId - restarting daemon$bound"
+                    );
+                    $class->_lazyIdleLmsStop($client, $clientId) if $class->_lazyApplies($client);
+                    $class->stopHelper($clientId);
+                    $helper = undef;
+                }
+            }
+            else {
+                # 97.1-14 IN-10 (Fable delta review 2): nothing pending any more (a change taken back while it
+                # waited) ends the wait: a later change starts its own clock and writes its own deferred line
+                my $hmac = $helper->mac // $clientId;
+                delete $SPAWN_DEVICE_SINCE{$hmac};
+                delete $SPAWN_WAIT_LOGGED{$hmac};
+            }
         }
 
         # 94-01 (CONN-01, D-03): a paired Connect-off Soloist player needs no daemon while
@@ -4259,6 +4357,8 @@ sub startHelper {
     if (my $existingSoloist = $helperInstances{$clientId}) {
         if ($existingSoloist->backendName ne $backend) {
             $class->stopHelper($clientId);
+            # 97.1-14 IN-8: the player's Soloist daemon goes away for good, so does its prefs ring entry
+            eval { require Plugins::SpotOn::Status; Plugins::SpotOn::Status->clearError('soloist-prefs', "soloist-prefs:$clientId"); 1 };
         }
     }
 
@@ -4658,6 +4758,8 @@ sub stopHelper {
     # call -- the same category of callback SoloistDaemon's own shutdown
     # path already invokes unconditionally.
     _releasePendingTrackRequest($clientId, 'Soloist daemon shut down') if $clientId;
+    # 97.1-14 WR-8: a stopped daemon ends its spawn-key wait (the next helper starts without one)
+    if ($clientId) { delete $SPAWN_DEVICE_SINCE{$clientId}; delete $SPAWN_WAIT_LOGGED{$clientId}; }
 
     _clearAudioKeyMarks($clientId);   # 89-02: the marks belong to this process
 

@@ -118,6 +118,8 @@ __PACKAGE__->mk_accessor( rw => qw(
 	_healthLmsTime
 	_healthLmsTimeAt
 	_healthStopReason
+	_prefsSpawn
+	_prefsSpawnPaired
 ) );
 # 84.1-08 (WR-05, D-05): the Song object the D-05 rising-LMS-time sample was
 # last taken against -- weak (a freed Song must never keep the deferral
@@ -661,6 +663,128 @@ sub _clearStalePortFiles {
 	return;
 }
 
+# _applySoloistPrefs($client, $dataDir) -- 97.1-11 (D-20, GH #241). Runs at
+# every start, after the stale port files are cleared and before the spawn
+# arguments are built: Soloist reads its prefs file at start, so this is the
+# one point where SpotOn writes it (Plugins::SpotOn::Soloist::Prefs, the only
+# write module). Records the wanted set this spawn starts with in _prefsSpawn;
+# after daemon_alive it stays as it was, so the change stays pending and the
+# next restart tries again. A failing module never blocks the start.
+#
+# 261214-wm0 (deferred item 11): first records the pairing state of the data
+# dir in _prefsSpawnPaired (isPairedForClient: 0, 1 or undef; a dying call
+# records undef and never skips the write). It is a fact of the data dir, not
+# of the write outcome, and is taken anew at every start whatever apply
+# answers: a spawn while unpaired records 0, the restart for the pairing edge
+# (_pairingEdge) records 1, so one edge fires exactly one restart, also when
+# the write still refuses. A daemon_alive at that restart leaves the write to
+# the normalisation retry above, never to a second pairing restart.
+#
+# 97.1-14 WR-1 (Fable review): the daemon_alive retry is bounded. A helper
+# object built fresh has no _prefsSpawn, so a refusal there leaves the key
+# pending at once and the next idle watchdog pass restarts again; a foreign
+# process holding the data dir (the leftover Soloist of a killed LMS) answered
+# daemon_alive on every pass. %_aliveRefusals counts the refusals per MAC
+# across helper objects: from the second one in a row the wanted set is
+# recorded as spawned, so nothing is pending and only the next natural start
+# writes the key. Any other answer clears the count.
+my %_aliveRefusals;
+use constant ALIVE_REFUSALS_MAX => 2;
+
+sub _applySoloistPrefs {
+	my ($self, $client, $dataDir) = @_;
+
+	my $ok = eval {
+		$self->_prefsSpawnPaired(scalar eval {
+			require Plugins::SpotOn::Soloist;
+			Plugins::SpotOn::Soloist::isPairedForClient($self->mac);
+		});
+		require Plugins::SpotOn::Soloist::Prefs;
+		my $wanted = Plugins::SpotOn::Soloist::Prefs->wantedFor($client);
+		if ($wanted && %$wanted) {
+			my $res = Plugins::SpotOn::Soloist::Prefs->apply($dataDir, $wanted, $self->mac);
+			my $key = $self->mac // '';
+			if (($res->{reason} || '') eq 'daemon_alive') {
+				$self->_prefsSpawn({ %$wanted }) if ++$_aliveRefusals{$key} >= ALIVE_REFUSALS_MAX;
+			}
+			else {
+				delete $_aliveRefusals{$key};
+				$self->_prefsSpawn({ %$wanted });
+			}
+		}
+		else {
+			$self->_prefsSpawn({});
+		}
+		1;
+	};
+	$log->warn("SpotOn Soloist daemon: prefs write failed for " . ($self->mac // '?') . ": " . ($@ || 'unknown error'))
+		unless $ok;
+	return;
+}
+
+# activeDevice() -- 97.1-14 WR-2: 1 when this daemon's Control last heard it is the
+# account's active Spotify device (observed.is_active from auth_state, playback_state or
+# device_changed), else 0 (no Control yet, inactive or unknown). DaemonManager's
+# _spawnKeysWait holds the spawn-key restart while it is 1.
+sub activeDevice {
+	my $self = shift;
+	my $ctl = $self->_control or return 0;
+	my $obs = $ctl->observed;
+	return (ref $obs eq 'HASH' && $obs->{is_active}) ? 1 : 0;
+}
+
+# pendingSpawnChanges($client) -- 97.1-11 (D-20), 261214-wm0: the spawn-time
+# state of this daemon that differs from what SpotOn wants now, in the form of
+# DaemonManager's pending changes (key => 1). Keys: normalisation for a
+# changed setting (_prefsSpawnDiff), pairing for a new pairing since the spawn
+# (_pairingEdge). The prefs keys are read by Soloist only at start, so either
+# needs a restart (the 92-03 rule: never while the player pulls audio).
+sub pendingSpawnChanges {
+	my ($self, $client) = @_;
+
+	return ($self->_prefsSpawnDiff($client), $self->_pairingEdge($client));
+}
+
+# _prefsSpawnDiff($client) -- 97.1-11 (D-20): (normalisation => 1) when the
+# wanted set differs from the one this daemon was spawned with, else ().
+sub _prefsSpawnDiff {
+	my ($self, $client) = @_;
+
+	my $wanted = eval {
+		require Plugins::SpotOn::Soloist::Prefs;
+		Plugins::SpotOn::Soloist::Prefs->wantedFor($client);
+	};
+	return () unless ref $wanted eq 'HASH';
+
+	my $spawn = $self->_prefsSpawn || {};
+	my $same  = keys(%$wanted) == keys(%$spawn)
+		&& !grep { !defined $spawn->{$_} || $spawn->{$_} ne $wanted->{$_} } keys %$wanted;
+	return $same ? () : (normalisation => 1);
+}
+
+# _pairingEdge($client) -- 261214-wm0 (deferred item 11): (pairing => 1)
+# exactly when SpotOn wants a non-empty set, this daemon was spawned with a
+# defined unpaired state (0) and the player is paired now (exactly 1); an
+# unknown state on either side is no edge (fail closed). A pure read (no log,
+# no state change): pendingRestartReasons calls it on every settings-page
+# render. Any die answers the empty list.
+sub _pairingEdge {
+	my ($self, $client) = @_;
+
+	my @edge = eval {
+		require Plugins::SpotOn::Soloist::Prefs;
+		my $wanted = Plugins::SpotOn::Soloist::Prefs->wantedFor($client);
+		return () unless ref $wanted eq 'HASH' && %$wanted;
+		my $spawn = $self->_prefsSpawnPaired;
+		return () unless defined $spawn && !$spawn;
+		require Plugins::SpotOn::Soloist;
+		my $now = Plugins::SpotOn::Soloist::isPairedForClient($self->mac);
+		return () unless defined $now && $now == 1;
+		return (pairing => 1);
+	};
+	return @edge;
+}
+
 sub start {
 	my $self = shift;
 
@@ -739,6 +863,7 @@ sub start {
 	# of the ws.port state line.
 	$self->_spawnTime(time());
 	$self->_clearStalePortFiles($dataDir);
+	$self->_applySoloistPrefs($client, $dataDir);
 
 	my $initialVolume = int($client->volume // 40);    # RESEARCH A7: --help default is 40
 	# Hoisted ahead of its former sole use-site below (stderr open-mode) so

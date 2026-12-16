@@ -1297,8 +1297,9 @@ sub isRepeatingStream {
 # return value. The song is the one being STARTED (the SongStreamController
 # of nextTrack), not the one that is ending: the first Connect title after a
 # Browse title starts without transition, and a Browse title after a Connect
-# title gets the player's own transition (the lead top-up runs in Connect
-# mode only, so the budget is not touched by that one change).
+# title gets the player's own transition on librespot (the lead top-up runs in
+# Connect mode only, so the budget is not touched by that one change; on
+# Soloist it gets 0 as well, see 97.1-14 below).
 #
 # A Connect title returns 0 (no transition): a crossfade at a Connect title
 # change would take lead away and trip the 95.1 lead budget. Two rules, on
@@ -1318,8 +1319,8 @@ sub isRepeatingStream {
 # keeps the mode (0). Connect to Browse: a title the daemon does not report
 # turns the mode to browse in requestTrack before successCb, and a request
 # deferred before Control exists is replayed through requestTrack once Control
-# is up and reads the mode decided there (browse); both give undef, the
-# player's transition applies.
+# is up and reads the mode decided there (browse); both give undef on
+# librespot, the player's transition applies (0 on Soloist, 97.1-14 below).
 # One case needs its own note: a start or change Control emits from a
 # playback_state frame (the case RR1-WR-01 of the 95.1-04 review names).
 # Until 96.4-01 (D-10) it was emitted BEFORE observed.track was written, so the
@@ -1328,13 +1329,25 @@ sub isRepeatingStream {
 # uri the daemon reports and the mode stays connect.
 #
 # A rule (a) entry that getNextTrack translated to Browse carries streamUrl
-# spoton://track:<id> (the exact form new() accepts); it plays as Browse and
-# keeps the player's transition, so it returns undef. Only the track form is
+# spoton://track:<id> (the exact form new() accepts); it plays as Browse and,
+# on librespot, keeps the player's transition, so it returns undef (0 on
+# Soloist, 97.1-14 below). Only the track form is
 # produced today (ProtocolHandler.pm _openDeadConnectUrl, IN-03); the regex
 # follows new() so the two stay identical. Every other title, and anything
 # that is not a song, returns undef. LMS logs the override itself, so nothing
 # is logged here. User decision 2026-12-04: only in Connect mode, before the
-# beta.
+# beta; widened for Soloist by the user on 2026-12-16 (below).
+#
+# 97.1-14 (user 2026-12-16, todo soloist-browse-lms-transition-off): on the
+# Soloist backend every spoton://track|episode:<id> title returns 0, in Browse
+# as in Connect, and so does a Connect entry translated to such a title.
+# Soloist applies the account's Crossfade in its own stream; with the app
+# setting off it changes titles itself, and between titles from different
+# albums that change measured about 500 ms of silence (rig lt0, 97.1-14 WR-11;
+# Soloist's own `none` transition, not SpotOn). Returning 0 switches off every
+# LMS transition of the player for these titles (crossfade, fade-in, fade-out),
+# so LMS never lays its own fade over Soloist's change. librespot Browse keeps
+# the player's transition: there LMS's crossfade is the only one.
 sub transitionType {
     my ($class, $client, $song, $type) = @_;
     return unless blessed($song) && $song->can('track');
@@ -1345,12 +1358,28 @@ sub transitionType {
     if ($url =~ m{^spoton://connect-}) {
         if ($song->can('streamUrl')) {
             my $stream = $song->streamUrl;
-            return if defined $stream && $stream =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$};
+            if (defined $stream && $stream =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+                return 0 if _soloistBackend($client);
+                return;
+            }
         }
         return 0;
     }
-    return 0 if $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$} && _inConnectMode($client);
+    return unless $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$};
+    return 0 if _soloistBackend($client) || _inConnectMode($client);
     return;
+}
+
+# 1 while this server runs the Soloist backend (DaemonManager->backendName,
+# the validated server-wide choice), else 0. Never dies, logs nothing.
+sub _soloistBackend {
+    my ($client) = @_;
+    my $is = eval {
+        require Plugins::SpotOn::Unified::DaemonManager;
+        my $name = Plugins::SpotOn::Unified::DaemonManager->backendName;
+        defined $name && $name eq 'soloist' ? 1 : 0;
+    };
+    return $is ? 1 : 0;
 }
 
 # 1 while the client's backend role reports mode connect, else 0. One state()

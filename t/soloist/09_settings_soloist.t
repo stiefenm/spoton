@@ -1112,7 +1112,7 @@ SKIP: {
 # show together. No cached state: one fire-and-forget checkCrossfade per render.
 # ============================================================
 SKIP: {
-    skip "Settings.pm/Soloist.pm module required for the crossfade notice test", 16
+    skip "Settings.pm/Soloist.pm module required for the crossfade notice test", 20
         unless eval { require Plugins::SpotOn::Settings; require Plugins::SpotOn::Soloist; require Plugins::SpotOn::Soloist::Quality;
                       require Plugins::SpotOn::Backend::Soloist; 1 };
     my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
@@ -1129,14 +1129,16 @@ SKIP: {
     my $cc = T09::CrossfadeClient->new;
     Slim::Player::Client::set_mock_clients($cc);
 
-    my ($state, @checks);
+    my ($state, @checks, @done_seen);
     no warnings 'redefine', 'once';
     local *Plugins::SpotOn::Soloist::Quality::refreshEffective = sub { };
     local *Plugins::SpotOn::Soloist::Quality::noticeFor        = sub { return undef };
     local *Plugins::SpotOn::Soloist::Quality::crossfadeState   = sub { return $state };
     my $fresh = 1;    # 96.4-09 WR-03: state and freshness are two questions
     local *Plugins::SpotOn::Soloist::Quality::crossfadeFresh   = sub { return $fresh };
-    local *Plugins::SpotOn::Soloist::Quality::checkCrossfade   = sub { push @checks, $_[1] };
+    local *Plugins::SpotOn::Soloist::Quality::checkCrossfade   = sub { push @checks, $_[1]; push @done_seen, $_[2] };
+    my $age;    # 97.1-02 D-03a: the stored value's age (undef: never read)
+    local *Plugins::SpotOn::Soloist::Quality::crossfadeAgeS    = sub { return $age };
     local *Plugins::SpotOn::Soloist::activeVersion = sub { return '1.3.8.70' };
     local *Plugins::SpotOn::Soloist::get = sub { die "96.4 D-16: the settings render must not call the activating get()" };
     local *Plugins::SpotOn::Settings::string = sub { return 'STR:' . $_[0] };
@@ -1147,7 +1149,7 @@ SKIP: {
     my $p1 = {};
     my $lived = eval { Plugins::SpotOn::Settings->handler(undef, $p1, sub { }, undef, undef); 1 };
     ok($lived, '96.4 D-16 notice: the soloist settings render lives with the crossfade keys') or diag($@);
-    is($p1->{crossfadeNotice}, 'STR:PLUGIN_SPOTON_CROSSFADE_ON_NOTICE', '96.4 D-16 notice: crossfade on -> crossfadeNotice is the string');
+    ok(!exists $p1->{crossfadeNotice}, '97.1-14 NT-1: crossfade on -> no crossfadeNotice key (D-16 remove; was the notice string)');
     is($p1->{crossfadeState}, 'on', '96.4 D-16 notice: crossfadeState is on');
     is(scalar(@checks), 0, '96.4 D-16 notice: a render with a cached state does not call checkCrossfade');
     ok(!defined $p1->{warning}, '96.4 D-16 notice: the pairing banner is not written by the crossfade notice');
@@ -1155,7 +1157,7 @@ SKIP: {
     $state = 'off';
     my $p2 = {};
     Plugins::SpotOn::Settings->handler(undef, $p2, sub { }, undef, undef);
-    is($p2->{crossfadeNotice}, '', '96.4 D-16 notice: crossfade off -> the notice is empty');
+    ok(!exists $p2->{crossfadeNotice}, '96.4 D-16 notice: crossfade off -> no notice key (97.1-14 NT-1: key removed, was empty)');
     is($p2->{crossfadeState}, 'off', '96.4 D-16 notice: crossfadeState is off');
 
     # 96.4-09 WR-03: a state older than the freshness window is still shown (notice, report) while the re-read goes out
@@ -1163,7 +1165,7 @@ SKIP: {
     @checks = ();
     my $p3s = {};
     Plugins::SpotOn::Settings->handler(undef, $p3s, sub { }, undef, undef);
-    is($p3s->{crossfadeNotice}, 'STR:PLUGIN_SPOTON_CROSSFADE_ON_NOTICE', '96.4-09 WR-03: a stale last known on still shows the notice');
+    ok(!exists $p3s->{crossfadeNotice}, '96.4-09 WR-03: a stale last known on shows no notice (97.1-14 NT-1: removed, was the notice)');
     is($p3s->{crossfadeState}, 'on', '96.4-09 WR-03: ... and reports on');
     is_deeply(\@checks, ['aa:96:04:00:00:01'], '96.4-09 WR-03: ... while one re-read is asked for');
     $fresh = 1;
@@ -1172,7 +1174,7 @@ SKIP: {
     @checks = ();
     my $p3 = {};
     Plugins::SpotOn::Settings->handler(undef, $p3, sub { }, undef, undef);
-    is($p3->{crossfadeNotice}, '', '96.4 D-16 notice: no cached state -> the notice is empty');
+    ok(!exists $p3->{crossfadeNotice}, '96.4 D-16 notice: no cached state -> no notice key (97.1-14 NT-1: key removed, was empty)');
     is($p3->{crossfadeState}, 'unknown', '96.4 D-16 notice: no cached state -> crossfadeState is unknown');
     is_deeply(\@checks, ['aa:96:04:00:00:01'], '96.4 D-16 notice: a render without a cached state calls checkCrossfade once with the first player');
 
@@ -1184,18 +1186,66 @@ SKIP: {
     my $p4 = {};
     Plugins::SpotOn::Settings->handler(undef, $p4, sub { }, undef, undef);
     is($p4->{warning}, 'STR:PLUGIN_SPOTON_ACCOUNT_NEEDS_PAIRING', '96.4 D-16 notice: the pairing banner stays with the account flagged needsPairing');
-    is($p4->{crossfadeNotice}, 'STR:PLUGIN_SPOTON_CROSSFADE_ON_NOTICE', '96.4 D-16 notice: and the crossfade notice is set as well');
+    ok(!exists $p4->{crossfadeNotice}, '96.4 D-16 notice: and no crossfade notice beside it (97.1-14 NT-1: removed, was set as well)');
 
-    # the template carries the notice element inside div#soloist-fields, behind its own key
+    # 97.1-02 D-03a: settingsInfo carries the age of the stored value, and the role decides the 24 h re-read for the report
+    $state = 'on'; $fresh = 1; $age = 4321;
+    my $p5 = {};
+    Plugins::SpotOn::Settings->handler(undef, $p5, sub { }, undef, undef);
+    is($p5->{crossfadeAgeS}, 4321, '97.1-02 SI-1: settingsInfo returns crossfadeAgeS equal to Quality->crossfadeAgeS');
+    $age = undef;
+    my $p6 = {};
+    Plugins::SpotOn::Settings->handler(undef, $p6, sub { }, undef, undef);
+    is($p6->{crossfadeAgeS}, undef, '97.1-02 SI-2: never read -> crossfadeAgeS is undef');
+
+    my $role = 'Plugins::SpotOn::Backend::Soloist';
+    my $mark = sub { 1 };
+    my ($count_calls, $same_done) = (0, 0);
+    for my $a (undef, 90000) {
+        $age = $a; @checks = (); @done_seen = ();
+        eval { $role->crossfadeReportRefresh('aa:97:01:00:00:01', $mark); 1 };
+        $count_calls += scalar(@checks);
+        $same_done   += scalar(grep { defined $_ && $_ == $mark } @done_seen);
+    }
+    is($count_calls . '/' . $same_done, '2/2',
+        '97.1-02 SI-3: age undef and age 90000 -> checkCrossfade called once each with the same $done');
+
+    $age = 3600; @checks = (); @done_seen = ();
+    my $done_n = 0;
+    eval { $role->crossfadeReportRefresh('aa:97:01:00:00:01', sub { $done_n++ }); 1 };
+    is($done_n . '/' . scalar(@checks), '1/0', '97.1-02 SI-4: age 3600 -> $done called once synchronously, checkCrossfade not called');
+    $age = undef;
+
+    # 97.1-14 NT-1 (D-16 remove): the template carries no crossfade notice element and no crossfadeNotice key any more
     my $html = do { local $/; open(my $fh, '<', "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/basic.html") or die $!; <$fh> };
-    my $from = index($html, 'id="soloist-fields"');
-    my $at   = index($html, 'id="soloist-crossfade-notice"');
-    ok($from >= 0 && $at > $from && index(substr($html, $from, $at - $from), "[% IF crossfadeNotice %]") >= 0,
-        '96.4 D-16 notice: basic.html shows p#soloist-crossfade-notice inside div#soloist-fields under IF crossfadeNotice');
+    ok(index($html, 'soloist-crossfade-notice') < 0 && index($html, 'crossfadeNotice') < 0,
+        '97.1-14 NT-1: basic.html has no p#soloist-crossfade-notice and no crossfadeNotice key (was: shown under IF crossfadeNotice)');
 
     Slim::Player::Client::set_mock_clients();
     $prefs->set('backend', $backendBefore);
     $prefs->set('accounts', $accountsBefore || {});
+}
+
+# ============================================================
+# 97.1-14 NT-3 (D-16 remove, user 2026-12-16 "Entfernen (Empfohlen)"): the notice string is gone in every
+# language, TROUBLESHOOTING no longer claims the early end for Browse, and the D-23 texts stay (the quality
+# description and the "Crossfade per player" paragraph). The diagnostic report line is t/core/09's D-16 diag cell.
+# ============================================================
+{
+    my $read = sub { my $f = "$project_dir/$_[0]"; open(my $fh, '<', $f) or return ''; local $/; my $c = <$fh>; close $fh; $c };
+    my $strings = $read->('Plugins/SpotOn/strings.txt');
+    ok(length($strings) > 0 && $strings !~ /^PLUGIN_SPOTON_CROSSFADE_ON_NOTICE$/m,
+        '97.1-14 NT-3: strings.txt carries no PLUGIN_SPOTON_CROSSFADE_ON_NOTICE (all eleven languages gone with the key)');
+    my ($qdesc) = $strings =~ /^PLUGIN_SPOTON_SOLOIST_QUALITY_DESC\n((?:\t[A-Z_]+\t[^\n]*\n)+)/m;
+    ok(defined $qdesc && $qdesc =~ /^\tEN\t[^\n]*Crossfade per player/m,
+        '97.1-14 NT-3: PLUGIN_SPOTON_SOLOIST_QUALITY_DESC keeps its EN "Crossfade per player" text (D-23)');
+    my $ts = $read->('TROUBLESHOOTING.md');
+    ok(index($ts, 'Crossfade per player') >= 0, '97.1-14 NT-3: TROUBLESHOOTING keeps the "Crossfade per player" paragraph (D-23)');
+    ok($ts !~ /titles end about 10 seconds early/ && $ts !~ /fades out about 10 seconds before its end/ && $ts !~ /orange notice/,
+        '97.1-14 NT-3: TROUBLESHOOTING no longer claims the 10 s early end for Browse or names the orange notice');
+    my @ref = grep { index($read->($_), 'CROSSFADE_ON_NOTICE') >= 0 }
+        qw(Plugins/SpotOn/Backend/Soloist.pm Plugins/SpotOn/Soloist/Quality.pm Plugins/SpotOn/Settings.pm);
+    is(scalar(@ref), 0, '97.1-14 NT-3: no module references the removed string');
 }
 
 # ============================================================
