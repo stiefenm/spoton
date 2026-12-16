@@ -3248,6 +3248,58 @@ PLUGIN_SPOTON_DIAG_MODE_LABEL
 	PL	Włącz rejestrowanie diagnostyczne
 	SV	Aktivera diagnostikloggning
 
+PLUGIN_SPOTON_XMAS_GREETING
+	CS	Veselé Vánoce přeje SpotOn!
+	DA	Glædelig jul fra SpotOn!
+	DE	Frohe Weihnachten von SpotOn!
+	EN	Merry Christmas from SpotOn!
+	ES	¡Feliz Navidad de parte de SpotOn!
+	FR	Joyeux Noël de la part de SpotOn !
+	IT	Buon Natale da SpotOn!
+	NL	Fijne kerstdagen van SpotOn!
+	NO	God jul fra SpotOn!
+	PL	Wesołych Świąt od SpotOn!
+	SV	God jul från SpotOn!
+
+PLUGIN_SPOTON_XMAS_SETTING
+	CS	Vánoční pozdrav
+	DA	Julehilsen
+	DE	Weihnachtsgruß
+	EN	Christmas greeting
+	ES	Felicitación navideña
+	FR	Vœux de Noël
+	IT	Auguri di Natale
+	NL	Kerstgroet
+	NO	Julehilsen
+	PL	Życzenia świąteczne
+	SV	Julhälsning
+
+PLUGIN_SPOTON_XMAS_SETTING_DESC
+	CS	Od 20. do 26. prosince SpotOn při spuštění skladby občas zobrazí krátký vánoční pozdrav, u vánočních písní vždy. Názvy skladeb a obaly zůstávají beze změny.
+	DA	Fra 20. til 26. december viser SpotOn af og til en kort julehilsen, når et nummer starter, og altid ved en julesang. Titler og covers forbliver uændrede.
+	DE	Vom 20. bis 26. Dezember zeigt SpotOn beim Start eines Titels ab und zu einen kurzen Weihnachtsgruß, bei Weihnachtsliedern immer. Titel und Cover bleiben unverändert.
+	EN	From 20 to 26 December SpotOn now and then shows a short Christmas greeting when a title starts, and always for a Christmas song. Titles and covers stay unchanged.
+	ES	Del 20 al 26 de diciembre, SpotOn muestra de vez en cuando una breve felicitación navideña al empezar una canción, y siempre con un villancico. Los títulos y las portadas no cambian.
+	FR	Du 20 au 26 décembre, SpotOn affiche de temps en temps de brefs vœux de Noël au début d'un titre, et toujours pour une chanson de Noël. Les titres et les pochettes restent inchangés.
+	IT	Dal 20 al 26 dicembre SpotOn mostra ogni tanto un breve augurio di Natale all'inizio di un brano, e sempre per una canzone di Natale. Titoli e copertine restano invariati.
+	NL	Van 20 tot en met 26 december toont SpotOn af en toe een korte kerstgroet wanneer een nummer start, en altijd bij een kerstlied. Titels en hoezen blijven ongewijzigd.
+	NO	Fra 20. til 26. desember viser SpotOn av og til en kort julehilsen når en låt starter, og alltid for en julesang. Titler og omslag forblir uendret.
+	PL	Od 20 do 26 grudnia SpotOn od czasu do czasu wyświetla krótkie życzenia świąteczne przy starcie utworu, a przy kolędach zawsze. Tytuły i okładki pozostają bez zmian.
+	SV	Från 20 till 26 december visar SpotOn då och då en kort julhälsning när ett spår startar, och alltid för en julsång. Titlar och omslag förblir oförändrade.
+
+PLUGIN_SPOTON_XMAS_SETTING_LABEL
+	CS	Zobrazovat vánoční pozdrav
+	DA	Vis julehilsenen
+	DE	Weihnachtsgruß anzeigen
+	EN	Show the Christmas greeting
+	ES	Mostrar la felicitación navideña
+	FR	Afficher les vœux de Noël
+	IT	Mostra gli auguri di Natale
+	NL	Kerstgroet tonen
+	NO	Vis julehilsenen
+	PL	Pokazuj życzenia świąteczne
+	SV	Visa julhälsningen
+
 PLUGIN_SPOTON_DIAG_STATUS_ACTIVE
 	CS	Aktivní
 	DA	Aktiv

@@ -43,6 +43,9 @@ my $log = logger('plugin.spoton');
 #   type     => 'info' | 'error'   how Material shows it (see above); default info
 #   line     => 1                  also put the text on the player's display lines
 #   duration => <seconds>          handed to showBriefly as it is; absent = LMS default
+#   material_text    => <text>     97.1.1: sent to Material instead of the joined text (e.g. with an emoji
+#                                  that the player displays cannot show); absent or empty = the joined text
+#   material_seconds => <1..30>    97.1.1: the Material timeout; anything else keeps MATERIAL_TIMEOUT_S
 # The Material notification goes out whether or not the display call worked.
 sub show {
     my ($client, $text, $opts) = @_;
@@ -59,28 +62,44 @@ sub show {
         1;
     } or $err = "$@" || 'unknown error';
 
-    _notifyMaterial($client, \@text, $opts->{type});
+    _notifyMaterial($client, \@text, $opts->{type}, $opts->{material_text}, $opts->{material_seconds});
 
     return $err;
 }
 
-# _notifyMaterial($client, \@text, $type)
-# One line for Material: the text parts joined with ' - '.
+# materialEnabled() -> 1 | 0
+# 97.1.1: whether show() would send a Material notification. Never dies.
+sub materialEnabled {
+    my $on = eval { _materialData() ? 1 : 0 };
+    return $on ? 1 : 0;
+}
+
+# _materialData() -> the plugin manager's data of an enabled Material plugin | undef
+# Dies when the plugin manager dies (the callers run it in eval).
+sub _materialData {
+    my $pm = 'Slim::Utils::PluginManager';
+    return undef unless $pm->can('isEnabled') && defined &Slim::Control::Request::notifyFromArray;
+    return $pm->isEnabled(MATERIAL_PLUGIN) || undef;
+}
+
+# _notifyMaterial($client, \@text, $type, $materialText, $materialSeconds)
+# One line for Material: the text parts joined with ' - ', or $materialText when given.
 sub _notifyMaterial {
-    my ($client, $text, $asked) = @_;
+    my ($client, $text, $asked, $materialText, $materialSeconds) = @_;
 
     eval {
-        my $pm = 'Slim::Utils::PluginManager';
-        return 1 unless $pm->can('isEnabled') && defined &Slim::Control::Request::notifyFromArray;
-
-        my $data = $pm->isEnabled(MATERIAL_PLUGIN) or return 1;
+        my $data = _materialData() or return 1;
         my $version = ref $data eq 'HASH' ? $data->{version} : undef;
 
         my $type = (defined $asked && $asked eq 'error' && _atLeast($version, MATERIAL_ERROR_SINCE))
             ? 'error' : 'info';
 
+        my $line = (defined $materialText && length $materialText) ? $materialText : join(' - ', @$text);
+        my $timeout = (defined $materialSeconds && $materialSeconds =~ /\A[0-9]+\z/
+                       && $materialSeconds >= 1 && $materialSeconds <= 30) ? $materialSeconds + 0 : MATERIAL_TIMEOUT_S;
+
         Slim::Control::Request::notifyFromArray(undef, [
-            'material-skin', 'notification', $type, join(' - ', @$text), undef, $client->id, MATERIAL_TIMEOUT_S,
+            'material-skin', 'notification', $type, $line, undef, $client->id, $timeout,
         ]);
         1;
     } or $log->warn('SpotOn: Material notification failed: ' . ($@ || 'unknown error'));

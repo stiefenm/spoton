@@ -425,6 +425,13 @@ sub handler {
         my $diagMode = $paramRef->{'pref_diagnosticMode'} ? 1 : 0;
         $prefs->set('diagnosticMode', $diagMode);
 
+        # 97.1.1 (D-05): the Christmas greeting switch. Not in prefs(): the base handler writes undef for an
+        # unchecked box and the pref namespace turns undef back into the default 1 at the next start, so "off"
+        # would not survive a restart. The hidden has_christmasGreeting field says the box was on the page.
+        if (defined $paramRef->{'has_christmasGreeting'}) {
+            $prefs->set('christmasGreeting', $paramRef->{'pref_christmasGreeting'} ? 1 : 0);
+        }
+
         # Save global streamingMode default (COMPAT-01, GH #96 scope extension).
         # Deliberately NOT in the prefs() return list (see comment there) — validated
         # here and written directly so the base class handler cannot overwrite it
@@ -559,6 +566,9 @@ sub handler {
 
     # Diagnostic mode status for template (#3)
     $paramRef->{diagnosticEnabled} = $prefs->get('diagnosticMode') ? 1 : 0;
+
+    # 97.1.1 (D-05): Christmas greeting switch for the template; undef counts as on, like the module reads it
+    $paramRef->{christmasGreetingEnabled} = ($prefs->get('christmasGreeting') // 1) ? 1 : 0;
 
     # 79-82 (D-56): the transparency lists no longer render on this page; _diagListParams feeds them to
     # diagnostics.html (the link next to the download button opens it).

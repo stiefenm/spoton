@@ -374,6 +374,14 @@
 	[% END %]
 	</div>
 
+	[% WRAPPER setting title="PLUGIN_SPOTON_XMAS_SETTING" desc="PLUGIN_SPOTON_XMAS_SETTING_DESC" %]
+		<input type="checkbox" class="stdedit" name="pref_christmasGreeting"
+		       id="pref_christmasGreeting"
+		       value="1" [% IF christmasGreetingEnabled %]checked[% END %]/>
+		<input type="hidden" name="has_christmasGreeting" value="1">
+		<label for="pref_christmasGreeting">[% 'PLUGIN_SPOTON_XMAS_SETTING_LABEL' | string %]</label>
+	[% END %]
+
 	<hr style="margin:16px 0; border:0; border-top:1px solid rgba(128,128,128,0.25)"/>
 	<h2>[% 'PLUGIN_SPOTON_SETTINGS_HELP_SECTION' | string %]</h2>
 

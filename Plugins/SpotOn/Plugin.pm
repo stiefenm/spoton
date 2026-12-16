@@ -151,6 +151,7 @@ sub initPlugin {
         enableAutoplay       => 1,     # D-08: Autoplay toggle, default on (Connect autoplay only — DSTM decoupled per GH #117)
         cacheSchemaVersion   => 0,     # D-02: migration marker — triggers cache clear on version bump
         diagnosticMode       => 0,     # #3: diagnostic logging toggle, default off
+        christmasGreeting    => 1,     # 97.1.1 (D-05): Christmas greeting 20-26 December, default on, switch in SpotOn Settings
         streamingMode        => 'direct', # COMPAT-01: global streaming mode default (direct|proxy); per-player override lives in same-name client pref (GH #96)
         recentSearches => [],
         credProvenanceMigrated => 0,   # GH #147 plan 65-03: one-shot legacy-credential provenance migration marker
@@ -283,6 +284,15 @@ sub initPlugin {
     # 261112-d2m: a Soloist Browse title that starts with the previous title's elapsed time is not pushed to the
     # subscribers until the player reports a fresh time (the stale push never leaves).
     Slim::Control::Request::subscribe(\&_onNewSongStaleClock, [['playlist'], ['newsong']]);
+    # 97.1.1: the Christmas greeting decides once per title start; newmetadata carries a Connect title change
+    # inside one librespot session entry (connectEntry repeating), the module accepts it for spoton://connect- only.
+    # 97.1.1-02 (review WR-05): loaded here at run time, so a load failure of the cosmetic module only costs the greeting.
+    if (eval { require Plugins::SpotOn::ChristmasGreeting; 1 }) {
+        Slim::Control::Request::subscribe(\&Plugins::SpotOn::ChristmasGreeting::onNewSong, [['playlist'], ['newsong']]);
+        Slim::Control::Request::subscribe(\&Plugins::SpotOn::ChristmasGreeting::onNewMetadata, [['newmetadata']]);
+    } else {
+        $log->warn('Christmas greeting: failed stage=load error=' . ($@ || 'unknown error'));
+    }
     Slim::Control::Request::subscribe(\&_onModeChange, [['playlist'], ['pause']]);
     Slim::Control::Request::subscribe(\&_onPauseCommand, [['pause']]);
 
@@ -390,6 +400,10 @@ sub shutdownPlugin {
     Slim::Control::Request::unsubscribe(\&_onNewSongWatchdog);
     Slim::Control::Request::unsubscribe(\&_onNewSongRefreshMeta);
     Slim::Control::Request::unsubscribe(\&_onNewSongStaleClock);
+    if ($INC{'Plugins/SpotOn/ChristmasGreeting.pm'}) {
+        Slim::Control::Request::unsubscribe(\&Plugins::SpotOn::ChristmasGreeting::onNewSong);
+        Slim::Control::Request::unsubscribe(\&Plugins::SpotOn::ChristmasGreeting::onNewMetadata);
+    }
     Slim::Control::Request::unsubscribe(\&_onModeChange);
     Slim::Control::Request::unsubscribe(\&_onPauseCommand);
 
@@ -399,6 +413,10 @@ sub shutdownPlugin {
     }
     %_clockWait = ();
     %_clockLastSong = ();
+
+    if ($INC{'Plugins/SpotOn/ChristmasGreeting.pm'}) {
+        Plugins::SpotOn::ChristmasGreeting::shutdown();   # 97.1.1: kills its armed timers, never dies
+    }
 
     for my $id (keys %_pauseRequestedAt) {
         next if $id eq '_reapplying';

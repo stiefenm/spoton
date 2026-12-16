@@ -165,6 +165,49 @@ our ($ENABLED, $PM_DIES);
     is(note_of()->[5] // 'none', '02:00:00:86:00:02', 'player_id: the notification names the player the message is for');
 }
 
+# --- 97.1.1: material_text, material_seconds, materialEnabled ----------------
+sub material_enabled {
+    my $r = eval { Plugins::SpotOn::PlayerMessage::materialEnabled() };
+    return $@ ? "DIED: $@" : $r;
+}
+{
+    @NOTES = (); @WARNS = (); $ENABLED = { version => '6.4.9' };
+    my $c = FakeClient->new;
+    show($c, \@TEXT, { type => 'info', line => 1, material_text => "Merry Christmas from SpotOn! \x{1F384}" });
+    my ($parts) = @{ $c->{brief}[0] || [ {} ] };
+    ok((note_of()->[3] // '') eq "Merry Christmas from SpotOn! \x{1F384}"
+        && ref $parts eq 'HASH' && ref $parts->{jive} eq 'HASH' && "@{ $parts->{jive}{text} || [] }" eq "@TEXT" && "@{ $parts->{line} || [] }" eq "@TEXT",
+        '97.1.1 PM-01 material_text goes to Material verbatim while showBriefly keeps the text lines');
+
+    @NOTES = ();
+    show(FakeClient->new, \@TEXT, { type => 'info', material_text => '' });
+    my $empty = note_of()->[3] // '';
+    @NOTES = ();
+    show(FakeClient->new, \@TEXT, { type => 'info' });
+    ok((note_of()->[3] // '') eq 'Line one - Line two' && $empty eq 'Line one - Line two',
+        '97.1.1 PM-02 without material_text Material gets the text lines joined with " - "');
+
+    @NOTES = ();
+    show(FakeClient->new, \@TEXT, { type => 'info', material_seconds => 5 });
+    is(note_of()->[6] // 'none', 5, '97.1.1 PM-03 material_seconds 5 is the Material timeout');
+
+    my @got;
+    for my $s (undef, 0, 31, 'x', 2.5) {
+        @NOTES = ();
+        show(FakeClient->new, \@TEXT, { type => 'info', (defined $s ? (material_seconds => $s) : ()) });
+        push @got, note_of()->[6] // 'none';
+    }
+    is("@got", '15 15 15 15 15', '97.1.1 PM-04 material_seconds absent, 0, 31, not an integer: the timeout stays 15');
+
+    @WARNS = (); $ENABLED = { version => '6.4.9' };
+    my $on = material_enabled();
+    $ENABLED = undef;
+    my $off = material_enabled();
+    my $dies = do { local $PM_DIES = 1; material_enabled() };
+    ok("$on" eq '1' && "$off" eq '0' && "$dies" eq '0' && !@WARNS,
+        '97.1.1 PM-05 materialEnabled is 1 with the Material plugin enabled, 0 otherwise, 0 when the plugin manager dies');
+}
+
 # --- nothing here may die ---------------------------------------------------
 {
     @NOTES = (); @WARNS = (); $ENABLED = { version => '6.4.9' };

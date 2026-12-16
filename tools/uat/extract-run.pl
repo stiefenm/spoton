@@ -587,6 +587,12 @@ my @SRV_CATS = (
     # entry stays last, see their comment).
     { name => 'server.log: D-50 hang replay (Control: hang replay <uri> pos=<ms>; Control.pm _hangReplayFire)',
       pat  => qr/Control: hang replay spotify:/,                                       count => 1 },
+    # 97.1.1-02: the 4.1.1 Christmas greeting - its decision line per title start (ChristmasGreeting.pm _line, INFO:
+    # shown, skipped, failed reason=show) and its failure lines (`failed stage=<stage>`, WARN, first per stage, the rest
+    # debug). Without a category they would only be counted (rule 4), never printed, so the rig runs could not count them.
+    # D-10: `repeat shown|held|ended` (the 60 s repeat of a greeted title) lands here too.
+    { name => 'server.log: 97.1.1 Christmas greeting (Christmas greeting: <shown|skipped|failed|repeat> ...; decision, repeat and failure lines)',
+      pat  => qr/Christmas greeting: (?:shown|skipped|failed|repeat) /,                count => 1 },
     # 93-04 (D-08 deferred by the user 2026-11-27): the log-only WARN of a suspected refused title (Control.pm _refusedNote, once
     # per wanted title): own play of W, then a foreign non-successor title paused at 0. Without a category of its own the line
     # would only be counted (rule 4), never printed, and a field report's window would not carry the real shape. Sits before the

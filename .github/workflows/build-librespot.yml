@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust_changed: ${{ steps.check.outputs.rust_changed }}
+      prev_tag: ${{ steps.check.outputs.prev_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,6 +27,9 @@ jobs:
       - name: Detect Rust source changes
         id: check
         run: |
+          # prev_tag: the tag the Rust diff compared against; empty when a full
+          # build was forced. reuse-binaries downloads from exactly this tag.
+          PREV_TAG=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "workflow_dispatch detected — forcing full build"
             RUST_CHANGED=true
@@ -57,6 +61,7 @@ jobs:
           fi
           echo "Rust changed: $RUST_CHANGED"
           echo "rust_changed=$RUST_CHANGED" >> $GITHUB_OUTPUT
+          echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
 
   build:
     name: Build ${{ matrix.target }}
@@ -476,10 +481,16 @@ jobs:
       - name: Find previous release tag
         id: prev
         env:
-          GH_TOKEN: ${{ github.token }}
+          PREV_TAG: ${{ needs.detect-changes.outputs.prev_tag }}
         run: |
-          CURRENT_TAG="${GITHUB_REF_NAME}"
-          PREV_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 10 --json tagName --jq '.[].tagName' | grep '^v' | grep -v "^${CURRENT_TAG}$" | head -1)
+          # rust_changed=false means "no Rust change since the version-sorted
+          # previous tag", so the binaries come from exactly that tag. The newest
+          # created release can belong to another line (a 4.1.x stable made after
+          # a 4.2 beta) and must never be the source.
+          if [ -z "$PREV_TAG" ]; then
+            echo "::error::detect-changes gave no prev_tag, refusing to guess a release to reuse"
+            exit 1
+          fi
           echo "Downloading binaries from $PREV_TAG"
           echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
 

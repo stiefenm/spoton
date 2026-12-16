@@ -6231,6 +6231,40 @@ subtest 'd08-refused-title-suspected-category' => sub {
     unlike($body, qr/Control: dispatch play/, '93-04: an unrelated line stays out of the category');
 };
 
+# 97.1.1-02: the 4.1.1 Christmas greeting gets its own category, so the rig runs of plan 97.1.1-02 count shown/skipped/failed from
+# an extract instead of hand-grepping. Review IN-08: the fixtures are the real line forms of the rig run 9711-02-T0-261216-1340
+# (decision lines from _line, the failure line from _fire), re-dated to the helper's 2026-10-26, plus the WR-01 decision form.
+subtest '97.1.1-christmas-greeting-category' => sub {
+    my $hdr = 'server.log: 97.1.1 Christmas greeting (Christmas greeting: <shown|skipped|failed|repeat> ...; decision, repeat and failure lines)';
+    my @lines = (
+        '[26-10-26 12:00:05.0007] Plugins::SpotOn::ChristmasGreeting::_fire (271) Christmas greeting: failed stage=show error=Undefined subroutine &Plugins::SpotOn::PlayerMessage::show called at /usr/share/squeezeboxserver/Plugins/SpotOn/ChristmasGreeting.pm line 78. (02:00:00:5a:11:01)',
+        '[26-10-26 12:00:05.0008] Plugins::SpotOn::ChristmasGreeting::_line (288) Christmas greeting: shown reason=keyword date=2026-12-20 pref=1 keyword=1 draw=- members=1 material=0 reached=1 title="All I Want for Christmas Is You" (02:00:00:5a:11:01)',
+        '[26-10-26 12:00:07.0020] Plugins::SpotOn::ChristmasGreeting::_line (288) Christmas greeting: skipped reason=repeat date=2026-12-20 pref=1 keyword=1 draw=- members=1 material=- title="All I Want for Christmas Is You" (02:00:00:5a:11:01)',
+        '[26-10-26 12:00:08.0000] Plugins::SpotOn::ChristmasGreeting::_line (300) Christmas greeting: failed reason=show date=2026-12-20 pref=1 keyword=1 draw=- members=2 material=1 reached=0 title="Last Christmas" (02:00:00:5a:11:01)',
+        # D-10: the repeat forms (ChristmasGreeting.pm _repeat / _rline)
+        '[26-10-26 12:00:08.5000] Plugins::SpotOn::ChristmasGreeting::_repeat (420) Christmas greeting: repeat held reason=paused n=0 date=2026-12-20 title="All I Want for Christmas Is You" (02:00:00:5a:11:01)',
+        '[26-10-26 12:00:09.0000] Plugins::SpotOn::ChristmasGreeting::_repeat (431) Christmas greeting: repeat shown n=1 date=2026-12-20 members=1 material=1 reached=1 title="All I Want for Christmas Is You" (02:00:00:5a:11:01)',
+        '[26-10-26 12:00:09.5000] Plugins::SpotOn::ChristmasGreeting::_rline (445) Christmas greeting: repeat ended reason=stopped n=1 date=2026-12-20 title="All I Want for Christmas Is You" (02:00:00:5a:11:01)',
+    );
+    my $srv = $d34_write->($d34_unrelated, @lines);
+    my $dmn = $d34_write->();
+    my ($exit, $stdout, $stderr) = run_perl_tool($extract_run_script,
+        [ '02:00:00:5a:11:01', '12:00:00', '12:00:10', '--server-log', $srv, '--daemon-log', $dmn, '--date', '2026-10-26' ],
+        SUDO_BIN => '/bin/true');
+    unlink($srv, $dmn);
+    is($exit, 0, '97.1.1: extract-run.pl exits 0') or diag("stderr: $stderr");
+    my $body = $d34_section->($stdout, $hdr);
+    like($body, qr/Christmas greeting: failed stage=show error=Undefined subroutine /, '97.1.1: the failure line (WARN, failed stage=) lands in the category');
+    like($body, qr/Christmas greeting: shown reason=keyword date=2026-12-20 pref=1 keyword=1 draw=- members=1 material=0 reached=1 title="All I Want for Christmas Is You" \(02:00:00:5a:11:01\)/,
+        '97.1.1: the shown decision line lands in the category');
+    like($body, qr/Christmas greeting: skipped reason=repeat /, '97.1.1: the skipped decision line lands in the category');
+    like($body, qr/Christmas greeting: failed reason=show .* members=2 /, '97.1.1: the failed reason=show decision line lands in the category');
+    like($body, qr/Christmas greeting: repeat held reason=paused n=0 /, '97.1.1 D-10: the paused repeat line lands in the category');
+    like($body, qr/Christmas greeting: repeat shown n=1 .* reached=1 /, '97.1.1 D-10: the shown repeat line lands in the category');
+    like($body, qr/Christmas greeting: repeat ended reason=stopped n=1 /, '97.1.1 D-10: the ended repeat line lands in the category');
+    unlike($body, qr/Control: dispatch play/, '97.1.1: an unrelated line stays out of the category');
+};
+
 # ============================================================
 # 90-02 (GAP-02): the PR #212 evidence lines and the untimed shim startup section. SYNTHETIC input, real line FORMS: the
 # server.log lines are the Control.pm / Squeezebox.pm format strings as written in the tree (the leftover-connect subtest
