@@ -296,6 +296,20 @@ use constant HOLD_MAX_S     => 180;
 use constant RESUME_DECIDE_MS => 200;
 use constant RESUME_DUE_MAX_S => 10;
 
+# 97.3-02 (D-01 item 2, GH #230 rule for Soloist): a hand-over whose session reads paused and never reported
+# playing gets `stop paused-start` this long after its `start` (_pausedStartStep/_pausedStartFire) -- the librespot
+# helper's PAUSED_START_STOP_AFTER (librespot-spoton/src/connect.rs, 8 s: twice the slow resume gap of a normal
+# transfer). A session that reports playing inside the window never gets it.
+use constant PAUSED_START_SETTLE_S => 8;
+# 97.3-06 (re-review R1-WR-02, user 2026-12-17 "Eng nachbessern + Testlauf (Empfohlen)"; value: re-review R2-WR-01,
+# user 2026-12-17 "2 Sekunden (Empfohlen)"): a running daemon reports the handed-over item's state BEFORE
+# `device_changed true`. In the measurement archive (347 hand-overs) 48 paused reports of the item sit 0.54 to under
+# 0.9 s before it, one 1.38 s (84-15-discrim-261011-004516-skip-lms, the only one that stays paused past the deadline)
+# and one 1.56 s (reports `buffering` 0.02 s after). A paused report of the same item at most this long before the
+# hand-over seeds the watch; any later report (`buffering`, `playing`) still decides. Not above 3 s: Browse runs carry
+# a recorder snapshot `paused` 3.0 s before the daemon's own activation.
+use constant PAUSED_START_SEED_S => 2;
+
 # 83.1-02 Task 2 (D-04/D-05): the split-brain ladder's shared attempt cap --
 # the watchdog's single attempt (_connectResync('watchdog')) and
 # _checkSplitBrain's own ticker-sighting attempts count against ONE shared
@@ -902,6 +916,7 @@ sub shutdown {
     delete $self->observed->{connectContinue};    # 95-14 SA-1: kept out of _earlyEndClear, which only runs while the mode is not connect (review IN-01)
     Slim::Utils::Timers::killTimers($self, \&_t1Fire);
     Slim::Utils::Timers::killTimers($self, \&_watchdogRound2);
+    $self->_pausedStartDrop;    # 97.3-06 (review WR-03): the paused-start deadline does not outlive the instance
     # 79-51 runaway D1: a held resume does not outlive the instance (the 82-46 rule).
     Slim::Utils::Timers::killTimers($self, \&_resumeDueFire);
     delete $self->observed->{resumeDue};
@@ -1740,6 +1755,16 @@ sub _watchdogRound2 {
         # arm for a NEW uri).
         my $cw = $self->observed->{connectWatchdog};
         return unless $cw && $cw->{uri} eq $uri;
+
+        # 97.3-06 (review WR-02): a watched hand-over that reads paused and never played is no hang -- LMS was not
+        # re-opened because there is nothing to play (a start the restart gate suppressed, or the paused-start
+        # stopped it). A `change` here would open LMS at 0:00 against the paused daemon.
+        if (my $ps = $self->observed->{pausedStart}) {
+            if ($self->_pausedStartReads($ps)) {
+                delete $self->observed->{connectWatchdog};
+                return;
+            }
+        }
 
         my $mac = $self->mac // '?';
         $log->warn("Control: connect watchdog -- LMS did not re-open $uri within "
@@ -5393,6 +5418,8 @@ sub onEvent {
     $self->$handler($msg, $class, $detail);
     # 79-51 runaway D1: a new-title release goes out AFTER the deciding frame's own start/change.
     $self->_resumeDuePost($msg);
+    # 97.3-02: after the frame's own start (if any) and its status report -- arms or drops the paused-start deadline.
+    $self->_pausedStartStep;
 
     # inaktiver-player-steuert-fern: a take-over in flight completes on the
     # FIRST frame that leaves the daemon active -- device_changed(true) is
@@ -5750,6 +5777,7 @@ sub _resumeDuePost {
 # ---------------------------------------------------------------------------
 sub _noteReportedStatus {
     my ($self, $status) = @_;
+    $self->_pausedStartNote($status);    # 97.3-02/97.3-06: the paused-start watch reads every own report first
     return unless defined $status && $status =~ /^(?:playing|paused|stopped|idle)$/;
     my $o    = $self->observed;
     my $prev = $o->{reportedStatus};
@@ -8473,6 +8501,11 @@ sub _onFrameDeviceChanged {
                 );
             }
 
+            # 97.3-02 (D-01 item 2): a hand-over is watched for a paused start (its `start` goes out below or on
+            # the next item frame). 97.3-06 (review WR-01): a reactivation too -- its `resume` re-opens LMS whatever
+            # the daemon reports, and a stale marker sends fresh hand-overs down that branch as well.
+            $self->_pausedStartWatch;
+
             if (!$reactivation && defined $self->observed->{track}) {
                 my $tid = _trackIdOf($self->observed->{track});
                 # 84-02 C4-c: the transfer-in enters the title mid-way and no
@@ -8585,6 +8618,7 @@ sub _onFrameDeviceChanged {
             # requestPause, and that `pause` must meet the send gate
             # instead of pausing the device that just took the session.
             $self->observed->{is_active} = 0; delete $self->observed->{leftBrowseUri}; # 84.1-08 WR-01: a lost session ends the stop-leave episode in any mode
+            $self->_pausedStartDrop;    # 97.3-02: the watched hand-over ended
             delete $self->observed->{leftBrowsePlanted};    # 84.2-05: a lost session ends the episode in any mode
             if ($self->mode eq 'connect') {
                 # D-D1: emit BEFORE release -- Connect.pm's stop('inactive')
@@ -9172,6 +9206,124 @@ sub _classify {
 }
 
 
+# 97.3-02 (D-01 item 2, todo 2026-12-15-soloist-paused-transfer-lms-plays-at-zero): the GH #230 rule for Soloist.
+# The Spotify app can hand a PAUSED session to the player (rig 97.1-14 after a pairing: device_changed, then the item
+# frame with `paused: true`). The transfer-in emits `start` as for any hand-over, LMS opens the entry and sits at play
+# 0:00 (INITIAL buffering, the daemon sends no audio) -- and that "stream active" held the pairing restart until the
+# user pressed Stop. librespot's helper answers such a start with `stop paused-start` after PAUSED_START_STOP_AFTER;
+# Connect.pm's 92-06 branch then sends LMS a `stop` (never `pause 1`, which LMS discards while buffering) and remembers
+# the session as paused, and the app's Play re-enters through the resume handler. Control sends the same verb:
+#   _pausedStartWatch  at every transfer-in (97.3-06 WR-01: a reactivation too): the watch; its status is `paused`
+#                      only for a paused report of the item at most PAUSED_START_SEED_S old (R1-WR-02), and a
+#                      `playing` just before the hand-over counts as played (R1-IN-01);
+#   _noteReportedStatus feeds it the daemon's own reports after the hand-over, `buffering` included (97.3-06 CR-01;
+#                      `playing` once = the session played, never a paused-start);
+#   _pausedStartStep   after every frame: the session's `start` is out and it reads paused -> arm the one-shot
+#                      PAUSED_START_SETTLE_S deadline; it stops reading paused -> disarm; out of connect -> drop;
+#   _pausedStartFire   at the deadline, same session, still paused and never played, transport up: one
+#                      `stop paused-start`, and the start's Connect watchdog stands down (97.3-06 WR-02).
+# One per session: `done` stays until the next transfer-in, the session end (is_active false) or leaveConnect;
+# shutdown drops the watch, a closed transport disarms it until the reconnect snapshot reports again (97.3-06 WR-03).
+sub _pausedStartWatch {
+    my $self = shift;
+    $self->_pausedStartDrop;
+    my $o = $self->observed;
+    # 97.3-06 (review CR-01): no general seed from observed.reportedStatus -- that is the report from BEFORE the
+    # hand-over. Re-review R1-WR-02 narrows it back in: a `paused` report of the handed-over item at most
+    # PAUSED_START_SEED_S old (the warm daemon's order) seeds `paused`; a later `buffering`/`playing` disarms.
+    my $last = $o->{lastOwnReport};
+    my $seed = ($last && $last->{status} eq 'paused'
+        && defined $last->{track} && defined $o->{track} && $last->{track} eq $o->{track}
+        && Time::HiRes::time() - $last->{at} <= PAUSED_START_SEED_S) ? 'paused' : undef;
+    # re-review R1-IN-01: a `playing` reported just before the hand-over counts as played (a report from before the
+    # hand-over may PREVENT a paused-start, the safe direction).
+    my $played = (($o->{reportedStatus} // '') eq 'playing') ? 1 : 0;
+    $o->{pausedStart} = { status => $seed, played => $played };
+    return;
+}
+
+# _pausedStartNote($self, $status) -- 97.3-02: the watched hand-over follows the daemon's own reports only (a
+# track_changed's synthetic `playing` in observed.status is no report); one `playing` and the session never gets a
+# paused-start. 97.3-06 (review CR-01): `buffering` counts here (never in observed.reportedStatus, 90.1-07): a
+# session that loads to play reports it and must not be stopped because its `playing` comes after the deadline. In
+# 84.3-c5-hit1 and 84-01 hold-build (paused hand-overs, re-review R2-IN-01) it is the app's Play that buffers.
+sub _pausedStartNote {
+    my ($self, $status) = @_;
+    return unless defined $status && $status =~ /^(?:playing|paused|stopped|idle|buffering)$/;
+    # 97.3-06 R1-WR-02: the last own report with its time and item, for the seed of the next hand-over
+    $self->observed->{lastOwnReport} = { status => $status, at => Time::HiRes::time(), track => $self->observed->{track} };
+    my $ps = $self->observed->{pausedStart} or return;
+    $ps->{status} = $status;
+    $ps->{played} = 1 if $status eq 'playing';
+    return;
+}
+
+sub _pausedStartDrop {
+    my $self = shift;
+    Slim::Utils::Timers::killTimers($self, \&_pausedStartFire);
+    delete $self->observed->{pausedStart};
+    return;
+}
+
+# _pausedStartReads($self, $ps) -- the watched session reads paused and never reported playing.
+sub _pausedStartReads {
+    my ($self, $ps) = @_;
+    return (!$ps->{played} && ($ps->{status} // '') eq 'paused') ? 1 : 0;
+}
+
+# _pausedStartLive($self) -- the watched session is still the player's Connect session.
+sub _pausedStartLive {
+    my $self = shift;
+    return ($self->mode eq 'connect') ? 1 : 0;
+}
+
+sub _pausedStartStep {
+    my $self = shift;
+    my $ps = $self->observed->{pausedStart} or return;
+    return if $ps->{done};
+    if (!$self->_pausedStartLive) {
+        $self->_pausedStartDrop;
+        return;
+    }
+    my $session = $self->observed->{startEmittedFor};
+    return unless defined $session;
+    if ($self->_pausedStartReads($ps)) {
+        return if defined $ps->{armed};
+        $ps->{armed} = $session;
+        Slim::Utils::Timers::killTimers($self, \&_pausedStartFire);
+        Slim::Utils::Timers::setTimer($self, Time::HiRes::time() + PAUSED_START_SETTLE_S, \&_pausedStartFire);
+        main::DEBUGLOG && $log->is_debug && $log->debug(
+            "Control: transfer-in reads paused -- paused-start deadline armed (" . PAUSED_START_SETTLE_S . " s, "
+            . ($self->mac // '?') . ")"
+        );
+    }
+    elsif (defined $ps->{armed}) {
+        delete $ps->{armed};
+        Slim::Utils::Timers::killTimers($self, \&_pausedStartFire);
+    }
+    return;
+}
+
+sub _pausedStartFire {
+    my $self = shift;
+    my $ps = $self->observed->{pausedStart} or return;
+    my $armed = delete $ps->{armed};
+    return if $ps->{done} || !defined $armed;
+    return unless $self->_pausedStartLive;
+    return unless ($self->observed->{startEmittedFor} // '') eq $armed;
+    return unless $self->_pausedStartReads($ps);
+    return unless $self->observed->{wsConnected};    # 97.3-06 (review WR-03): never over a closed transport
+    $ps->{done} = 1;
+    main::INFOLOG && $log->is_info && $log->info(
+        "Control: transfer-in of a paused session - sending stop paused-start (" . ($self->mac // '?') . ")"
+    );
+    # 97.3-06 (review WR-02): the start's Connect watchdog would re-open LMS 2 s later (`change`) against the
+    # paused daemon; the paused session needs no re-open.
+    $self->_cancelConnectWatchdog;
+    $self->_emit('stop', 'paused-start');
+    return;
+}
+
 # _emitStart($self, $id) -- 1:1 from SoloistWS::_emitStart:925-933. Fires at
 # most once per Connect session -- observed.startEmittedFor persists across
 # a transport loss (_transportClosed does NOT clear it) so a WS reconnect
@@ -9551,6 +9703,13 @@ sub _transportClosed {
     delete $self->observed->{track};
     delete $self->observed->{status};
     delete @{ $self->observed }{qw(reportedStatus wakeEdge)};    # 90.1-07: a reconnect snapshot is no app action
+    delete $self->observed->{lastOwnReport};    # 97.3-06 R1-WR-02: no seed from a closed connection
+    # 97.3-06 (review WR-03): the paused-start deadline belongs to the closed connection; the watch stays (same
+    # session) without its status, so the reconnect snapshot decides again.
+    if (my $ps = $self->observed->{pausedStart}) {
+        Slim::Utils::Timers::killTimers($self, \&_pausedStartFire);
+        delete @{$ps}{qw(armed status)};
+    }
     delete $self->observed->{anchor};
     delete $self->observed->{postSeekCheck};    # S1: the check belonged to the closed connection
     Slim::Utils::Timers::killTimers($self, \&_postSeekCheckFire);
@@ -10709,6 +10868,7 @@ sub leaveConnect {
 
     # A tap-back is a fresh session -- it gets 'start', not 'resume'.
     delete $self->observed->{startEmittedFor};
+    $self->_pausedStartDrop;    # 97.3-02
     $self->_reloadForget;    # 79-52
 
     # T-84.1-29/T-84.1-30: the pending-state marker the re-adoption

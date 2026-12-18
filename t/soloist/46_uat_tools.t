@@ -6775,6 +6775,7 @@ subtest 'extract-run-92' => sub {
     for my $lit ('Connect session ended (device inactive)', 'Session end: ', 'power-off cancelled', 'power-off skipped',
                  'was on before Connect', 'GH #230 WR-02: ', 'LMS never started - stopping instead of pausing',
                  'paused-start ignored - ', 'standing on its own Connect entry - re-entering Connect',
+                 "standing on another title's entry - re-entering Connect",    # 97.3-06 re-review R2-IN-03
                  'Ignoring stop event while starting new track',
                  'paused-start while LMS rebuffers on its own Connect stream - stopping instead of pausing',
                  'paused-start - LMS is already not playing its own Connect stream, session remembered as paused') {
@@ -6803,6 +6804,7 @@ subtest 'extract-run-92' => sub {
         never   => "${pfx}3.1000] Plugins::SpotOn::Connect::_connectEvent (3313) GH #230: transfer arrived paused and LMS never started - stopping instead of pausing: $mac",
         pignore => "${pfx}3.2000] Plugins::SpotOn::Connect::_connectEvent (3306) GH #230: paused-start ignored - $mac holds no Connect claim",
         reenter => "${pfx}3.3000] Plugins::SpotOn::Connect::_onResume (2485) GH #230: resume on a stopped player standing on its own Connect entry - re-entering Connect via playlist play: $mac",
+        reentf  => "${pfx}3.3500] Plugins::SpotOn::Connect::_onResume (2707) GH #230: resume on a stopped player standing on another title's entry - re-entering Connect via playlist play: $mac",
         newtr   => "${pfx}3.4000] Plugins::SpotOn::Connect::_connectEvent (2727) Ignoring stop event while starting new track",
         wr04a   => "${pfx}3.5000] Plugins::SpotOn::Connect::_connectEvent (3331) GH #230: paused-start while LMS rebuffers on its own Connect stream - stopping instead of pausing: $mac",
         wr04b   => "${pfx}3.6000] Plugins::SpotOn::Connect::_connectEvent (3340) GH #230: paused-start - LMS is already not playing its own Connect stream, session remembered as paused: $mac",
@@ -6815,7 +6817,7 @@ subtest 'extract-run-92' => sub {
         other  => "2026-11-20 12:00:08.000: heartbeat ok",
     );
     my ($exit, $stdout, $stderr) = $p90_run->(
-        server => [ map { $sl{$_} } qw(ended lost wason cancel skip defer restart d05 wr02 never pignore reenter newtr wr04a wr04b other) ],
+        server => [ map { $sl{$_} } qw(ended lost wason cancel skip defer restart d05 wr02 never pignore reenter reentf newtr wr04a wr04b other) ],
         daemon => [ map { $dl{$_} } qw(lost paused drop other) ],
     );
     is($exit, 0, '92-11 X92: extract-run runs (exit 0)') or diag("stderr: $stderr");
@@ -6830,7 +6832,7 @@ subtest 'extract-run-92' => sub {
     # X92-1: server.log
     ok(index($body{end}, $sl{$_}) >= 0, "92-11 X92-1: the '$_' line is printed in the session-end category") for qw(ended lost wason cancel skip);
     ok(index($body{defer}, $sl{$_}) >= 0, "92-11 X92-1: the '$_' line is printed in the deferral category") for qw(defer restart d05);
-    ok(index($body{paus}, $sl{$_}) >= 0, "92-11 X92-1: the '$_' line is printed in the #230 category") for qw(wr02 never pignore reenter newtr wr04a wr04b);
+    ok(index($body{paus}, $sl{$_}) >= 0, "92-11 X92-1: the '$_' line is printed in the #230 category") for qw(wr02 never pignore reenter reentf newtr wr04a wr04b);
     for my $c (qw(end defer paus)) {
         ok(index($body{$c}, $sl{other}) < 0, "92-11 X92-1: an ordinary Connect line stays out of the '$c' category");
     }
@@ -6841,7 +6843,7 @@ subtest 'extract-run-92' => sub {
     my ($e2, $o2) = $p90_run->(server => [], daemon => []);
     is($e2, 0, '92-11 X92: extract-run on empty logs runs (exit 0)');
     like($o2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$cat{$_}\E/, "92-11 X92: an empty window carries the not-found marker for '$_'") for sort keys %cat;
-    unlike($o2, qr/Connect session ended \(device inactive\)|Session end: |power-off cancelled|power-off skipped|was on before Connect|deferred - stream active|- restarting daemon|restarting now \(D-05\)|GH #230 WR-02: |LMS never started - stopping instead of pausing|paused-start ignored - |standing on its own Connect entry|Ignoring stop event while starting new track|stop inactive marked lost|paused start: no Playing within|paused start expiry dropped/,
+    unlike($o2, qr/Connect session ended \(device inactive\)|Session end: |power-off cancelled|power-off skipped|was on before Connect|deferred - stream active|- restarting daemon|restarting now \(D-05\)|GH #230 WR-02: |LMS never started - stopping instead of pausing|paused-start ignored - |standing on its own Connect entry|standing on another title.s entry|Ignoring stop event while starting new track|stop inactive marked lost|paused start: no Playing within|paused start expiry dropped/,
         '92-11 X92-3: no title carries a literal its pattern matches');
     # X92-3: the 90.1-07 entry is still the last server.log category (its section is followed by the remainder line)
     my $xr = _slurp("$project_dir/tools/uat/extract-run.pl");
@@ -7432,6 +7434,48 @@ subtest 'extract-run-97-1-close-track' => sub {
     ok(index($rsec, 'boundary_reply:') < 0, '97.1-07 CT-12: the boundary_reply line of the same request stays out (near-miss)');
     like($stdout4, qr/^--- \Q$p9707_rcpt\E[^\n]*\(Anzahl: 2 im Fenster/m, '97.1-07 CT-13: the receipt section header counts 2');
 };
+
+# 97.3-03 (D-01 item 3, todo 2026-12-15-soloist-album-gapless-after-stale-session): the stale session start gets a section of its own. The
+# three line kinds after `became active device` on a daemon that still held a paused leftover session: `current track is unplayable ..`,
+# `AdvanceStuck detected, reason: ..` and the `normalization: album|track` line of the opened title. The text after the time is copied from
+# the real X1 log (97.1-meas97-xfade-x1-1-261215-1722, 020000860002-soloist.log lines 987, 988, 1003). The 96.4 transition decision
+# `getAudioTransition: gapless (album)` stays in its own section (near-miss).
+my $p9733_ss = 'Daemon-Log: 97.3 stale session signs (unplayable / AdvanceStuck) and the normalization mode of every title open';
+
+subtest 'extract-run-97-3-stale-session' => sub {
+    my $d = '2026-11-20 12:00:03.000: ';
+    my @real = (
+        "${d}current track is unplayable, marking last_start_reason unusable",
+        "${d}AdvanceStuck detected, reason: unplayable",
+        "${d}        normalization: album",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->( daemon => \@real );
+    is($exit, 0, '97.3-03 SS-0: extract-run runs on the daemon lines (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $p9733_ss);
+    ok(index($sec, 'current track is unplayable, marking last_start_reason unusable') >= 0
+        && index($sec, 'AdvanceStuck detected, reason: unplayable') >= 0
+        && index($sec, 'normalization: album') >= 0
+        && $stdout =~ /^--- \Q$p9733_ss\E[^\n]*\(Anzahl: 3 im Fenster/m,
+        '97.3-03 SS-1: the unplayable, AdvanceStuck and normalization album lines print in the stale session section, header count 3');
+
+    my @mix = (
+        "${d}        normalization: track",
+        "${d}getAudioTransition: gapless (album)",
+    );
+    my ($exit2, $stdout2) = $p90_run->( daemon => \@mix );
+    my $sec2 = $p90_section->($stdout2, $p9733_ss);
+    ok(index($sec2, 'normalization: track') >= 0 && index($sec2, 'getAudioTransition') < 0
+        && index($p90_section->($stdout2, $p971_gat), 'getAudioTransition: gapless (album)') >= 0,
+        '97.3-03 SS-2: the normalization track line prints too; the gapless (album) decision stays in the 96.4 section, not in this one (near-miss)');
+
+    my ($exit3, $stdout3) = $p90_run->( daemon => [ "${d}became active device" ] );
+    like($stdout3, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p9733_ss\E/, '97.3-03 SS-3: a window without such lines prints the absence text');
+};
+
+{
+    ok((grep { index($p9733_ss, $_) >= 0 } ('current track is unplayable', 'AdvanceStuck detected, reason: ', 'normalization: ')) == 0,
+        '97.3-03 SS-4: the section title carries none of the matched literals');
+}
 
 # quick 261213-nv4: every log input of extract-run.pl (--server-log, --daemon-log, --squeezelite-log) is read from `<f>.zst` when `<f>` is
 # absent (the rig archives and the log pull store logs as .zst). The inputs are SYNTHETIC lines in the forms of the 97.1-01 subtests above;

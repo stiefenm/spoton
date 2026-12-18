@@ -1,6 +1,6 @@
 package Plugins::SpotOn::ChristmasGreeting;
 
-# Plugins::SpotOn::ChristmasGreeting -- the Christmas greeting of 4.1.1 (97.1.1).
+# Plugins::SpotOn::ChristmasGreeting -- the Christmas greeting of 4.2 (97.1.1).
 #
 # From 20 to 26 December (server local date) a SpotOn title start shows a short
 # player message, "Merry Christmas from SpotOn!" in the player's language:

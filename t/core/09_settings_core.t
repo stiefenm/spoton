@@ -1668,6 +1668,66 @@ sub resolve_raw_route {
 }
 
 # ============================================================
+# 97.3-06 (forum #472): the Volume Normalization checkbox drives Soloist too since 97.1-11 (audio.normalize_v2,
+# follow_setting), so it must not sit inside a #librespot-fields block, which the page renders display:none for
+# backend == 'soloist' (and the dropdown script hides live). Binary Status, Bitrate and Streaming Mode stay
+# librespot-only. The blocks are found by div depth from each `<div id="librespot-fields"` to its own `</div>`.
+# ============================================================
+{
+    my $html_file = "$project_dir/Plugins/SpotOn/HTML/EN/plugins/SpotOn/settings/basic.html";
+    open(my $fh, '<:encoding(UTF-8)', $html_file) or die "Cannot open basic.html: $!";
+    my $html = do { local $/; <$fh> };
+    close($fh);
+
+    my @blocks;    # [start, end) of every #librespot-fields div
+    while ($html =~ /<div id="librespot-fields"([^>]*)>/g) {
+        my ($start, $attrs) = ($-[0], $1);
+        my $depth = 1;
+        pos($html) = $+[0];
+        while ($depth > 0 && $html =~ /(<div\b|<\/div>)/g) {
+            $depth += ($1 eq '</div>') ? -1 : 1;
+        }
+        push @blocks, [ $start, pos($html), $attrs ];
+        pos($html) = $start + 1;
+    }
+    ok(@blocks >= 1, '97.3-06 NORM-1 setup: the page has #librespot-fields blocks (' . scalar(@blocks) . ')');
+    ok((grep { $_->[2] =~ /IF backend == 'soloist' %\]display:none/ } @blocks) == @blocks,
+        '97.3-06 NORM-1 setup: every #librespot-fields block renders display:none for backend soloist');
+    my $inside = sub {
+        my ($needle) = @_;
+        my $at = index($html, $needle);
+        return undef if $at < 0;
+        return (grep { $at > $_->[0] && $at < $_->[1] } @blocks) ? 1 : 0;
+    };
+    is($inside->('id="pref_normalization"'), 0,
+        '97.3-06 NORM-1: the normalization checkbox is outside every #librespot-fields block (visible for Soloist, forum #472)');
+    is($inside->('title="PLUGIN_SPOTON_NORMALIZATION"'), 0, '97.3-06 NORM-1: ... with its whole setting row');
+    is($inside->($_), 1, "97.3-06 NORM-2: $_ stays librespot-only")
+        for ('title="PLUGIN_SPOTON_BINARY_STATUS"', 'id="pref_bitrate"', 'id="pref_streamingMode"');
+    my ($toggleComment) = $html =~ m{(// Phase 71/72 \(D-08/D-07\): live backend dropdown toggle.*?\(function\(\) \{)}s;
+    (my $flat = $toggleComment // '') =~ s{\n\s*//\s*}{ }g;
+    my ($list) = $flat =~ /librespot-only fields \(([^)]*)\)/;
+    ok(defined $list && $list !~ /normalization/i,
+        '97.3-06 NORM-3: the dropdown script comment no longer lists normalization among the librespot-only fields');
+
+    # NORM-4 (re-review R1-IN-02): Soloist users see the help text now; its PCM/OGG sentence is librespot's mechanism
+    # (resolvePassthroughForClient returns 0 for Soloist), so every language names librespot right before it.
+    open(my $sfh, '<:encoding(UTF-8)', "$project_dir/Plugins/SpotOn/strings.txt") or die $!;
+    my $strings = do { local $/; <$sfh> };
+    close($sfh);
+    my ($desc) = $strings =~ /^PLUGIN_SPOTON_NORMALIZATION_DESC\n((?:\t[^\n]*\n)+)/m;
+    my @langs = ($desc // '') =~ /^\t([A-Z]{2})\t/mg;
+    is(scalar(@langs), 11, '97.3-06 NORM-4 setup: the help text has 11 languages');
+    for my $line (split /\n/, $desc // '') {
+        my ($lang, $text) = $line =~ /^\t([A-Z]{2})\t(.*)$/ or next;
+        my ($pcmSentence) = $text =~ /([^.]*\bPCM\b[^.]*OGG[^.]*\.)/;
+        ok(defined $pcmSentence && $pcmSentence =~ /librespot/,
+            "97.3-06 NORM-4: $lang names librespot in the PCM/OGG sentence");
+        ok($text !~ /[\x{2013}\x{2014}]/, "97.3-06 NORM-4: $lang uses no en or em dash");
+    }
+}
+
+# ============================================================
 # 85-11 Task 2 (D-23): the settings handler takes the discover-folder intake
 # on every page load and hands its verdict to the template as discoverResult
 # (imported) / discoverError (refused). (0, 'none') -- nothing dropped -- is

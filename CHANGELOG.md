@@ -5,6 +5,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.0-beta.11] - 2026-12-18
+
+**Installing this beta.** This is the eleventh beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta11 as an update over 4.2.0beta10 and the earlier betas, and over 4.1.0. Restart LMS after the update.
+
+### Fixed
+- **Soloist: when the Spotify app hands a paused session to a player (for example right after its pairing), LMS no longer shows the player as playing at 0:00 without sound.**
+- **Christmas greeting: the setting's help text now says that a greeted title shows the greeting again every 60 seconds.**
+- **SpotOn Settings: the Volume Normalization setting was hidden when Soloist was selected.** It now shows for both librespot and Soloist.
+
+### Known issues
+- **Soloist with Crossfade on: if the Spotify account still holds a paused session from earlier, the first title changes of a new Browse session can play without crossfade.**
+- **Soloist with Crossfade off in the Spotify app: Soloist itself adds a half-second pause between titles from different albums.** It was measured at 500 ms; with normal music it is rarely noticeable.
+- **Soloist with Spotify Connect: a title that ends less than 12 seconds after you moved the position in LMS can still be followed by the short silence.** SpotOn does not hand the player its reserve for such a title end.
+- **Soloist with Spotify Connect: on a player that does not report its buffered audio correctly, the short silence can come back after about 30 titles in a row.** On such a player SpotOn limits the reserve it hands over, and every title end takes some of it away. The silence can then return until the next start, skip or seek in LMS.
+- **Soloist with Spotify Connect: after a real loss of the reserve the next title end can still be followed by the short silence.** When the player loses its reserve right after SpotOn has filled it (a drop-out of the audio output, a reconnect to Spotify), SpotOn cannot tell that from a wrong report of the player. The next title end then gets only a small reserve, so the short silence can occur once, and the full reserve is back as soon as the report of the player shows the reserve again. When the reserve was lost completely, or a part of it is lost at every title end, SpotOn holds the reserve back until the next start, skip or seek in LMS. A seek in the Spotify app may do the same; that was not measured.
+- **Soloist with Spotify Connect: a player that resamples its output gets no reserve.** SpotOn reads the buffer of such a player as fuller than it is, so the short silence can remain there.
+- **Soloist with Spotify Connect: the progress display of the Spotify app runs ahead of the sound.** With the reserve the display runs about 3 seconds ahead of the sound as a rule, and up to about 4.5 seconds ahead after a jump in the title; on a player whose wrong buffer report SpotOn does not detect, it can be ahead by more.
+
 ## [4.2.0-beta.10] - 2026-12-16
 
 **Installing this beta.** This is the tenth beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta10 as an update over 4.2.0beta9 and the earlier betas, and over 4.1.0. Restart LMS after the update.

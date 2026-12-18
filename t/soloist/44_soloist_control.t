@@ -13611,6 +13611,503 @@ sub _d02_setup {
 }
 
 # ============================================================
+# 97.3-02 (D-01 item 2, todo 2026-12-15-soloist-paused-transfer-lms-plays-at-zero): the Spotify app hands
+# a PAUSED session to the Soloist player. Rig 97.1-14 pairing 261215-1928: device_changed (no track known
+# yet), then the item frame of the handed-over session with `paused: true` (daemon 18:08:31.228), Control's
+# `start` 19:08:31.2327, LMS at play 0:00 with no sound until the user's Stop. librespot's helper sends
+# `stop paused-start` 8 s after such a start (GH #230, PAUSED_START_STOP_AFTER, 92-05); Connect.pm's
+# 92-06 branch then stops LMS and remembers the session as paused. Control now sends the same verb.
+#   PT-1 paused at the start, still paused at the 8 s deadline -> start, then exactly one stop paused-start
+#   PT-2 a playing hand-over -> start only
+#   PT-3 the paused state reported only after the start -> exactly one, none after the session played
+#   PT-4 the app's Play after the paused-start -> resume, no second start
+#   PT-5 paused, playing 2 s later (inside the settle window) -> none, the deadline is dropped
+#   PT-6 a reactivation of a running session that reports paused -> one (97.3-06 review WR-01; was none)
+#   PT-7 the session leaves connect before the deadline (LMS plays a Browse title) -> none, the watch is dropped
+# ============================================================
+{
+    my $PT_URI = 'spotify:track:4oQIk7g86Y9Ma4ngSsILc0';
+    my $PT_ID  = '4oQIk7g86Y9Ma4ngSsILc0';
+    my $pt_state = sub {
+        my ($status, $pos) = @_;
+        return {
+            type      => 'playback_state',
+            status    => $status,
+            is_active => 1,
+            item      => { uri => $PT_URI },
+            position  => { position_ms => ($pos // 50733), timestamp_ms => int(Time::HiRes::time() * 1000),
+                           speed => ($status eq 'playing' ? 1 : 0) },
+        };
+    };
+    my $pt_setup = sub {
+        my ($tail, %o) = @_;
+        @Plugins::SpotOn::Connect::CLAIMS = (); $Plugins::SpotOn::Connect::ACTIVE = undef;
+        @Slim::Player::Client::EXECUTED = ();
+        @Slim::Utils::Timers::TIMERS = ();
+        my $mac = "aa:97:32:02:00:$tail";
+        my $client = Slim::Player::Client::getClient($mac);
+        $client->streamingSong(undef);
+        $client->playingSong(defined $o{lmsUrl} ? Slim::Player::Client::_StubSong->new($o{lmsUrl}) : undef);
+        return fresh_control(
+            mac      => $mac,
+            mode     => ($o{mode} // 'idle'),
+            observed => { wsConnected => 1, paired => 1, meta => {}, is_active => 0, %{ $o{observed} || {} } },
+        );
+    };
+    my $pt_verbs  = sub { map { join(' ', @{$_}[1 .. $#$_]) } grep { ($_->[0] // '') eq 'spottyconnect' } @Slim::Player::Client::EXECUTED };
+    my $pt_starts = sub { scalar grep { /^start / } $pt_verbs->() };
+    my $pt_pstops = sub { scalar grep { /^stop paused-start\b/ } $pt_verbs->() };
+    my $pt_fire   = sub { Slim::Utils::Timers::fire_due(Time::HiRes::time() + $_[0]); };
+    my $pt_device = { type => 'device_changed', is_active => 1, device_name => 'spoton-vm-b' };
+
+    # PT-1: the rig order -- device_changed with no track known, then the item frame that says paused
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('01');
+        $ctl->onEvent({ %$pt_device });
+        is($ctl->mode, 'connect', '97.3-02 PT-1 setup: the transfer-in enters connect');
+        $ctl->onEvent($pt_state->('paused'));
+        is($pt_starts->(), 1, '97.3-02 PT-1 setup: the item frame emits the start');
+        is_deeply([ map { [ @{$_}[0 .. 2] ] } grep { ($_->[0] // '') eq 'bind' } @Plugins::SpotOn::Connect::CLAIMS ],
+            [ [ 'bind', 'aa:97:32:02:00:01', 'transfer' ] ], '97.3-02 PT-1 setup: the claim is bound by the transfer as before');
+        $pt_fire->(7);
+        is($pt_pstops->(), 0, '97.3-02 PT-1: nothing before the 8 s settle deadline');
+        $pt_fire->(9);
+        my @v = $pt_verbs->();
+        is($pt_pstops->(), 1, '97.3-02 PT-1: still paused at the deadline -> exactly one stop paused-start');
+        my ($iStart) = grep { $v[$_] =~ /^start / } 0 .. $#v;
+        my ($iStop)  = grep { $v[$_] =~ /^stop paused-start\b/ } 0 .. $#v;
+        ok(defined $iStart && defined $iStop && $iStart < $iStop, '97.3-02 PT-1: the stop paused-start follows the start');
+        is($ctl->mode, 'connect', '97.3-02 PT-1: Control stays in connect (the claim stays, the app can resume)');
+        is($pt_starts->(), 1, '97.3-02 PT-1: no second start');
+    }
+
+    # PT-2: a playing hand-over -- start only (today's behaviour)
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('02');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('playing'));
+        $pt_fire->(9);
+        is($pt_starts->(), 1, '97.3-02 PT-2: a playing hand-over emits the start');
+        is($pt_pstops->(), 0, '97.3-02 PT-2: ... and no stop paused-start');
+    }
+
+    # PT-3: the track is known at the transfer-in (start right there), the paused state comes after it
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('03', observed => { track => $PT_URI });
+        $ctl->onEvent({ %$pt_device });
+        is($pt_starts->(), 1, '97.3-02 PT-3 setup: the transfer-in itself emits the start');
+        $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-02 PT-3: paused reported after the start -> exactly one stop paused-start');
+        $ctl->onEvent($pt_state->('paused'));    # the daemon's next ticker frame, still paused
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-02 PT-3: a later paused frame does not send a second one');
+        $ctl->onEvent({ type => 'playback_changed', status => 'playing' });
+        $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-02 PT-3: none after the session turned playing');
+    }
+
+    # PT-4: the app's Play after the paused-start -> the resume, no second start
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('04');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-02 PT-4 setup: the paused-start went out');
+        @Slim::Player::Client::EXECUTED = ();
+        $ctl->onEvent({ type => 'playback_changed', status => 'playing' });
+        $pt_fire->(0.5);    # the 79-51 resume decision window (RESUME_DECIDE_MS)
+        my @v = $pt_verbs->();
+        is(scalar(grep { /^resume \Q$PT_ID\E\b/ } @v), 1, '97.3-02 PT-4: the app Play sends the resume of the session title');
+        is($pt_starts->(), 0, '97.3-02 PT-4: ... and no second start');
+        is($pt_pstops->(), 0, '97.3-02 PT-4: ... and no further stop paused-start');
+    }
+
+    # PT-5: paused at the transfer-in, playing 2 s later -> none, the armed deadline is dropped
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('05');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(2);
+        is($pt_pstops->(), 0, '97.3-02 PT-5: nothing 2 s after the start (settle window)');
+        $ctl->onEvent({ type => 'playback_changed', status => 'playing' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-02 PT-5: playing inside the settle window -> no stop paused-start at all');
+        my $psFire = Plugins::SpotOn::Soloist::Control->can('_pausedStartFire');
+        is(scalar(grep { $_->[0] == $ctl && $psFire && $_->[2] == $psFire } @Slim::Utils::Timers::TIMERS), 0,
+            '97.3-02 PT-5: the paused-start deadline of this Control is no longer armed');
+    }
+
+    # PT-6: a reactivation (transfer away and back, LMS still on the session title), paused after it -> one
+    # (97.3-06 review WR-01: the reactivation is watched too; 97.3-02 had none)
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('06', lmsUrl => "spoton://track:$PT_ID",
+            observed => { track => $PT_URI, status => 'paused', reportedStatus => 'paused',
+                          startEmittedFor => $PT_URI, anchor => { position_ms => 50733 } });
+        $ctl->onEvent({ %$pt_device });
+        is_deeply([ map { (split / /)[0] } $pt_verbs->() ], [ 'seek', 'resume' ], '97.3-02 PT-6 setup: the reactivation sends seek + resume');
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-6: a paused reactivation gets exactly one stop paused-start (review WR-01; was 97.3-02 PT-6 none)');
+    }
+
+    # PT-7: the session leaves connect before the deadline (LMS plays a Browse title) -> none, the watch is gone
+    {
+        my ($ctl, $daemon, $ws) = $pt_setup->('07');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $ctl->requestTrack('spotify:track:2Browse0Title000000000x', 0, { source => 'getNextTrack', successCb => sub { } });
+        is($ctl->mode, 'browse', '97.3-02 PT-7 setup: the Browse request takes the player to browse');
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-02 PT-7: no stop paused-start once the session left connect');
+        ok(!defined $ctl->observed->{pausedStart}, '97.3-02 PT-7: the paused-start watch is dropped with the session');
+    }
+
+    # ------------------------------------------------------------
+    # 97.3-06 (Fable review of 97.3-02, CR-01 / WR-01..WR-04 / IN-01): the recorded frame order of real hand-overs.
+    # Both captures in t/fixtures/uat (and soloist/s04-connect-seek) are PAUSED hand-overs to a running daemon followed
+    # by the app's Play (re-review R2-IN-01: the runner transfers, waits and only then presses Play; the position stands
+    # still until `buffering`): `paused` of the item reported while the daemon is still INACTIVE, then
+    # `device_changed true`, then `buffering` when the Play comes, later `playing`. That paused report seeds the
+    # deadline (R1-WR-02, PAUSED_START_SEED_S); the `buffering` of the Play disarms it before it fires. A paused
+    # session whose Play comes after the deadline gets the stop and re-enters through `resume` (the designed path).
+    # The replay feeds the frames in file order and fires the timers at the recorded offsets.
+    #   PT-R1 84.3-c5-hit1 as recorded (app Play: buffering 4.59 s, playing 4.9 s after the hand-over) -> no stop
+    #   PT-R2 the same order with `playing` moved to 9.5 s (buffering stays at 4.59 s) -> no stop paused-start
+    #   PT-R3 84-01 hold-build as recorded (app Play: buffering 1.23 s, playing 45.6 s later) -> no stop
+    #   PT-6b a stale marker of an earlier session, no LMS title, a paused hand-over (reactivation) -> one
+    #   PT-8  after the paused-start the Connect watchdog does not re-open LMS (no `change`, record gone)
+    #   PT-9  shutdown inside the window -> nothing at the deadline, no timer left
+    #   PT-10 transport closed inside the window -> nothing; the reconnect snapshot (paused) arms again -> one
+    #   PT-11 the session's start marker changed under an armed deadline -> nothing
+    # ------------------------------------------------------------
+    my $pt_replay = sub {
+        my ($ctl, $file, %o) = @_;
+        my $path = ($file =~ m{/}) ? "$project_dir/t/fixtures/$file" : "$project_dir/t/fixtures/uat/$file";
+        open(my $fh, '<', $path) or die "fixture $file missing";
+        my @rec = map { JSON::PP->new->decode($_) } grep { /\S/ } <$fh>;
+        close($fh);
+        # start: the session end before the hand-over (device_changed false), else the first frame after the handshake
+        my ($iHand) = grep { ($rec[$_]{frame} // '') =~ /"device_changed".*"is_active":true/ } 0 .. $#rec;
+        die "$file: no hand-over" unless defined $iHand;
+        my ($i0) = reverse grep { $_ < $iHand && ($rec[$_]{frame} // '') =~ /"device_changed".*"is_active":false/ } 0 .. $#rec;
+        ($i0) = grep { ($rec[$_]{dir} // '') eq 'rx' } 0 .. $#rec unless defined $i0;
+        my ($iEnd) = grep { $_ > $i0 && ($rec[$_]{dir} // '') eq 'meta' } 0 .. $#rec;
+        $iEnd = scalar(@rec) unless defined $iEnd;
+        my $t0  = Time::HiRes::time();
+        # a virtual clock: the deadlines Control arms during the replay are measured on the recorded timeline
+        my $now = $t0;
+        no warnings 'redefine';
+        local *Time::HiRes::time = sub { return $now; };
+        my $e0  = $rec[$i0]{epoch};
+        my $eHand = $rec[$iHand]{epoch};
+        # 97.3-06 R1-WR-02: cut => 1 ends the recording with the hand-over itself -- a PAUSED hand-over to a warm
+        # daemon in the recorded order (its only paused report came before device_changed, nothing after it)
+        $iEnd = $iHand + 1 if $o{cut};
+        for my $i ($i0 .. $iEnd - 1) {
+            next unless ($rec[$i]{dir} // '') eq 'rx';
+            my $off = $rec[$i]{epoch} - $e0;
+            # PT-R2: everything from the first `playing` report after the hand-over on arrives at hand-over + playAfter
+            if (defined $o{playAfter} && $i > $iHand && !$o{shifted} && $rec[$i]{frame} =~ /"status":"playing"/) {
+                $o{shifted} = $off - (($eHand - $e0) + $o{playAfter});
+            }
+            $off -= $o{shifted} if $o{shifted};
+            $now = $t0 + $off;
+            Slim::Utils::Timers::fire_due($now);
+            $ctl->onEvent(JSON::PP->new->decode($rec[$i]{frame}));
+        }
+        $now = $t0 + ($rec[$iEnd - 1]{epoch} - $e0) - ($o{shifted} // 0) + 12;
+        Slim::Utils::Timers::fire_due($now);
+        return;
+    };
+
+    for my $r ([ 'PT-R1', '84.3-c5-hit1-ws-all.jsonl', undef ], [ 'PT-R2', '84.3-c5-hit1-ws-all.jsonl', 9.5 ],
+               [ 'PT-R3', '84-01-ws-hold-build-uat.jsonl', undef ]) {
+        my ($name, $file, $after) = @$r;
+        my ($ctl, undef, $ws) = $pt_setup->('1' . substr($name, -1));
+        $pt_replay->($ctl, $file, playAfter => $after);
+        is($pt_starts->(), 1, "97.3-06 $name setup: the hand-over emits its start");
+        is($pt_pstops->(), 0, "97.3-06 $name: a paused hand-over whose app Play buffers before the deadline gets no stop paused-start");
+        ok(!(grep { ($_->[0] // '') eq 'pause' } @{ $ws->sent }), "97.3-06 $name: ... and the daemon gets no pause");
+    }
+
+    # PT-6b: the marker of an earlier session survives (no LMS title, so the 84-01 marker drop cannot fire):
+    # the hand-over takes the reactivation branch (seek + resume); the paused report after it -> one paused-start
+    {
+        my ($ctl) = $pt_setup->('16', observed => { track => $PT_URI, startEmittedFor => 'spotify:track:0Earlier0Session00000000',
+                                                    anchor => { position_ms => 50733 } });
+        $ctl->onEvent({ %$pt_device });
+        is_deeply([ map { (split / /)[0] } $pt_verbs->() ], [ 'seek', 'resume' ], '97.3-06 PT-6b setup: the stale marker takes the reactivation branch');
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-6b: a paused reactivation gets exactly one stop paused-start');
+    }
+
+    # PT-8: the Connect watchdog of the start stands down for the paused session
+    {
+        my ($ctl) = $pt_setup->('18');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-8 setup: the paused-start went out');
+        @Slim::Player::Client::EXECUTED = ();
+        $pt_fire->(15);
+        is_deeply([ $pt_verbs->() ], [], '97.3-06 PT-8: the Connect watchdog does not re-open LMS after the paused-start');
+        ok(!defined $ctl->observed->{connectWatchdog}, '97.3-06 PT-8: ... and its record is gone');
+    }
+
+    # PT-9: shutdown inside the window
+    {
+        my ($ctl) = $pt_setup->('19');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $ctl->shutdown;
+        my $psFire = Plugins::SpotOn::Soloist::Control->can('_pausedStartFire');
+        is(scalar(grep { $_->[0] == $ctl && $_->[2] == $psFire } @Slim::Utils::Timers::TIMERS), 0,
+            '97.3-06 PT-9: shutdown kills the paused-start deadline');
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-9: a torn-down Control sends no stop paused-start');
+    }
+
+    # PT-10: transport closed inside the window, then the reconnect snapshot
+    {
+        my ($ctl) = $pt_setup->('20');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $ctl->onEvent({ type => '_transport', state => 'closed' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-10: no stop paused-start over a closed transport');
+        $ctl->onEvent({ type => '_transport', state => 'open' });
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-10: the reconnect snapshot still reads paused -> exactly one stop paused-start');
+    }
+
+    # PT-11: same-session check at the deadline
+    {
+        my ($ctl) = $pt_setup->('21');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $ctl->observed->{startEmittedFor} = 'spotify:track:0Another0Session000000000';
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-11: a deadline armed for another session start sends nothing');
+    }
+
+    # PT-12: a paused report from before the hand-over arms only inside PAUSED_START_SEED_S (97.3-06 R1-WR-02, user
+    # 2026-12-17 "Eng nachbessern + Testlauf (Empfohlen)"); one 3 s older is not the handed-over session's
+    {
+        my ($ctl) = $pt_setup->('22', observed => { track => $PT_URI });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 3; };
+            $ctl->onEvent({ %{ $pt_state->('paused') }, is_active => 0 });
+        }
+        $ctl->onEvent({ %$pt_device });
+        is($pt_starts->(), 1, '97.3-06 PT-12 setup: the transfer-in emits the start of the known title');
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-12: a paused report 3 s before the hand-over arms nothing');
+    }
+
+    # PT-12b: the same report 0.6 s before the hand-over (the warm order) arms; a buffering report after it disarms
+    {
+        my ($ctl) = $pt_setup->('28', observed => { track => $PT_URI });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 0.6; };
+            $ctl->onEvent({ %{ $pt_state->('paused') }, is_active => 0 });
+        }
+        $ctl->onEvent({ %$pt_device });
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-12b: a paused report of the item 0.6 s before the hand-over arms -> one stop paused-start');
+    }
+    {
+        my ($ctl) = $pt_setup->('29', observed => { track => $PT_URI });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 0.6; };
+            $ctl->onEvent({ %{ $pt_state->('paused') }, is_active => 0 });
+        }
+        $ctl->onEvent({ %$pt_device });
+        $pt_fire->(4);
+        $ctl->onEvent({ type => 'playback_changed', status => 'buffering' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-12b: ... a buffering report 4 s after the hand-over disarms the seeded deadline');
+    }
+
+    # PT-12c: the paused report was for the title before the one handed over -> nothing
+    {
+        my ($ctl) = $pt_setup->('30', observed => { track => 'spotify:track:0Previous0Title0000000000' });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 0.6; };
+            $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+        }
+        $ctl->onEvent({ type => 'track_changed', item => { uri => $PT_URI } });
+        $ctl->onEvent({ %$pt_device });
+        is($pt_starts->(), 1, '97.3-06 PT-12c setup: the transfer-in emits the start of the handed-over title');
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-12c: a paused report of the previous title arms nothing');
+    }
+
+    # PT-R4..R6: the three recorded hand-overs to a warm daemon, cut at device_changed -- a PAUSED hand-over in the
+    # warm order (paused report 0.56-0.69 s before device_changed, nothing after it) -> one stop paused-start
+    for my $r ([ 'PT-R4', '84.3-c5-hit1-ws-all.jsonl' ], [ 'PT-R5', '84-01-ws-hold-build-uat.jsonl' ],
+               [ 'PT-R6', 'soloist/s04-connect-seek.jsonl' ]) {
+        my ($name, $file) = @$r;
+        my ($ctl) = $pt_setup->('3' . substr($name, -1));
+        $pt_replay->($ctl, $file, cut => 1);
+        is($pt_starts->(), 1, "97.3-06 $name setup: the hand-over emits its start");
+        is($pt_pstops->(), 1, "97.3-06 $name: a paused hand-over to a warm daemon (recorded order, cut at the hand-over) gets one stop paused-start");
+    }
+
+    # PT-14: a `playing` reported just before the hand-over counts as played (97.3-06 R1-IN-01, 84.3-c5-run18 80-83):
+    # the app's pause 60 s later is a pause, never a paused-start
+    {
+        my ($ctl) = $pt_setup->('40', observed => { track => $PT_URI });
+        $ctl->onEvent({ %{ $pt_state->('playing') }, is_active => 0 });
+        $ctl->onEvent({ %$pt_device });
+        $pt_fire->(60);
+        $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-14: a session that reported playing just before the hand-over never gets a paused-start');
+    }
+
+    # PT-15 (re-review R2-WR-01, user 2026-12-17 "2 Sekunden (Empfohlen)"): the one archive hand-over that stayed
+    # paused past the deadline, 84-15-discrim-261011-004516-skip-lms, at its recorded offsets: idle and paused (no item)
+    # at -2.66 s, track_changed and paused with the item at -1.38 s, device_changed, nothing after -> one stop
+    {
+        my ($ctl) = $pt_setup->('41', observed => { track => 'spotify:track:0Previous0Title0000000000' });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 2.66; };
+            $ctl->onEvent({ type => 'playback_changed', status => 'idle' });
+            $ctl->onEvent({ type => 'playback_state', status => 'idle', is_active => 0, item => { uri => '' } });
+            $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+            $ctl->onEvent({ type => 'playback_state', status => 'paused', is_active => 0, item => { uri => '' } });
+        }
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 1.38; };
+            $ctl->onEvent({ type => 'track_changed', item => { uri => $PT_URI } });
+            $ctl->onEvent({ %{ $pt_state->('paused') }, is_active => 0 });
+        }
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0; };
+            $ctl->onEvent({ %$pt_device });
+        }
+        is($pt_starts->(), 1, '97.3-06 PT-15 setup: the hand-over emits the start of the handed-over title');
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-15: the recorded 84-15 paused hand-over (paused report 1.38 s before) gets one stop paused-start');
+    }
+
+    # PT-16 (re-review R2-WR-02, R3-IN-01): only a PAUSED last report seeds. A `buffering` of the item 0.6 s before the
+    # hand-over (a session that loads to play, s04-connect-skip's order without its earlier `playing`) seeds nothing,
+    # and neither do `idle` or `stopped` (no recording tells them apart; the condition is `paused` only)
+    for my $c ([ 'buffering', '42' ], [ 'idle', '45' ], [ 'stopped', '46' ]) {
+        my ($st, $tail) = @$c;
+        my ($ctl) = $pt_setup->($tail, observed => { track => $PT_URI });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - 0.6; };
+            $ctl->onEvent({ %{ $pt_state->($st) }, is_active => 0 });
+        }
+        $ctl->onEvent({ %$pt_device });
+        is($pt_starts->(), 1, "97.3-06 PT-16 setup: the hand-over after a $st report emits its start");
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, "97.3-06 PT-16: a $st report of the item 0.6 s before the hand-over seeds nothing");
+    }
+
+    # PT-17 (re-review R2-IN-02): the window's two sides at PAUSED_START_SEED_S = 2, the hand-over under a fixed clock
+    for my $w ([ 1.9, 1, '43' ], [ 2.1, 0, '44' ]) {
+        my ($age, $want, $tail) = @$w;
+        my ($ctl) = $pt_setup->($tail, observed => { track => $PT_URI });
+        my $t0 = Time::HiRes::time();
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 - $age; };
+            $ctl->onEvent({ %{ $pt_state->('paused') }, is_active => 0 });
+        }
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0; };
+            $ctl->onEvent({ %$pt_device });
+        }
+        $pt_fire->(9);
+        is($pt_pstops->(), $want, "97.3-06 PT-17: a paused report $age s before the hand-over -> $want stop paused-start");
+    }
+
+    # PT-13: paused after the hand-over, the app's Play loads (buffering) inside the window, playing after it
+    {
+        my ($ctl) = $pt_setup->('23');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(6);
+        $ctl->onEvent({ type => 'playback_changed', status => 'buffering' });
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-13: buffering inside the window disarms the deadline (the session loads to play)');
+    }
+
+    # PT-8b: the paused report comes 3 s after the start; the start's watchdog (10 s) is due before the deadline (11 s)
+    {
+        my ($ctl) = $pt_setup->('24', observed => { track => $PT_URI });
+        my $t0 = Time::HiRes::time();
+        $ctl->onEvent({ %$pt_device });
+        {
+            no warnings 'redefine';
+            local *Time::HiRes::time = sub { return $t0 + 3; };
+            $ctl->onEvent({ type => 'playback_changed', status => 'paused' });
+        }
+        Slim::Utils::Timers::fire_due($t0 + 10.5);
+        is(scalar(grep { /^change / } $pt_verbs->()), 0, '97.3-06 PT-8b: the Connect watchdog stands down for a session that reads paused');
+        Slim::Utils::Timers::fire_due($t0 + 12);
+        is($pt_pstops->(), 1, '97.3-06 PT-8b: ... and the deadline still sends its stop paused-start');
+    }
+
+    # PT-8c: after the paused-start the app's Play starts loading (buffering) before the watchdog is due
+    {
+        my ($ctl) = $pt_setup->('25');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $pt_fire->(9);
+        is($pt_pstops->(), 1, '97.3-06 PT-8c setup: the paused-start went out');
+        $ctl->onEvent({ type => 'playback_changed', status => 'buffering' });
+        @Slim::Player::Client::EXECUTED = ();
+        $pt_fire->(15);
+        is(scalar(grep { /^change / } $pt_verbs->()), 0, '97.3-06 PT-8c: the paused-start cancelled the start watchdog (no change later)');
+    }
+
+    # PT-10b: the transport closes and reopens inside the window, no snapshot yet -> nothing (the snapshot decides)
+    {
+        my ($ctl) = $pt_setup->('26');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $ctl->onEvent({ type => '_transport', state => 'closed' });
+        $ctl->observed->{wsConnected} = 1;    # back up, the reconnect snapshot not yet in
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-10b: the deadline of the closed connection does not fire after the reconnect');
+    }
+
+    # PT-10c: the deadline never sends over a transport that reads down
+    {
+        my ($ctl) = $pt_setup->('27');
+        $ctl->onEvent({ %$pt_device });
+        $ctl->onEvent($pt_state->('paused'));
+        $ctl->observed->{wsConnected} = 0;
+        $pt_fire->(9);
+        is($pt_pstops->(), 0, '97.3-06 PT-10c: no stop paused-start while the transport reads down');
+    }
+}
+
+# ============================================================
 # 84-02 C4-c (Control half, D-21): a transfer-in `start` carries the app
 # position, so Connect.pm can set LMS' clock at the start instead of waiting
 # for a `seek` echo that never comes (live 2026-09-30 11:03:46, l2-proof run:

@@ -1299,6 +1299,20 @@ sub block_after {    # the brace block that opens on the first line matching $re
     my @dash = map { my $k = $_; map { "$k:$_" } grep { $langs_of{$k}{$_} =~ /[\x{2013}\x{2014}]/ } keys %{ $langs_of{$k} || {} } }
         qw(PLUGIN_SPOTON_XMAS_GREETING PLUGIN_SPOTON_XMAS_SETTING PLUGIN_SPOTON_XMAS_SETTING_DESC PLUGIN_SPOTON_XMAS_SETTING_LABEL);
     ok(!@dash, '97.1.1 WR-20 no em or en dash in the four keys') or diag("@dash");
+
+    # 97.3-02 (D-07, todo 2026-12-16-christmas-greeting-help-text-repeat; 97.1.1-04-REVIEW IN-05): the setting's help
+    # text tells that a greeted title shows the greeting again every REPEAT_S (60) seconds while it plays (D-10 of
+    # 97.1.1), as a number of its own in every language; the module header names the 4.2 line, not 4.1.1.
+    open(my $xh_fh, '<:encoding(UTF-8)', "$project_dir/Plugins/SpotOn/ChristmasGreeting.pm") or die "ChristmasGreeting.pm: $!";
+    my @xh_lines = <$xh_fh>;
+    close($xh_fh);
+    my ($xh_repeat) = join('', @xh_lines) =~ /use constant REPEAT_S\s*=>\s*(\d+);/;
+    my @xh_no = grep { my $d = $langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC}{$_} // ''; !(defined $xh_repeat && $d =~ /(?<![0-9])\Q$xh_repeat\E(?![0-9])/) } @langs;
+    ok(($xh_repeat // '') eq '60' && !@xh_no && scalar(keys %{ $langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC} || {} }) == 11,
+        '97.3-02 XMAS-HELP-1 every PLUGIN_SPOTON_XMAS_SETTING_DESC line names the 60 s repeat (REPEAT_S)') or diag("REPEAT_S=" . ($xh_repeat // 'none') . " missing: @xh_no");
+    my $xh_head = join('', @xh_lines[0 .. 4]);
+    ok($xh_head !~ /of 4\.1\.1/ && $xh_head =~ /\b4\.2\b/,
+        '97.3-02 XMAS-HELP-2 the ChristmasGreeting.pm header names 4.2, no longer 4.1.1');
 }
 
 done_testing();

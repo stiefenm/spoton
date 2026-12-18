@@ -367,12 +367,15 @@
 		</select>
 	[% END %]
 
+	</div>
+
+	[%# 97.3-06 (forum #472): outside librespot-fields - since 97.1-11 the setting drives Soloist's normalisation too
+	    (audio.normalize_v2), so both backends see it. %]
 	[% WRAPPER setting title="PLUGIN_SPOTON_NORMALIZATION" desc="PLUGIN_SPOTON_NORMALIZATION_DESC" %]
 		<input type="checkbox" class="stdedit" name="pref_normalization" id="pref_normalization"
 			value="1" [% IF prefs.pref_normalization %]checked[% END %]/>
 		<label for="pref_normalization">[% 'PLUGIN_SPOTON_NORMALIZATION_LABEL' | string %]</label>
 	[% END %]
-	</div>
 
 	[% WRAPPER setting title="PLUGIN_SPOTON_XMAS_SETTING" desc="PLUGIN_SPOTON_XMAS_SETTING_DESC" %]
 		<input type="checkbox" class="stdedit" name="pref_christmasGreeting"
@@ -854,14 +857,14 @@
 
 	// Phase 71/72 (D-08/D-07): live backend dropdown toggle -- shows/hides the
 	// Soloist spak-key/pairing fields and the librespot-only fields (Binary
-	// Status, Bitrate, Streaming Mode, Normalization, Player Auth) without a
-	// page reload. Both divs' initial visibility is already server-rendered
-	// correctly (backend == 'soloist' above); this listener only keeps them
-	// in sync with further client-side changes before the next save.
-	// #librespot-fields intentionally appears twice in the DOM (Account
-	// section's Player Auth block + Global section's binary/bitrate/
-	// streaming/normalization block) -- querySelectorAll (not
-	// getElementById) is required to toggle both instances.
+	// Status, Bitrate, Streaming Mode) without a page reload. Both divs'
+	// initial visibility is already server-rendered correctly (backend ==
+	// 'soloist' above); this listener only keeps them in sync with further
+	// client-side changes before the next save. Volume Normalization sits
+	// outside #librespot-fields (97.3-06, forum #472: it drives Soloist too).
+	// querySelectorAll (not getElementById) toggles every #librespot-fields
+	// instance; the page renders one today (the Account section's Player Auth
+	// block is gone), the selector keeps working if a second one returns.
 	(function() {
 		var backendSelect = document.getElementById('pref_backend');
 		var soloistFields  = document.getElementById('soloist-fields');

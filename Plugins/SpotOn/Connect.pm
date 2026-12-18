@@ -464,6 +464,25 @@ sub _playsOwnLiveConnectStream {
     return ($streamUrl =~ m{^spoton://(?:track|episode):}) ? 0 : 1;
 }
 
+# _playsOwnPerTrackConnectEntry($client, $be) -- 97.3-02 (D-01 item 2): the per-track backend's (Soloist)
+# counterpart of _playsOwnLiveConnectStream. Its Connect session plays spoton://track|episode:<id> entries, the
+# URL shape of a Browse title as well; the role's own mode tells them apart (the resume handler's
+# actuallyInConnect reads the same fact): mode connect with an observed track. The librespot role has no mode -> 0,
+# so its rule (T-92-41: a buffering Browse title is never stopped) is unchanged.
+sub _playsOwnPerTrackConnectEntry {
+    my ($client, $be) = @_;
+    return 0 unless $client && $be;
+    my $st = eval { $be->state } || {};
+    return 0 unless ($st->{mode} // '') eq 'connect' && $st->{observedTrack};
+    my $song = $client->playingSong() or return 0;
+    my $url = $song->track->url || $song->streamUrl || '';
+    # 97.3-06 (review IN-03): the entry must be the session's own title, not any spoton://track|episode: entry
+    # (an old Browse entry LMS stands on after a suppressed start is not the session's).
+    my ($sessionId) = $st->{observedTrack} =~ m{^spotify:(?:track|episode):([^:?#/]+)};
+    my ($entryId)   = $url =~ m{^spoton://(?:track|episode):([^:?#/]+)};
+    return (defined $sessionId && defined $entryId && $entryId eq $sessionId) ? 1 : 0;
+}
+
 # _rememberConnectPlayUrl($client, $url) -- 88-06 (D-03): the spoton://connect-<ts> URL
 # this module last put into `playlist play` for the player, stored per player (keyed by
 # the master's id, like isSpotifyConnect) in the persistent plugin cache so the pull-back
@@ -1708,6 +1727,20 @@ sub _onPause {
     my $be     = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
     my $beMode = $be->state->{mode};
 
+    # 97.3-06 (review CR-01, T-92-42 for the per-track role): the unmarked LMS echo of the paused-start's own `stop`
+    # (StreamingController _Stop -> _notifyStopped) reaches no daemon. The librespot role suppresses it through
+    # connectPauseTs inside its connectClaimGate chain below; Soloist goes straight to control(), where
+    # requestPause(isStop) would pause a hand-over that is about to play. Only inside the 1 s window after that
+    # stop and only while its episode is open (connectPausedStart): any later LMS stop is the user's.
+    if ($isStop && !$be->capabilities->{connectClaimGate}
+        && $client->pluginData('connectPausedStart')
+        && Time::HiRes::time() - ($client->pluginData('connectPauseTs') || 0) < 1) {
+        main::INFOLOG && $log->is_info && $log->info(
+            "GH #230: the LMS stop of the paused-start reaches no daemon (echo within 1 s): " . $client->id
+        );
+        return;
+    }
+
     # G3-MESS (82-20): visibility for the LMS-stop -> daemon chain -- DEBUG
     # only, no behavior change. See 82-G3-MESSUNG.md Hypothesenregister H-D.
     main::DEBUGLOG && $log->is_debug && $log->debug(
@@ -2645,13 +2678,33 @@ sub _connectEvent {
         # stopped player is LMS's own unmarked `playlist jump` without the newTrack and
         # connectStartTime protection: that case takes the re-entry branch (source-marked
         # `playlist play`). A PAUSED LMS keeps the plain `pause 0`.
+        # 97.3-02 (D-01 item 2): the same for the per-track backend (Soloist) after ITS paused-start
+        # (connectPausedStart, set in the stop branch): its own entry is a spoton://track:<id>, and `pause 0`
+        # would re-open it at 0:00 instead of the daemon's position. Any other stopped Soloist entry keeps
+        # the plain path (84.3 S10, KF-1: the app Play after a settled stop).
         my $stoppedOnOwnEntry = ($actuallyInConnect && !$client->isPlaying && !$client->isPaused
-            && $currentUrl =~ m{spoton://connect-} && __PACKAGE__->isSpotifyConnect($client)) ? 1 : 0;
+            && ($currentUrl =~ m{spoton://connect-}
+                || ($client->pluginData('connectPausedStart') && _playsOwnPerTrackConnectEntry($client, $evBe)))
+            && __PACKAGE__->isSpotifyConnect($client)) ? 1 : 0;
+        # 97.3-06 (re-review R1-WR-01): since the own-entry test compares ids (IN-03), a stopped LMS on a per-track
+        # entry that is NOT the session's (a start the restart gate suppressed while LMS stood on an older Browse
+        # entry) fell to the plain `pause 0` = `playlist jump` to that old entry. Stopped only: a PLAYING foreign
+        # entry is the 84-17 hold and keeps the plain path.
+        my $perTrackConnect = (($ctlMode->() // '') eq 'connect' && $evBe->state->{observedTrack}
+            && $currentUrl =~ m{^spoton://(?:track|episode):}) ? 1 : 0;
+        my $stoppedOnForeignEntry = ($perTrackConnect && !$client->isPlaying && !$client->isPaused
+            && !_playsOwnPerTrackConnectEntry($client, $evBe)) ? 1 : 0;
+        $client->pluginData(connectPausedStart => 0);    # 97.3-02: a resume ends the paused-start episode
 
-        if (!$actuallyInConnect || $stoppedOnOwnEntry) {
+        if (!$actuallyInConnect || $stoppedOnOwnEntry || $stoppedOnForeignEntry) {
             if ($stoppedOnOwnEntry) {
                 main::INFOLOG && $log->is_info && $log->info(
                     "GH #230: resume on a stopped player standing on its own Connect entry - re-entering Connect via playlist play: " . $client->id
+                );
+            }
+            elsif ($stoppedOnForeignEntry) {
+                main::INFOLOG && $log->is_info && $log->info(
+                    "GH #230: resume on a stopped player standing on another title's entry - re-entering Connect via playlist play: " . $client->id
                 );
             }
             # History replay: _onPause already skipped the daemon forward, so this
@@ -2919,6 +2972,7 @@ sub _connectEvent {
         }
         _holdCancel($client, 'start');    # 84-17 (H-c): a new session
         _settleCancel($client, 'start');  # 84.3-01
+        $client->pluginData(connectPausedStart => 0);    # 97.3-02: a new session ends the paused-start episode
         my ($kind, $trackId, $kindKnown) = _requestItem($request);    # 79-68
         $kind ||= 'track';
         # 84-02 C4-c: Control's transfer-in passes the app position (seconds,
@@ -3402,6 +3456,7 @@ sub _connectEvent {
             }
             # the session is over: its counter goes with it ('' - LMS ignores an undef write)
             $client->pluginData(connectSessionCounter => '');
+            $client->pluginData(connectPausedStart => 0);    # 97.3-02
 
             _holdCancel($client, 'session_end');    # 84-17 (H-c)
             _settleCancel($client, 'session_end');  # 84.3-01
@@ -3472,7 +3527,9 @@ sub _connectEvent {
         # table, row Pause) - so the stop must be an LMS `stop`. Only on the player's OWN live
         # Connect stream: a buffering Browse title (the claim outlives a source switch) is never
         # stopped (T-92-41). connectPauseTs goes first, so the unmarked LMS echo of this stop
-        # (_onPause, within 1 s) reaches no daemon (T-92-42). The claim and the session counter
+        # (_onPause, within 1 s) reaches no daemon (T-92-42): on the librespot role through its
+        # connectClaimGate chain, on the per-track role (Soloist) through the connectPausedStart guard at
+        # the top of _onPause (97.3-06 review CR-01; before it the echo became a daemon pause). The claim and the session counter
         # stay: the app's Play re-enters through the resume handler. With LMS strictly playing
         # the stop takes the normal pause path below (fix A).
         if (($request->getParam('_p2') || '') eq 'paused-start') {
@@ -3482,18 +3539,23 @@ sub _connectEvent {
                 );
                 return;
             }
+            # 97.3-02 (D-01 item 2): Soloist's Control sends the same verb; its own entry is per-track.
+            my $ownEntry = _playsOwnLiveConnectStream($client) || _playsOwnPerTrackConnectEntry($client, $evBe);
             if (!$client->isPlaying(1)) {
-                if (_neverStarted($client) && _playsOwnLiveConnectStream($client)) {
+                if (_neverStarted($client) && $ownEntry) {
                     main::INFOLOG && $log->is_info && $log->info(
                         "GH #230: transfer arrived paused and LMS never started - stopping instead of pausing: " . $client->id
                     );
                     $client->pluginData(connectPauseTs => Time::HiRes::time());
+                    # 97.3-02: the resume re-enters (per-track entry). 97.3-06: written before the stop for reading order;
+                    # LMS delivers the stop notification later from its queue either way (R1-IN-03, equivalent)
+                    $client->pluginData(connectPausedStart => 1);
                     my $pausedStopReq = Slim::Control::Request->new($client->id, ['stop']);
                     $pausedStopReq->source(__PACKAGE__);
                     $pausedStopReq->execute();
                     $client->pluginData(connectSessionPaused => 1);
                 }
-                elsif (_playsOwnLiveConnectStream($client)) {
+                elsif ($ownEntry) {
                     # 92-08 (review WR-04): the player IS on its own live Connect stream but past INITIAL
                     # buffering - LMS rebuffers (the stream ran dry behind an app pause inside the helper's
                     # grace), is paused already, or stopped. The helper has declared the session paused, so it
@@ -3501,6 +3563,7 @@ sub _connectEvent {
                     # stuck rebuffer needs the LMS stop (LMS discards `pause 1` while BUFFERING); connectPauseTs
                     # goes first so the unmarked echo of that stop reaches no daemon.
                     $client->pluginData(connectSessionPaused => 1);
+                    $client->pluginData(connectPausedStart => 1);    # 97.3-02: the resume re-enters (per-track entry)
                     if (_stuckRebuffer($client)) {
                         main::INFOLOG && $log->is_info && $log->info(
                             "GH #230: paused-start while LMS rebuffers on its own Connect stream - stopping instead of pausing: " . $client->id

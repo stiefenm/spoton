@@ -730,10 +730,11 @@ my @SRV_CATS = (
     { name => 'server.log: phase-92 setting changes that wait for playback or restart the daemon (DaemonManager, #232)',
       pat  => qr/change for \S+ deferred - stream active|- restarting daemon|restarting now \(D-05\)/, count => 1 },
     # (c) #230: the paused-transfer path of 92-06 (WR-02 follow-up pause, LMS stop instead of pause while the own stream never
-    #     started, the ignored paused-start cases, the two 92-08 WR-04 own-stream cases, the resume re-entry) and the H7 filter's stop line. The 90.1-09 lines (stop
+    #     started, the ignored paused-start cases, the two 92-08 WR-04 own-stream cases, the resume re-entry on the own and, 97.3-06
+    #     R2-IN-03, on another title's entry) and the H7 filter's stop line. The 90.1-09 lines (stop
     #     inside the start grace, spurious-stop grace, normal pause path) stay in their own category above.
     { name => 'server.log: phase-92 paused transfer, app pause at the start and resume re-entry (Connect.pm, #230)',
-      pat  => qr/GH #230 WR-02: |LMS never started - stopping instead of pausing|paused-start ignored - |paused-start while LMS rebuffers on its own Connect stream|paused-start - LMS is already not playing its own Connect stream|standing on its own Connect entry - re-entering Connect|Ignoring stop event while starting new track/, count => 1 },
+      pat  => qr/GH #230 WR-02: |LMS never started - stopping instead of pausing|paused-start ignored - |paused-start while LMS rebuffers on its own Connect stream|paused-start - LMS is already not playing its own Connect stream|standing on its own Connect entry - re-entering Connect|standing on another title.s entry - re-entering Connect|Ignoring stop event while starting new track/, count => 1 },
     # 95-15 (CONN-02, SA-2): the Connect lead top-up line of Control, one per title end that reached the lead read:
     # `Control: connect lead top-up <uri>: lead=<ms|unknown> src=<songtime|player_buffer|none> target=<ms> ff=<ms> remaining=<ms>
     # -- <posted|post failed|not posted: ..> (<mac>)` (Control::_connectLeadTopUp, INFO). Before this entry the line was only
@@ -1044,6 +1045,17 @@ my @DMN_CATS = (
     # The title carries none of the literals the pattern matches.
     { name => 'Daemon-Log: 97.1 /boundary receipt (boundary_planted / boundary_early; BOUNDARY trace of the rig switch, signal anchor)',
       pat  => qr/boundary_planted:|boundary_early:/,                                 count => 1 },
+    # 97.3-03 (D-01 item 3, todo 2026-12-15-soloist-album-gapless-after-stale-session): the stale session start. After `became active
+    # device` on a daemon that still held a paused leftover session, SpotOn's first play led to `current track is unplayable, ..`,
+    # `AdvanceStuck detected, reason: ..` and a title opened with `normalization: album`; the `normalization: track` line shows when the
+    # mode changes back. classify_records matches the whole raw line with its time prefix, so no line-start anchor. The 96.4 transition
+    # decision (`getAudioTransition: gapless (album)`) stays in its own section. Absence reads "nicht gefunden im Fenster" (no stale start
+    # in the window, or the daemon not verbose), never "the start was clean". No `logged in as` line is matched (T-97.3-05). The title
+    # carries none of the literals the pattern matches. 97.3-06 (review IN-05): `normalization: track` is written at EVERY title open
+    # (X1: from 17:23:04.716 on), so the section is present in clean verbose runs; only the unplayable / AdvanceStuck pair or
+    # `normalization: album` speaks for a stale start. The title says so.
+    { name => 'Daemon-Log: 97.3 stale session signs (unplayable / AdvanceStuck) and the normalization mode of every title open',
+      pat  => qr/current track is unplayable|AdvanceStuck detected, reason: |\bnormalization: (?:album|track)\b/, count => 1 },
     # 96.4-05 (plan 96.4-03): the four helper diag lines of the stream relay, message text only (`[spoton/unified]`): `/stream: late
     # skip armed ..` (a skip that arrived after the relay start left its mark), `/stream: relay start resync cancelled ..` (the GH
     # #128 position resync dropped), `/stream: relay_active was true - taking over relay_gen ..` (a new GET found the old relay
