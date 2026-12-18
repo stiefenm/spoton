@@ -15,6 +15,7 @@ jobs:
   detect-changes:
     name: Detect Rust source changes
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       rust_changed: ${{ steps.check.outputs.rust_changed }}
       prev_tag: ${{ steps.check.outputs.prev_tag }}
@@ -29,39 +30,62 @@ jobs:
         run: |
           # prev_tag: the tag the Rust diff compared against; empty when a full
           # build was forced. reuse-binaries downloads from exactly this tag.
+          # The previous tag comes from the ancestry: the nearest v* tag reachable
+          # from the parent of the pushed tag. Release tags are linear on main, a
+          # 4.1.x side branch is not reachable from a 4.2 tag, and a final tag
+          # compares against its last beta (equal Rust tree: the beta binaries ship).
           PREV_TAG=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "workflow_dispatch detected — forcing full build"
+            echo "workflow_dispatch detected - forcing full build"
             RUST_CHANGED=true
           else
-            # A tag without a pre-release marker (the final release) always builds the
-            # Rust binaries. git sorts v4.0.0-beta.1 above v4.0.0, so the second entry of
-            # the tag list would be the final tag itself and the diff below would be empty.
-            case "$GITHUB_REF_NAME" in
-              *-*|*beta*|*rc*)
-                PREV_TAG=$(git tag --sort=-v:refname | grep '^v' | sed -n '2p')
-                if [ -z "$PREV_TAG" ]; then
-                  echo "No previous tag found — forcing full build"
+            PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^" 2>/dev/null) || PREV_TAG=""
+            if [ -z "$PREV_TAG" ]; then
+              echo "No previous tag found - forcing full build"
+              RUST_CHANGED=true
+            else
+              echo "Previous tag: $PREV_TAG"
+              # git diff --quiet: 0 = equal, 1 = differs, anything else = error
+              if git diff --quiet "$PREV_TAG" "$GITHUB_REF_NAME" -- librespot-spoton/; then
+                RUST_CHANGED=false
+              else
+                DIFF_RC=$?
+                if [ "$DIFF_RC" -eq 1 ]; then
                   RUST_CHANGED=true
                 else
-                  echo "Previous tag: $PREV_TAG"
-                  CHANGED=$(git diff --name-only "$PREV_TAG" "$GITHUB_REF_NAME" -- librespot-spoton/ | head -1)
-                  if [ -n "$CHANGED" ]; then
-                    RUST_CHANGED=true
-                  else
-                    RUST_CHANGED=false
-                  fi
+                  echo "::error::git diff $PREV_TAG $GITHUB_REF_NAME failed (exit $DIFF_RC)"
+                  exit 1
                 fi
-                ;;
-              *)
-                echo "Release tag without pre-release marker - forcing full build"
-                RUST_CHANGED=true
-                ;;
-            esac
+              fi
+            fi
           fi
           echo "Rust changed: $RUST_CHANGED"
           echo "rust_changed=$RUST_CHANGED" >> $GITHUB_OUTPUT
           echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
+
+  # 100-03 (review A4-WR-01): the inline unit tests of librespot-spoton ran nowhere in CI, `cargo build --release`
+  # was the only Rust gate. The release job needs this job, so a red unit test stops the release. It runs only when
+  # the Rust tree changed: reused binaries are not tested again here, so the reuse chain is covered from the first tag
+  # built with this job on (the binaries of 4.2.0 come from betas built before it; their source was tested by hand once
+  # before the release). It needs no system library: the TLS backend is rustls.
+  rust-tests:
+    name: Rust unit tests
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.rust_changed == 'true'
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust unit tests
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          cargo test --locked
 
   build:
     name: Build ${{ matrix.target }}
@@ -472,6 +496,7 @@ jobs:
   reuse-binaries:
     name: Reuse binaries from previous release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [detect-changes]
     if: needs.detect-changes.outputs.rust_changed == 'false'
     permissions:
@@ -483,8 +508,9 @@ jobs:
         env:
           PREV_TAG: ${{ needs.detect-changes.outputs.prev_tag }}
         run: |
-          # rust_changed=false means "no Rust change since the version-sorted
-          # previous tag", so the binaries come from exactly that tag. The newest
+          # rust_changed=false means "no Rust change since the tag detect-changes
+          # compared against (the nearest v* tag in the ancestry)", so the binaries
+          # come from exactly that tag. The newest
           # created release can belong to another line (a 4.1.x stable made after
           # a 4.2 beta) and must never be the source.
           if [ -z "$PREV_TAG" ]; then
@@ -494,11 +520,17 @@ jobs:
           echo "Downloading binaries from $PREV_TAG"
           echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
 
+      # The exact previous tag must have a finished release. If its run failed,
+      # its release was withdrawn or its run is still going, this step fails with
+      # "release not found" (the right default). The way out: start this workflow
+      # by hand on the tag (workflow_dispatch forces a full build), or let the
+      # earlier tag's run finish first.
       - name: Download binaries from previous release
         env:
           GH_TOKEN: ${{ github.token }}
+          PREV_TAG: ${{ steps.prev.outputs.prev_tag }}
         run: |
-          gh release download "${{ steps.prev.outputs.prev_tag }}" --repo "$GITHUB_REPOSITORY" -p 'spoton-*' -D prev-binaries/
+          gh release download "$PREV_TAG" --repo "$GITHUB_REPOSITORY" -p 'spoton-*' -D prev-binaries/
 
       - name: Prepare artifacts
         run: |
@@ -564,8 +596,11 @@ jobs:
   release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [detect-changes, build, build-windows, lipo, reuse-binaries, build-fake-libpulse, build-spoton-helper]
-    if: startsWith(github.ref, 'refs/tags/') && !cancelled() && !failure()
+    needs: [detect-changes, rust-tests, build, build-windows, build-macos, lipo, reuse-binaries, build-fake-libpulse, build-spoton-helper]
+    # A needed job cut off by its timeout-minutes ends `cancelled`, which neither cancelled() (the workflow was
+    # cancelled) nor failure() (an ancestor failed) reads: name the result, or a hung rust-tests would not stop the release.
+    # needs.*.result holds the DIRECT needs only: every ancestor (build-macos, behind lipo) is listed in needs above.
+    if: startsWith(github.ref, 'refs/tags/') && !cancelled() && !failure() && !contains(needs.*.result, 'cancelled')
     permissions:
       contents: write
 
@@ -655,7 +690,7 @@ jobs:
             found { print }
           ' CHANGELOG.md)
           if [ -z "$NOTES" ]; then
-            NOTES="See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for details."
+            NOTES="See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md) for details."
           fi
           {
             echo "notes<<CHANGELOG_EOF"

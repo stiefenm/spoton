@@ -720,4 +720,24 @@ my $fresh = sub {
     ok(!(grep { /^playlist play/ } @lms), '97.3-06 R2-PAUSEDFOREIGN: ... and no playlist play re-entry');
 }
 
+# 100-03 (review A1-WR-01): the `played` latch of the paused-start rule (Control::_pausedStartNote). A hand-over that
+# PLAYED and is then paused by the user is an ordinary Connect pause: past the 8 s settle deadline no
+# `stop paused-start` goes out (without the latch the rule read the paused report as a hand-over that never played).
+{
+    my ($c, $w, $k) = $fresh->('55');
+    $k->onEvent({ type => 'device_changed', is_active => 1, device_name => 'spoton-vm-b' });
+    $k->onEvent({ %{ paused_state() }, status => 'playing', position => { position_ms => 50733, timestamp_ms => int(Time::HiRes::time() * 1000), speed => 1 } });
+    $c->{song} = T98::Song->new(url => "spoton://track:$PT_ID");
+    $c->{playing} = 1; $c->{strict} = 1;
+    fire(3);
+    $k->onEvent({ type => 'playback_changed', status => 'paused' });
+    $k->onEvent({ %{ paused_state() }, status => 'paused' });
+    @Slim::Control::Request::SENT = (); @T98::Client::WIRE = ();
+    fire(9);    # past the 8 s settle deadline
+    ok(!(grep { /^stop paused-start\b/ } wire_verbs()),
+        '100-03 A1-WR-01 PT-LATCH: a hand-over that played and is then paused sends no stop paused-start at the deadline');
+    # 100-03 re-review A1-IN-03: LMS strictly playing takes the `pause 1` path, so the empty list is the claim (a stop AND a pause 1)
+    is_deeply([ lms_cmds() ], [], '100-03 A1-WR-01 PT-LATCH: ... and LMS gets no command at all from the paused-start rule (no stop, no pause 1)');
+}
+
 done_testing();

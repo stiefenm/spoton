@@ -1310,6 +1310,21 @@ sub block_after {    # the brace block that opens on the first line matching $re
     my @xh_no = grep { my $d = $langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC}{$_} // ''; !(defined $xh_repeat && $d =~ /(?<![0-9])\Q$xh_repeat\E(?![0-9])/) } @langs;
     ok(($xh_repeat // '') eq '60' && !@xh_no && scalar(keys %{ $langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC} || {} }) == 11,
         '97.3-02 XMAS-HELP-1 every PLUGIN_SPOTON_XMAS_SETTING_DESC line names the 60 s repeat (REPEAT_S)') or diag("REPEAT_S=" . ($xh_repeat // 'none') . " missing: @xh_no");
+    # 100-03 (review A3-WR-02): the switch is also the only control of the Christmas logo (D-03) and a change of the
+    # logo shows after an LMS restart: the help text says both in every language, and the covers sentence names
+    # ALBUM covers (the logo is the fallback cover of titles without a picture).
+    my %xl_restart = (CS => qr/restart/i, DA => qr/genstart/i, DE => qr/Neustart/i, EN => qr/restart/i, ES => qr/reinicio/i,
+        FR => qr/red\x{e9}marrage/i, IT => qr/riavvio/i, NL => qr/herstart/i, NO => qr/omstart/i, PL => qr/restar(?:t|c)/i, SV => qr/omstart/i);
+    my @xl_no_logo    = grep { ($langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC}{$_} // '') !~ /logo/i } @langs;
+    my @xl_no_restart = grep { my $re = $xl_restart{$_}; ($langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC}{$_} // '') !~ $re } @langs;
+    ok(!@xl_no_logo, '100-03 A3-WR-02 XMAS-LOGO-1 every PLUGIN_SPOTON_XMAS_SETTING_DESC line names the Christmas logo') or diag("missing: @xl_no_logo");
+    ok(!@xl_no_restart, '100-03 A3-WR-02 XMAS-LOGO-2 every PLUGIN_SPOTON_XMAS_SETTING_DESC line names the restart after a change') or diag("missing: @xl_no_restart");
+    # 100-03 re-review A3-IN-05: the album word in every language (the logo is the cover of titles without a picture)
+    my %xl_album = (CS => qr/obaly alb/i, DA => qr/albumcovers/i, DE => qr/Albumcover/i, EN => qr/album covers/i, ES => qr/portadas de los .lbumes/i,
+        FR => qr/pochettes d'album/i, IT => qr/copertine degli album/i, NL => qr/albumhoezen/i, NO => qr/albumomslag/i, PL => qr/ok.adki album/i, SV => qr/albumomslag/i);
+    my @xl_no_album = grep { my $re = $xl_album{$_}; ($langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC}{$_} // '') !~ $re } @langs;
+    ok(!@xl_no_album && ($langs_of{PLUGIN_SPOTON_XMAS_SETTING_DESC}{EN} // '') !~ /titles and covers stay unchanged/i,
+        '100-03 A3-WR-02 XMAS-LOGO-3 every help text says ALBUM covers (not "covers") stay unchanged') or diag("missing: @xl_no_album");
     my $xh_head = join('', @xh_lines[0 .. 4]);
     ok($xh_head !~ /of 4\.1\.1/ && $xh_head =~ /\b4\.2\b/,
         '97.3-02 XMAS-HELP-2 the ChristmasGreeting.pm header names 4.2, no longer 4.1.1');

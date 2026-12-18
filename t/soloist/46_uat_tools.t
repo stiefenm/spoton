@@ -6265,6 +6265,32 @@ subtest '97.1.1-christmas-greeting-category' => sub {
     unlike($body, qr/Control: dispatch play/, '97.1.1: an unrelated line stays out of the category');
 };
 
+# 100-01: the 4.2.0 Christmas logo gets its own category, so the rig of plan 100-04 can read the start decision from an extract
+# (Logo.pm deployMaterial writes the INFO line; the failure forms are the WARNs of init and deployMaterial). The fixtures are the
+# real line forms (format strings of Logo.pm), re-dated to the helper's 2026-10-26.
+subtest '100-01-christmas-logo-category' => sub {
+    my $hdr = 'server.log: 100 Christmas logo (Christmas logo: wanted=<0|1> ... | failed stage=<stage>; start-time decision)';
+    my @lines = (
+        '[26-10-26 12:00:05.0007] Plugins::SpotOn::Logo::deployMaterial (101) Christmas logo: wanted=1 date=2026-12-20 pref=1 material=copied base=same',
+        '[26-10-26 12:00:06.0000] Plugins::SpotOn::Logo::init (54) Christmas logo: failed stage=load error=Can\'t locate Plugins/SpotOn/ChristmasGreeting.pm in @INC',
+        '[26-10-26 12:00:07.0000] Plugins::SpotOn::Logo::deployMaterial (98) Christmas logo: failed stage=deploy error=cannot copy /a/b.svg to /c/d.svg: Permission denied',
+        '[26-10-26 12:00:08.0000] Plugins::SpotOn::ChristmasGreeting::_line (288) Christmas greeting: shown reason=keyword date=2026-12-20 pref=1 keyword=1 draw=- members=1 material=0 reached=1 title="Last Christmas" (02:00:00:5a:11:01)',
+    );
+    my $srv = $d34_write->($d34_unrelated, @lines);
+    my $dmn = $d34_write->();
+    my ($exit, $stdout, $stderr) = run_perl_tool($extract_run_script,
+        [ '02:00:00:5a:11:01', '12:00:00', '12:00:10', '--server-log', $srv, '--daemon-log', $dmn, '--date', '2026-10-26' ],
+        SUDO_BIN => '/bin/true');
+    unlink($srv, $dmn);
+    is($exit, 0, '100-01: extract-run.pl exits 0') or diag("stderr: $stderr");
+    my $body = $d34_section->($stdout, $hdr);
+    like($body, qr/Christmas logo: wanted=1 date=2026-12-20 pref=1 material=copied base=same/, '100-01: the start decision line lands in the category');
+    like($body, qr/Christmas logo: failed stage=load error=/, '100-01: the load failure line lands in the category');
+    like($body, qr/Christmas logo: failed stage=deploy error=/, '100-01: the deploy failure line lands in the category');
+    unlike($body, qr/Christmas greeting: shown/, '100-01: a greeting line stays out of the category');
+    unlike($body, qr/Control: dispatch play/, '100-01: an unrelated line stays out of the category');
+};
+
 # ============================================================
 # 90-02 (GAP-02): the PR #212 evidence lines and the untimed shim startup section. SYNTHETIC input, real line FORMS: the
 # server.log lines are the Control.pm / Squeezebox.pm format strings as written in the tree (the leftover-connect subtest

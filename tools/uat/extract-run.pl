@@ -593,6 +593,11 @@ my @SRV_CATS = (
     # D-10: `repeat shown|held|ended` (the 60 s repeat of a greeted title) lands here too.
     { name => 'server.log: 97.1.1 Christmas greeting (Christmas greeting: <shown|skipped|failed|repeat> ...; decision, repeat and failure lines)',
       pat  => qr/Christmas greeting: (?:shown|skipped|failed|repeat) /,                count => 1 },
+    # 100-01: the 4.2.0 Christmas logo - the start-time decision line (Logo.pm deployMaterial, INFO, once per LMS start; it
+    # exists only when plugin.spoton runs at INFO, the rig starts the guest LMS with `--debug plugin.spoton=INFO`) and its
+    # failure WARN (`failed stage=<load|deploy>`). Without a category they would only be counted (rule 4), never printed.
+    { name => 'server.log: 100 Christmas logo (Christmas logo: wanted=<0|1> ... | failed stage=<stage>; start-time decision)',
+      pat  => qr/Christmas logo: (?:wanted=|failed stage=)/,                            count => 1 },
     # 93-04 (D-08 deferred by the user 2026-11-27): the log-only WARN of a suspected refused title (Control.pm _refusedNote, once
     # per wanted title): own play of W, then a foreign non-successor title paused at 0. Without a category of its own the line
     # would only be counted (rule 4), never printed, and a field report's window would not carry the real shape. Sits before the

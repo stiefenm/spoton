@@ -14,6 +14,7 @@ use Slim::Utils::Cache;
 use Slim::Utils::Network;
 use Digest::MD5 qw(md5_hex);
 use Time::HiRes;
+use Plugins::SpotOn::Logo ();   # 100-01: start-time logo decision (fallback cover)
 
 my $log   = logger('plugin.spoton');
 my $prefs = preferences('plugin.spoton');
@@ -1345,9 +1346,11 @@ sub isRepeatingStream {
 # setting off it changes titles itself, and between titles from different
 # albums that change measured about 500 ms of silence (rig lt0, 97.1-14 WR-11;
 # Soloist's own `none` transition, not SpotOn). Returning 0 switches off every
-# LMS transition of the player for these titles (crossfade, fade-in, fade-out),
-# so LMS never lays its own fade over Soloist's change. librespot Browse keeps
-# the player's transition: there LMS's crossfade is the only one.
+# LMS transition the hook decides for these titles, so LMS never lays its own
+# crossfade over Soloist's change. LMS asks the hook only for a start without an
+# explicit fade: a start that carries its own fade-in or crossfade (an alarm
+# with fade-in, `play <fadein>`) skips it and keeps that fade. librespot Browse
+# keeps the player's transition: there LMS's crossfade is the only one.
 sub transitionType {
     my ($class, $client, $song, $type) = @_;
     return unless blessed($song) && $song->can('track');
@@ -1719,7 +1722,8 @@ sub getIcon {
         return $meta->{cover} if $meta && $meta->{cover} && $meta->{cover} ne '/html/images/cover.png';
     }
 
-    return 'plugins/SpotOn/html/images/SpotOn_MTL_svg_spoton.png';
+    # 100-01 (D-01): the logo as decided at LMS start (Christmas variant 20 to 26 December, else the normal one)
+    return Plugins::SpotOn::Logo::iconPath();
 }
 
 sub _buildExplodedTrackItem {

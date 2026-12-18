@@ -254,7 +254,8 @@ fail("harness: $_") for @fail;
 is($run_rc, 0, 'harness exits 0') or diag($out);
 like($out, qr/^All fake-libpulse HTTP mode tests passed$/m, 'harness reports all tests passed');
 # 97.1-10 (GH #245, D-11 rank 1): four more checks, SH-1..SH-4 (flush_age_ms in the /boundary reply).
-cmp_ok(scalar(@ok), '>=', 158, 'harness ran at least the 158 known checks') or diag($out);
+# 100-03 A4-IN-02: the floor is the counted value (159 `ok:` lines on 2026-12-18, SH-5 of 97.1-14 included), no slack.
+cmp_ok(scalar(@ok), '>=', 159, 'harness ran at least the 159 known checks') or diag($out);
 note("harness main run took ${elapsed}s (wrapper timeout ${limit}s)");
 if ($timeout) {
     cmp_ok($elapsed, '<=', $limit - 15, 'harness main run leaves at least 15 s under the wrapper timeout')
@@ -277,6 +278,11 @@ for my $want (
     # the drained-end placement, the drop counter and pops only up to the marker
     # 97.1-14 IN-3: a negative flush age reads none
     qr/^ok: 97\.1-14 SH-5 a stamp ahead of the clock/m,
+    # 100-03 A4-IN-02: SH-1..SH-4 (flush_age_ms in the /boundary reply) by name, the floor above is the counted value
+    qr/^ok: 97\.1-10 SH-1 the \/boundary reply carries the age of the last flush/m,
+    qr/^ok: 97\.1-10 SH-2 with no flush since start the reply reads flush_age_ms=none/m,
+    qr/^ok: 97\.1-10 SH-3 the early reply form \(anchor=early\) carries flush_age_ms too/m,
+    qr/^ok: 97\.1-10 SH-4 a flush through the non-keep branch stamps the age/m,
     qr/^ok: boundary reply body carries via=live/m,
     qr/^ok: boundary reply body carries via=departed/m,
     qr/^ok: boundary reply body carries via=none/m,
@@ -639,7 +645,7 @@ for my $want (
         [ 'MUT_RAW',            'RAW',            qr/^FAIL: dup: DUP-C18 /m, 'the loose read of an unparsable line (a long image URL takes the stream over again)', '96\.4' ],
         [ 'MUT_LATE',           'LATE',           qr/^FAIL: dup: DUP-C36 /m, 'the holder for a newcomer without a head (a late-head poll closes a pending title request again)', '96\.4' ],
         [ 'MUT_REQLOG',         'REQLOG',         qr/^FAIL: dup: DUP-C37 /m, 'the trace limit (every poll writes a line again)', '96\.4' ],
-        [ 'MUT_HOLDER_FIRST',   'HOLDER_FIRST',   qr/^FAIL: dup: DUP-C38 /m, 'the holder read before a newcomer is classified (an older request takes the stream from the newest again)', '96\.4' ],
+        [ 'MUT_HOLDER_FIRST',   'HOLDER_FIRST',   qr/\A(?=.*^FAIL: dup: DUP-C38 )(?=.*^FAIL: dup: DUP-C39 )/ms, 'the holder read before a newcomer is classified (an older request takes the stream from the newest again; both C38 and C39 fail, 100-03 A4-IN-03)', '96\.4' ],
     ) {
         my ($label, $tag, $want, $what, $pfx) = @$m;
         $pfx //= '96\.2';                      # 96.4-02: each row carries its own marker prefix (the phase that wrote the block)

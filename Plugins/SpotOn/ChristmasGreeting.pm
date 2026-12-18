@@ -517,6 +517,16 @@ sub inWindow {
     return ($t[4] == MONTH && $t[3] >= DAY_FROM && $t[3] <= DAY_TO) ? 1 : 0;
 }
 
+# logoWanted() -> 1 | 0 (scalar), (wanted, pref, date) (list). 100-01 (D-03): the Christmas logo follows the
+# greeting's switch and window - the pref and the clock are read once, here, through the same seams, so there is no
+# second setting and no second copy of the window constants. Logo::init takes the decision at LMS start (D-04).
+sub logoWanted {
+    my $pref = $PREF_ON->() ? 1 : 0;
+    my $now  = $NOW->();
+    my $want = ($pref && inWindow($now)) ? 1 : 0;
+    return wantarray ? ($want, $pref, _date($now)) : $want;
+}
+
 # isChristmasTitle($title) -> 1 | 0
 # Case-insensitive on the decoded, upgraded string (Perl 5.10 has no
 # unicode_strings feature: the upgrade gives \b, \w and lc Unicode semantics).

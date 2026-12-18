@@ -22,6 +22,7 @@ use File::Spec;
 use File::Spec::Functions qw(catdir catfile);
 use Plugins::SpotOn::DisplayFormat ();   # 79-67: codecShort / rateLabel (backend-neutral)
 use Plugins::SpotOn::MenuCopy qw(copyMenu);   # 87.1-02: copy at the play-all cache boundaries (WR-02)
+use Plugins::SpotOn::Logo ();   # 100-01: Christmas logo decided once at LMS start (D-04)
 use constant KILL_PROCESS_INTERVAL => 3600;    # Hourly orphaned-process cleanup (STR-10)
 use constant SPOTON_CACHE_VERSION  => 4;       # Bump to flush all SpotOn cache entries (D-01/D-02)
 use constant FLUSH_BATCH           => 50;      # Items per event-loop tick in _flushDeferredMeta (FIX-01)
@@ -296,6 +297,10 @@ sub initPlugin {
     Slim::Control::Request::subscribe(\&_onModeChange, [['playlist'], ['pause']]);
     Slim::Control::Request::subscribe(\&_onPauseCommand, [['pause']]);
 
+    # 100-01 (D-04): the logo is decided once here, before OPMLBased captures the menu icon and before the Material
+    # deploy; a later clock or pref change shows after the next LMS start.
+    Plugins::SpotOn::Logo::init();
+
     _deployMaterialSkinIcon();
 
     $class->SUPER::initPlugin(
@@ -477,21 +482,25 @@ sub postinitPlugin {
 # images dir, with a fallback to {prefs_dir}/material-skin/images/.
 # Deploy our SVG there so the icon renders in the Material Skin grid.
 sub _deployMaterialSkinIcon {
-    my $src = catfile(dirname(__FILE__), 'HTML', 'EN', 'plugins', 'SpotOn',
-                      'html', 'images', 'spoton_material.svg');
-    return unless -e $src;
+    my $srcDir = catdir(dirname(__FILE__), 'HTML', 'EN', 'plugins', 'SpotOn', 'html', 'images');
+    return unless -e catfile($srcDir, 'spoton_material.svg');
 
-    my $destDir = catdir(Slim::Utils::Prefs::dir(), 'material-skin', 'images');
-    my $dest    = catfile($destDir, 'spoton.svg');
-    return if -e $dest && (stat($dest))[9] >= (stat($src))[9];
+    # 100-01 (D-04): spoton.svg as before, plus the Christmas spoton-xmas.svg when the start decision says so (a leftover one
+    # gets the normal logo's content otherwise, never removed: pinned Material tiles keep its name). The copy is decided by file content, never by mtime; Logo::deployMaterial never dies.
+    Plugins::SpotOn::Logo::deployMaterial($srcDir, catdir(Slim::Utils::Prefs::dir(), 'material-skin', 'images'));
+}
 
-    eval {
-        require File::Path;
-        File::Path::make_path($destDir) unless -d $destDir;
-        require File::Copy;
-        File::Copy::copy($src, $dest);
-    };
-    $log->warn("Material Skin icon deploy failed: $@") if $@;
+# 100-01 (D-01): every reader of the plugin's icon (OPMLBased menu registration, the Material apps query, HomeExtras)
+# sees the Christmas logo while the start decision says so. Every other key (version, basedir, ...) is the base value,
+# unchanged. dataForPlugin(...) is not touched: that hash is shared with the plugin list (D-02).
+sub _pluginDataFor {
+    my ($class, @args) = @_;
+
+    if (defined $args[0] && $args[0] eq 'icon') {
+        my $icon = Plugins::SpotOn::Logo::overrideIcon();
+        return $icon if defined $icon;
+    }
+    return $class->SUPER::_pluginDataFor(@args);
 }
 
 # _startUnifiedDaemons()

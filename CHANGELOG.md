@@ -5,6 +5,50 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-19
+
+**SpotOn 4.2 is an update over 4.1.0 for both backends.** Soloist keeps a Connect-off player out of the Spotify app's device list, fills the reserve against the short silence at title ends, crossfades as set in the Spotify app and plays as loud as librespot. With librespot, Next, Play after moving the position while paused, and stop or clear in LMS behave better during a Spotify Connect session. The Christmas greeting and the Christmas logo are new, and the fixes of the eleven 4.2 betas are included. The plugin manager offers 4.2.0 as an update over 4.1.0 and over every 4.2 beta. Restart LMS after the update. The sections below sum up what changes when you come from 4.1.0; the 4.2 beta entries further down list every change in detail.
+
+**Updating from 4.1.0.** Nothing to do: your settings, accounts and pairings are kept, and the backend stays as it is. If you tested the 4.2 betas, the beta repository offers 4.2.0 as well; you can keep the beta repository URL or remove it under **Settings > Plugins > Additional Repositories**.
+
+**The Christmas logo is new in 4.2.0 and has no beta of its own.** The fixes marked "fixed, please confirm" shipped in betas without a confirmation from the reporter; please say in the linked issue whether they work for you.
+
+### Added
+- **Christmas logo** - From 20 to 26 December the SpotOn logo wears a Christmas decoration: in the app menu, on the SpotOn tile of Material Skin, and as the cover of titles that have no picture of their own. It follows the Christmas greeting switch in SpotOn Settings. The logo is chosen when LMS starts, so a change of the date or of the switch shows after the next LMS restart.
+- **Christmas greeting** - From 20 to 26 December SpotOn now and then shows a short Christmas greeting when a title starts, and always for a Christmas song. While that title keeps playing, the greeting comes back every 60 seconds. Titles and album covers stay unchanged. You can switch it off in SpotOn Settings.
+- **Soloist: an Unpair button for each player on the SpotOn settings page** - it removes the Spotify pairing of that player and restarts the player unpaired, so it can be paired again with the same or another account. Other players and settings stay as they are.
+
+### Changed
+- **Soloist: Spotify Connect off no longer leaves the player in the Spotify app** - a paired player with Spotify Connect switched off runs no daemon while it is idle and is not listed in the Spotify app's device list. SpotOn starts the daemon when you play from LMS and stops it again after about a minute of idle time, or when you switch the player off. Switching such a player off in the middle of a title and on again continues the title where it stopped, and a player whose Spotify login has expired stays in the device list after a failed play, so it can be paired again. This retires the known issue of 4.1.0 about a Connect-off player in the device list. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/203
+- **Soloist may play louder after the update** - with Volume Normalization off (the default) Soloist now plays as loud as librespot, about 2.7 to 7 dB louder than before this change (measured against 4.2.0beta8). Switch Volume Normalization on for Soloist's own, quieter and more even level. The setting now shows for both librespot and Soloist. A change takes effect at the next start of the Soloist daemon, which SpotOn waits for while the player is in use. Reported in https://github.com/stiefenm/spoton/issues/241.
+- **Soloist: LMS's own player transition is switched off for Soloist titles** - the crossfade, fade-in and fade-out of the player in LMS no longer apply; the Crossfade setting in the Spotify app decides. With it off, titles from different albums can have a pause of about half a second between them. SpotOn cannot set Crossfade per player, because the setting in the Spotify app applies to the whole account.
+- **Spotify Connect: a crossfade or other transition set for the player in LMS is no longer used for Spotify Connect titles** - titles started from SpotOn's menus in LMS keep the player's transition.
+- **The diagnostic report shows when SpotOn last read the account's Crossfade setting** - for example `(read 2 h ago)`.
+- **The help text of the streaming mode setting explains which players it applies to** - Direct only applies to PCM and, with librespot, OGG; grouped players, FLAC and MP3 always go through LMS.
+- **The librespot helper is version 4.1.1** - it writes new diagnostic lines for title changes and stream requests.
+
+### Fixed
+- **Soloist: the daemon start no longer times out when the LMS data folder is on NFS or another network file system whose clock lags behind** - the check whether the daemon's port file is fresh no longer compares file times with the server clock. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/244
+- **librespot: Next from LMS or Material no longer plays a short piece of the previous track, also not right after a title started, and the new track starts sooner.** Pausing and then pressing play again can still play a short piece of the old position; this is tracked separately. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/236
+- **Soloist with Spotify Connect: fewer short silences before the next title after you moved the position** - SpotOn hands the player a few seconds of music in reserve before such a title end, also for two titles that play into each other and for a title whose Spotify file is shorter than the length LMS knows. The cases where the silence can remain are listed under Known issues. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/213
+- **librespot with Spotify Connect: Play after moving the position while paused continues from the new position**, also when the Connect session had moved away from the player and after moving back to 0:00. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/247
+- **librespot: stopping or clearing the LMS playlist during a Spotify Connect session now pauses the session in the Spotify app**, so Play in the app continues it in LMS again (before, LMS stayed stopped).
+- **Soloist with direct streaming: a WiiM player, or any player that asks the stream address for LMS pages, no longer skips every title** - such a request was taken for a new stream and cut the running one off. It is now sent on to LMS, as in Proxy mode. Reported in https://github.com/stiefenm/spoton/issues/245.
+- **Soloist with Crossfade on in the Spotify account: titles played from SpotOn's menus no longer end about 10 seconds early** - SpotOn now tells the fade apart from a real Next in the app, and Soloist crossfades into the next title of the LMS queue. Reported in https://github.com/stiefenm/spoton/issues/245.
+- **Soloist: when the Spotify app hands a paused session to a player (for example right after its pairing), LMS no longer shows the player as playing at 0:00 without sound.**
+- **Soloist: a stop or power-off while the first title is still being prepared wins** - the title no longer starts afterwards and the player is no longer switched on again.
+- **Soloist with the Spotify app as remote: a title whose file is several seconds shorter than the length LMS knows no longer makes LMS skip the following title.** The end of such a title is marked with the time really left.
+- **A large Spotify playlist played or added from SpotOn's menus or played from an LMS favourite is ready sooner** - SpotOn loads the titles in pages of 200 instead of 100. Reported in https://github.com/stiefenm/spoton/issues/238.
+
+### Known issues
+- **Soloist with Crossfade on: if the Spotify account still holds a paused session from earlier, the first title changes of a new Browse session can play without crossfade.**
+- **Soloist with Crossfade off in the Spotify app: Soloist itself adds a half-second pause between titles from different albums.** It was measured at 500 ms; with normal music it is rarely noticeable.
+- **Soloist with Spotify Connect: a title that ends less than 12 seconds after you moved the position in LMS can still be followed by the short silence.** SpotOn does not hand the player its reserve for such a title end.
+- **Soloist with Spotify Connect: on a player that does not report its buffered audio correctly, the short silence can come back after about 30 titles in a row.** On such a player SpotOn limits the reserve it hands over, and every title end takes some of it away. The silence can then return until the next start, skip or seek in LMS.
+- **Soloist with Spotify Connect: after a real loss of the reserve the next title end can still be followed by the short silence.** When the player loses its reserve right after SpotOn has filled it (a drop-out of the audio output, a reconnect to Spotify), SpotOn cannot tell that from a wrong report of the player. The next title end then gets only a small reserve, so the short silence can occur once, and the full reserve is back as soon as the report of the player shows the reserve again. When the reserve was lost completely, or a part of it is lost at every title end, SpotOn holds the reserve back until the next start, skip or seek in LMS. A seek in the Spotify app may do the same; that was not measured.
+- **Soloist with Spotify Connect: a player that resamples its output gets no reserve.** SpotOn reads the buffer of such a player as fuller than it is, so the short silence can remain there.
+- **Soloist with Spotify Connect: the progress display of the Spotify app runs ahead of the sound.** With the reserve the display runs about 3 seconds ahead of the sound as a rule, and up to about 4.5 seconds ahead after a jump in the title; on a player whose wrong buffer report SpotOn does not detect, it can be ahead by more.
+
 ## [4.2.0-beta.11] - 2026-12-18
 
 **Installing this beta.** This is the eleventh beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta11 as an update over 4.2.0beta10 and the earlier betas, and over 4.1.0. Restart LMS after the update.
@@ -28,7 +72,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 **Installing this beta.** This is the tenth beta of SpotOn 4.2. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.0beta10 as an update over 4.2.0beta9 and the earlier betas, and over 4.1.0. Restart LMS after the update.
 
 ### Added
-- **Christmas greeting** - From 20 to 26 December SpotOn now and then shows a short Christmas greeting when a title starts, and always for a Christmas song. While that title keeps playing, the greeting comes back every 60 seconds. Titles and covers stay unchanged. You can switch it off in SpotOn Settings.
+- **Christmas greeting** - From 20 to 26 December SpotOn now and then shows a short Christmas greeting when a title starts, and always for a Christmas song. While that title keeps playing, the greeting comes back every 60 seconds. Titles and album covers stay unchanged. You can switch it off in SpotOn Settings.
 
 ### Known issues
 - **Soloist with Crossfade on: a Next in the Spotify app while the fade is running can skip one title too many.**
