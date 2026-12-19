@@ -17,12 +17,12 @@
     <plugins>
         <plugin
             name="SpotOn"
-            version="4.1.0"
+            version="4.2.0"
             target="unix|mac|windows"
             minTarget="8.0"
             maxTarget="*"
-            sha="2698750a4e4025ba3f2ded13cdfa58d41d4e14e1"
-            url="https://github.com/stiefenm/spoton/releases/download/v4.1.0/SpotOn-v4.1.0.zip"
+            sha="7cd2a9e9faa99b4ee473adb627e281497370513e"
+            url="https://github.com/stiefenm/spoton/releases/download/v4.2.0/SpotOn-v4.2.0.zip"
             category="musicservices"
             creator="Marek Stiefenhofer"
             email="sti@posteo.de"
