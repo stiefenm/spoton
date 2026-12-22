@@ -43,14 +43,22 @@ def restrict(phase_dir):
     front = lines[1:end]
     if "status: passed" not in front:
         sys.exit(f"{path}: status is not 'passed' - refusing (re-run the verifier instead)")
-    i = lines.index("covered_files:", 1)
-    j = i + 1
-    while lines[j].startswith("  - "):
-        j += 1
+    inline = [k for k in range(1, end) if lines[k].startswith("covered_files: [")]
+    if inline:
+        # Inline JSON form (verifier output since 97.1.1): covered_files: ["a", "b"]
+        i = inline[0]
+        entries = json.loads(lines[i][len("covered_files: "):])
+        j = i + 1
+        quoted = True
+    else:
+        i = lines.index("covered_files:", 1)
+        j = i + 1
+        while lines[j].startswith("  - "):
+            j += 1
+        entries = [l[4:].strip().strip('"') for l in lines[i + 1:j]]
+        quoted = lines[i + 1].startswith('  - "')
     if not lines[j].startswith("covered_digest:"):
         sys.exit(f"{path}: covered_digest does not follow covered_files (line {j + 1})")
-    entries = [l[4:].strip().strip('"') for l in lines[i + 1:j]]
-    quoted = lines[i + 1].startswith('  - "')
     keep = [e for e in entries if e.startswith(".planning/")]
     dropped = len(entries) - len(keep)
     if not keep:

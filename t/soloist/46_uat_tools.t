@@ -7565,4 +7565,422 @@ subtest 'extract-run-nv4-zst' => sub {
     ok(index($o6, 'PPPPPPPPPPPPPPPPPPPPPP') >= 0 && index($o6, 'ZZZZZZZZZZZZZZZZZZZZZZ') < 0, 'nv4 ZST-11: with both forms present the plain file is read, never the .zst');
 };
 
+# 101-01 (rule 4 of extract-run: an uncategorised line is only counted, never printed): the log lines the phase-101 rig sessions quote
+# (plans 02-11) must be printed. Six server.log categories (a own-entry claim and resume decisions CONN-04, b paused-session marks
+# CONN-05/06, c the play forwarded after the guard stop D-08, d pull-back and remembered seek D-09, e the D-11 restart line, f LMS
+# JSON-RPC request lines D-07) and two daemon categories (g the refused /stream GET and the deselected-device refusal, h the PCM
+# old-title drop and the sink without a reader). 101-08 A4-WR-07: the lines are now cut from the rig logs of the phase-101 runs
+# (the run is named next to each line); a line no rig run wrote is marked DERIVED with its source. The titles carry none of the
+# literals their pattern matches (an empty block prints the title too).
+my %p101_hdr = (
+    own => 'server.log: 101 own-entry claim and resume decisions (CONN-04; stale-claim release, dead-history resume drop, resume check)',
+    mrk => 'server.log: 101 paused-session marks (guard stop, change while paused, paused seek, dropped pending seek; CONN-05, CONN-06)',
+    gfw => 'server.log: 101 LMS play forwarded to the daemon once the guard had stopped LMS (D-08)',
+    pbk => 'server.log: 101 pull-back of a moved session and the remembered seek (D-09, D-10)',
+    # 101-08 SM247-FIX: the title wait of the remembered seek (Connect.pm _waitPendingSeek, fix 55f0958c), next to pbk.
+    pwt => 'server.log: 101 remembered seek held for the title id of a relinked title (rig sm247; D-09)',
+    rst => 'server.log: 101 restart of the stream on an unpause after a change (D-11)',
+    rpc => 'server.log: 101 LMS JSON-RPC requests other than status (network.jsonrpc INFO; D-07 discriminator)',
+    ref => 'Daemon-Log: 101 refused stream GET, the deselected-device refusal and a control command kept from a pending pull-back (helper; D-10, D-17)',
+    pcm => 'Daemon-Log: 101 PCM track generation, old-title drop and the Connect sink without a reader (helper; D-07 follow-on)',
+    # 101-08 A4-WR-06: the two 101-03 categories (g, h of @SRV_CATS); their cells from real rig lines are in
+    # 'extract-run-101-08-real-lines' below.
+    cmd => 'server.log: 101 LMS command dispatch, with its source or without one (control.command INFO; D-07 discriminator)',
+    sc  => 'server.log: 101 StreamingController event that re-fetches the entry (player.source DEBUG, the actions that reach _getNextTrack; D-07 discriminator)',
+    # 101-08 A4-IN-02: the D-15 line of _posbarRenotify and the D-13 credit and refund lines of the helper.
+    ann => 'server.log: 101 offset-final renotify of a Previous (Connect.pm _posbarRenotify; D-15)',
+    crd => 'Daemon-Log: 101 skip credit of a skip-driven relay start and its refund, granted or denied (helper; D-13)',
+    # 101-08 RR8-FIX: the end of the late-skip hold (late_hold_line).
+    hld => 'Daemon-Log: 101 late hold of a GET-first relay start and how it ended (helper; GH #236)',
+    # 101-08 RR10-FIX (RR10-WR-A2-1): the seek flush of a running relay (seek_flush_line), next to hld.
+    sfl => 'Daemon-Log: 101 relay queue at a seek and what was dropped from it (helper; GH #247, rig sm247)',
+);
+my %p101_lit = (
+    own => ['own live Connect entry without metadata', 'stale Connect claim on ', 'dead history URL', 'Connect claim released by _onPause', 'resume_check: streamUrl='],
+    mrk => ['guard-stop mark', 'changed-while-paused mark', 'paused-seek mark cleared', 'pending seek dropped', 'pending seek cleared'],
+    gfw => ['after the guard stop'],
+    pbk => ['transfer-back: POST ', 'transfer-back confirmed by ', 'transfer-back: no start/change within ', 'seek remembered for the pull-back', 'pending seek applied after transfer-back',
+            'transfer-back for ', 'transfer-back already pending for ', 'waiter failed: '],
+    pwt => ['pending seek waits for the title'],
+    rst => ['unpause after a change during pause'],
+    rpc => ['POST data: ['],
+    ref => ['GET refused 503', 'device deselected - refused without Spirc wait', 'held back - pull-back pending'],
+    pcm => ['pcm old-title bytes dropped', 'Connect sink: no reader on /stream', 'Connect track generation ', 'channel accepts chunks again after '],
+    cmd => ['Request: Command [', '(Dispatchable)', ' from '],
+    sc  => [' -> Slim::Player::StreamingController::', '_StopGetNext', '_FlushGetNext', '_NextIfMore', '_StopNextIfMore', '_SyncStopNext',
+            '_RetryOrNext', '_PlayAndNext', '_Skip', '-STREAMING'],
+    ann => ['Previous: position re-announced', 'once the offset is final'],
+    crd => ['skip-driven relay start: burst credit ', 'skip refund: ', 'of dropped old-serial pages', 'for the new serial',
+            'skip refund dropped: ', 'no burst credit'],
+    hld => ['late skip hold ended', 'held_chunks=', 'reason='],
+    sfl => ['seek flush', 'flush_gen=', 'dropped_chunks='],
+);
+
+subtest 'extract-run-101' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    # 101-08 A4-WR-07: REAL rig lines (spoton-messdaten/<run>/fixture/logs, run in the comment), the rest after the time stamp copied
+    # byte for byte, the time stamp rebased into the cell window. DERIVED lines do not occur on the rig and are written as the source
+    # names (file and sub); each negative is the nearest REAL sibling of its category (A2-IN-03: the drop line in the helper's field
+    # order, the deselected refusal at DEBUG as unified.rs logs it).
+    my $at = sub { my ($t, $rest) = @_; return "${pfx}$t] $rest"; };
+    my %sl = (
+        # 88-gh247-pg247-judged-flac-2-261220-0034
+        own_stale  => $at->('1.0010', 'Plugins::SpotOn::Connect::_onPause (1858) D-16: stale Connect claim on 02:00:00:86:00:02 - no live connect stream, no pending start, grace expired (29.7s ago). Releasing claim, NOT forwarding pause to daemon.'),
+        # 88-gh247-pg247-judged-flac-2-261220-1048
+        own_rel    => $at->('1.0020', 'Plugins::SpotOn::Connect::_onPause (1867) Connect claim released by _onPause (D-D2)'),
+        # 88-gh247-pc250-judged-flac-2-261220-1241
+        own_kept   => $at->('1.0030', 'Plugins::SpotOn::Connect::_onPause (2008) Connect claim kept: own live Connect entry without metadata (02:00:00:86:00:02)'),
+        # 88-gh247-pc250-judged-flac-2-261220-1057
+        own_dead   => $at->('1.0040', 'Plugins::SpotOn::Connect::_connectEvent (2714) Dropping spurious resume for dead history URL - Browse pipeline handles playback'),
+        # 88-gh247-pg247-judged-flac-2-261220-1355
+        own_keep2  => $at->('1.0050', 'Plugins::SpotOn::Connect::_connectEvent (2903) resume on own live Connect entry without metadata - not dropped (02:00:00:86:00:02)'),
+        # 95-skip95-pauseplay-resume-1-261220-1758
+        own_check  => $at->('1.0060', 'Plugins::SpotOn::Connect::_connectEvent (2945) [DIAG] resume_check: streamUrl=spoton://connect-1797785923391 trackUrl=spoton://connect-1797785923391 hasLiveMetadata=1 isDeadHistory=1 actuallyInConnect=1 isPlaying=1 isPaused=0 ownLive=1'),
+        # 88-gh247-st247-judged-flac-1-261220-1722 (a claim line, but the release of the claim registry, not a resume decision)
+        own_near   => $at->('1.0070', 'Plugins::SpotOn::Connect::releaseConnectClaim (543) Connect claim: released 02:00:00:86:00:02 source=inactive'),
+        # 88-gh247-pg247-judged-flac-2-261220-1355
+        mrk_set    => $at->('2.0010', 'Plugins::SpotOn::Connect::_setGuardStop (278) guard-stop mark set (02:00:00:86:00:02) at paused_start'),
+        mrk_clr    => $at->('2.0020', 'Plugins::SpotOn::Connect::_clearGuardStop (288) guard-stop mark cleared (forwarded) for 02:00:00:86:00:02'),
+        # 95-skip95-pauseplay-seek0-1-261220-1755
+        mrk_chg    => $at->('2.0030', 'Plugins::SpotOn::Connect::_setChangedWhilePaused (319) changed-while-paused mark set (02:00:00:86:00:02) by seek'),
+        # DERIVED: Connect.pm _clearPausedSeekMark and _clearPendingSeek (no paused-seek clear and no drop on the rig); RR1-IN-A4-3:
+        # the reason is one a caller passes (resume_unpause, Connect.pm _connectEvent), not an invented one
+        mrk_pause  => $at->('2.0040', 'Plugins::SpotOn::Connect::_clearPausedSeekMark (264) paused-seek mark cleared (resume_unpause) for 02:00:00:86:00:02'),
+        mrk_drop   => $at->('2.0050', 'Plugins::SpotOn::Connect::_clearPendingSeek (420) pending seek dropped (ttl, 02:00:00:86:00:02)'),
+        # DERIVED (101-08 SM247-FIX): Connect.pm _withdrawChangedWhilePaused (written after the rig runs), the ids of rig row sm247
+        mrk_wdr    => $at->('2.0055', 'Plugins::SpotOn::Connect::_withdrawChangedWhilePaused (387) changed-while-paused mark withdrawn (relinked title: 0yNttAVwMr39qyODHNIkrY is the loaded id of 4uLU6hMCjMI75M1A2tKUQC) for 02:00:00:86:00:02'),
+        # 88-gh247-st247-judged-flac-1-261220-1722 (names the paused-seek mark, but is the stale play decision)
+        mrk_near   => $at->('2.0060', 'Plugins::SpotOn::Connect::_onLmsPlay (2224) LMS play on paused Connect session after the session left this player (stale stream, paused-seek mark set) - sending play to daemon for eject and pull-back (GH #159/#247 stale, 02:00:00:86:00:02)'),
+        # 88-gh247-pg247-judged-flac-2-261220-1355
+        gfw        => $at->('3.0010', 'Plugins::SpotOn::Connect::_forwardPlayAfterGuardStop (314) LMS play after the GH #230 guard stop (playlist_jump) - forwarding play to daemon after the guard stop (02:00:00:86:00:02)'),
+        # DERIVED: Connect.pm _onLmsPlay, the GH #247 forward (not on the rig)
+        gfw_near   => $at->('3.0020', 'Plugins::SpotOn::Connect::_onLmsPlay (2318) LMS play on paused Connect session (stream re-opened after a seek while paused, no unpause notification) - forwarding play to daemon (GH #247, 02:00:00:86:00:02)'),
+        # 88-gh247-st247-judged-flac-1-261220-1722
+        pbk_post   => $at->('4.0010', 'Plugins::SpotOn::Backend::Librespot::transferBack (712) transfer-back: POST http://127.0.0.1:33091/control/transfer for 02:00:00:86:00:02'),
+        pbk_conf   => $at->('4.0020', 'Plugins::SpotOn::Backend::Librespot::transferConfirmed (769) transfer-back confirmed by start'),
+        # DERIVED: Backend/Librespot.pm _transferTimeout (no timeout on the rig)
+        pbk_none   => $at->('4.0030', 'Plugins::SpotOn::Backend::Librespot::_transferTimeout (784) transfer-back: no start/change within 8 s - falling back'),
+        # 88-gh247-sm247-judged-flac-2-261220-1728
+        pbk_rem    => $at->('4.0040', 'Plugins::SpotOn::Connect::_setPendingSeek (336) seek remembered for the pull-back: 1000 ms (02:00:00:86:00:02)'),
+        pbk_app    => $at->('4.0050', 'Plugins::SpotOn::Connect::_applyPendingSeek (392) pending seek applied after transfer-back: 1000 ms (02:00:00:86:00:02)'),
+        # 88-gh247-st247-judged-flac-1-261220-1722 (the [DIAG] twin of the POST)
+        pbk_near   => $at->('4.0060', 'Plugins::SpotOn::Backend::Librespot::transferBack (713) [DIAG] control_cmd_sent: mac=02:00:00:86:00:02 endpoint=/control/transfer body={}'),
+        # DERIVED (101-08 SM247-FIX): Connect.pm _waitPendingSeek (fix 55f0958c, written after the rig runs), the ids and the order of
+        # rig row sm247 (88-gh247-sm247-judged-flac-1-261221-1726: start 0yNtt.. confirmed the pull-back, the seek was made on 4uLU6..)
+        pwt        => $at->('4.0070', 'Plugins::SpotOn::Connect::_waitPendingSeek (490) pending seek waits for the title: start names 0yNttAVwMr39qyODHNIkrY, the seek was made on 4uLU6hMCjMI75M1A2tKUQC (02:00:00:86:00:02)'),
+        # 95-skip95-pauseplay-seek0-1-261220-1755 (the restart and the re-entry line the same resume writes next)
+        rst        => $at->('5.0010', 'Plugins::SpotOn::Connect::_connectEvent (2990) unpause after a change during pause - restarting the stream (02:00:00:86:00:02)'),
+        rst_near   => $at->('5.0020', 'Plugins::SpotOn::Connect::_connectEvent (3023) Resume while not on Connect stream - re-entering Connect via playlist play'),
+        # the rig holds no in-window jump or play POST (A4-IN-01): the two requests are in the compact form the rig sampler writes
+        rpc_jump   => $at->('6.0010', 'Slim::Web::JSONRPC::handleURI (149) POST data: [{"id":1,"method":"slim.request","params":["02:00:00:86:00:02",["playlist","jump","0"]]}]'),
+        rpc_play   => $at->('6.0020', 'Slim::Web::JSONRPC::handleURI (149) POST data: [{"id":1,"method":"slim.request","params":["02:00:00:86:00:02",["play"]]}]'),
+        # 95-skip95-prev-1-261220-1804 (the status poll of the rig sampler)
+        rpc_status => $at->('6.0030', 'Slim::Web::JSONRPC::handleURI (149) POST data: [{"id":1,"method":"slim.request","params":["02:00:00:86:00:02",["status","-","1",""]]}]'),
+        # DERIVED: Slim/Web/JSONRPC.pm:271 (network.jsonrpc INFO, not on the rig); RR1-IN-A4-3: the line interpolates $httpClient,
+        # the connection object, so the client field is its stringified form, not a MAC
+        rpc_near   => $at->('6.0040', 'Slim::Web::JSONRPC::handleURI (271) Operating in x-jive mode for procedure slim.request and client Slim::Web::HTTP::ClientConn=GLOB(0x55d0c8a1e2f0)'),
+    );
+    my %dl = (
+        # 88-gh247-sm247-judged-flac-2-261220-1114 020000860002-unified.log (DEBUG, as unified.rs logs it)
+        ref_503    => '[2026-11-20T11:00:03Z DEBUG spoton::unified] [spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms=93080',
+        # DERIVED (A2-IN-03): unified.rs deselected_refused_line at debug (not on the rig)
+        ref_desel  => '[2026-11-20T11:00:04Z DEBUG spoton::unified] [spoton/unified] /stream: device deselected - refused without Spirc wait arrived_mono_ms=93100',
+        # DERIVED (RR1-IN-A4-1): unified.rs /control handler, the A2-WR-03 hold-back at INFO (written after the rig runs)
+        ref_held   => '[2026-11-20T11:00:04Z INFO  spoton::unified] [spoton/unified] /control/pause: held back - pull-back pending, not dispatched',
+        # 95-skip95-prev-1-261220-1804 020000860002-unified.log
+        ref_near   => '[2026-11-20T11:00:05Z DEBUG spoton::unified] [spoton/unified] /stream: GET request received mono_ms=29509 relay_gen=1 arrived_mono_ms=29509',
+        # 88-gh247-sm247-judged-flac-1-261220-1259 020000860002-unified.log:204 (RR2-IN-A4-1: the nearest real sibling of the held-back
+        # line, the 409 WARN the helper writes for a /control command; only the stamp is moved into the window, the rest is byte-identical)
+        ref_409    => '[2026-11-20T11:00:05Z WARN  spoton::unified] [spoton/unified] /control/play: 409 — device is not the active Connect target (GH #159, spirc_active=false, dispatched=true)',
+        # 95-skip95-pcm-after-1-261220-1830 020000860001-unified.log (A2-IN-03: the drop line in its real field order bytes= gen=)
+        pcm_gen    => '[2026-11-20T11:00:05Z INFO  spoton::unified] [spoton/unified] Connect track generation 0 -> 1 mono_ms=24534 old_track_bytes=0 dropped_bytes=0',
+        pcm_drop   => '[2026-11-20T11:00:06Z INFO  spoton::unified] [spoton/unified] /stream: pcm old-title bytes dropped bytes=19200 gen=2',
+        # DERIVED: unified.rs push_live, the WARN with its total (no sink drop on the rig)
+        pcm_noread => '[2026-11-20T11:00:07Z WARN  spoton::unified] [spoton/unified] Connect sink: no reader on /stream, dropped 12 chunks (total 12)',
+        # DERIVED (RR1-IN-A4-2): unified.rs push_live, the INFO line that ends the same drop episode with its total
+        pcm_again  => '[2026-11-20T11:00:07Z INFO  spoton::unified] [spoton/unified] Connect sink: channel accepts chunks again after 12 dropped (total 12)',
+        # 95-skip95-pcm-after-1-261220-1830 020000860001-unified.log:85 (RR1-IN-A4-2: the nearest real sibling, the TrackChanged
+        # line the helper writes next to the generation line of the same title change; it keeps the helper's own dash)
+        pcm_near   => '[2026-11-20T11:00:08Z INFO  spoton::unified] [spoton/unified] Connect TrackChanged "none" -> 1ZOKrwEwR3uWeioP7wMduN — track_gen=1',
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(
+        server => [ map { $sl{$_} } sort keys %sl ],
+        daemon => [ map { $dl{$_} } sort keys %dl ],
+    );
+    is($exit, 0, '101 X: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my %sec = map { $_ => $p90_section->($stdout, $p101_hdr{$_}) } keys %p101_hdr;
+    my $tail = sub { my ($l) = @_; return substr($l, index($l, '[spoton/unified]')); };
+
+    ok(index($sec{own}, $sl{own_stale}) >= 0 && index($sec{own}, $sl{own_rel}) >= 0 && index($sec{own}, $sl{own_kept}) >= 0
+        && index($sec{own}, $sl{own_dead}) >= 0 && index($sec{own}, $sl{own_keep2}) >= 0 && index($sec{own}, $sl{own_check}) >= 0,
+        '101 X: all six own-entry claim and resume lines are printed in their section');
+    ok(index($sec{own}, $sl{own_near}) < 0, '101 X: the real claim-registry release line stays out of the own-entry section');
+    ok(index($sec{mrk}, $sl{mrk_set}) >= 0 && index($sec{mrk}, $sl{mrk_clr}) >= 0 && index($sec{mrk}, $sl{mrk_chg}) >= 0
+        && index($sec{mrk}, $sl{mrk_pause}) >= 0 && index($sec{mrk}, $sl{mrk_drop}) >= 0,
+        '101 X: the five paused-session mark lines are printed in their section');
+    ok(index($sec{mrk}, $sl{mrk_wdr}) >= 0, '101 X: SM247-FIX: the withdrawal of the changed-while-paused mark is printed in the mark section');
+    ok(index($sec{mrk}, $sl{mrk_near}) < 0, '101 X: the real stale-play line that names the paused-seek mark stays out of the mark section');
+    ok(index($sec{gfw}, $sl{gfw}) >= 0, '101 X: the play forwarded after the guard stop is printed in its section');
+    ok(index($sec{gfw}, $sl{gfw_near}) < 0, '101 X: the older GH #247 forward line stays out of the guard-stop forward section');
+    ok(index($sec{pbk}, $sl{pbk_post}) >= 0 && index($sec{pbk}, $sl{pbk_conf}) >= 0 && index($sec{pbk}, $sl{pbk_none}) >= 0
+        && index($sec{pbk}, $sl{pbk_rem}) >= 0 && index($sec{pbk}, $sl{pbk_app}) >= 0,
+        '101 X: the three transfer-back lines and the remembered and applied seek lines are printed in one section');
+    ok(index($sec{pbk}, $sl{pbk_near}) < 0, '101 X: the [DIAG] twin of the transfer-back POST stays out of the pull-back section');
+    ok(index($sec{pwt}, $sl{pwt}) >= 0, '101 X: SM247-FIX: the title wait of the remembered seek is printed byte for byte in its own section');
+    ok(index($sec{pwt}, $sl{pbk_rem}) < 0 && index($sec{pwt}, $sl{pbk_conf}) < 0 && index($sec{pwt}, $sl{mrk_drop}) < 0,
+        '101 X: SM247-FIX: the remembered seek, the confirmation and the drop stay out of the title-wait section');
+    ok(index($sec{pbk}, $sl{pwt}) < 0 && index($sec{mrk}, $sl{pwt}) < 0, '101 X: SM247-FIX: the title wait is not printed in the pull-back or the mark section');
+    like($stdout, qr/^--- \Q$p101_hdr{pwt}\E[^\n]*\(Anzahl: 1 im Fenster/m, '101 X: SM247-FIX: the title-wait section counts its one line');
+    ok(index($sec{rst}, $sl{rst}) >= 0 && index($sec{rst}, $sl{rst_near}) < 0, '101 X: the restart-on-unpause line is printed, the real re-entry line of the same resume stays out');
+    ok(index($sec{rpc}, $sl{rpc_jump}) >= 0 && index($sec{rpc}, $sl{rpc_play}) >= 0,
+        '101 X: the LMS JSON-RPC jump and play requests are printed');
+    ok(index($sec{rpc}, $sl{rpc_status}) < 0 && index($sec{rpc}, $sl{rpc_near}) < 0,
+        '101 X: the status poll and another network.jsonrpc line stay out of the request section');
+    ok(index($sec{ref}, $tail->($dl{ref_503})) >= 0 && index($sec{ref}, $tail->($dl{ref_desel})) >= 0,
+        '101 X: the refused 503 line and the deselected-device refusal are printed in one daemon section');
+    ok(index($sec{ref}, $tail->($dl{ref_held})) >= 0, '101 X: a control command held back for a pending pull-back is printed in the refusal section');
+    ok(index($sec{ref}, $tail->($dl{ref_near})) < 0, '101 X: an accepted GET line stays out of the refusal section');
+    ok(index($sec{ref}, $tail->($dl{ref_409})) < 0, '101 X: RR2-IN-A4-1: the real 409 WARN of a /control command stays out of the refusal section');
+    ok(index($sec{pcm}, $tail->($dl{pcm_gen})) >= 0 && index($sec{pcm}, $tail->($dl{pcm_drop})) >= 0 && index($sec{pcm}, $tail->($dl{pcm_noread})) >= 0,
+        '101 X: the PCM generation, the old-title drop and the sink-without-reader lines are printed in one daemon section');
+    ok(index($sec{pcm}, $tail->($dl{pcm_again})) >= 0, '101 X: the end of a sink drop episode (channel accepts chunks again, with its total) is printed in the PCM section');
+    ok(index($sec{pcm}, $tail->($dl{pcm_near})) < 0, '101 X: the real TrackChanged line of the same title change stays out of the PCM section');
+    like($stdout, qr/^--- \Q$p101_hdr{pbk}\E[^\n]*\(Anzahl: 5 im Fenster/m, '101 X: the pull-back section counts its five lines');
+    like($stdout, qr/^--- \Q$p101_hdr{rpc}\E[^\n]*\(Anzahl: 2 im Fenster/m, '101 X: the request section counts the jump and the play, not the status poll');
+};
+
+# 101-01 static pins (top level on purpose, the plain `ok N - 101 X: ` lines the plan's gate counts). Read from the SOURCE of extract-run.pl:
+# the title carries none of its pattern's literals, the pattern literal is in code (not only in a comment), the server.log categories
+# sit in @SRV_CATS and the daemon ones in @DMN_CATS, exactly once each, and none is the last entry (the 90.1-07 entry stays the last
+# of @SRV_CATS, the 95-04 entry the last of @DMN_CATS: the last section is followed by the remainder line).
+{
+    my $xr = _slurp($extract_run_script);
+    my $code = join("\n", grep { !/^\s*#/ } split(/\n/, $xr));
+    my %names;
+    for my $pair ([ SRV => qr/my \@SRV_CATS = \((.*?)\n\);/s ], [ DMN => qr/my \@DMN_CATS = \((.*?)\n\);/s ]) {
+        my ($blk) = $xr =~ $pair->[1];
+        $blk //= '';
+        my @n = $blk =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+        $names{ $pair->[0] } = [ grep { defined } @n ];
+    }
+    my %list = (own => 'SRV', mrk => 'SRV', gfw => 'SRV', pbk => 'SRV', pwt => 'SRV', rst => 'SRV', rpc => 'SRV', ref => 'DMN', pcm => 'DMN',
+                cmd => 'SRV', sc => 'SRV', ann => 'SRV', crd => 'DMN', hld => 'DMN', sfl => 'DMN');
+    my %src = (own => 'own live Connect entry without metadata', mrk => 'guard-stop mark', gfw => 'after the guard stop',
+               pbk => 'seek remembered for the pull-back', pwt => 'pending seek waits for the title: ',
+               rst => 'unpause after a change during pause', rpc => 'POST data: ',
+               ref => 'device deselected - refused without Spirc wait', pcm => 'pcm old-title bytes dropped',
+               cmd => 'Request: Command \\[', sc => 'Slim::Player::StreamingController::_(?:',
+               ann => 'position re-announced once the offset is final', crd => 'skip refund: ',
+               hld => 'late skip hold ended ', sfl => 'stream: seek flush ');
+    # 101-08 A4-WR-06: the title as it stands in the SOURCE next to the pattern (found by the pattern literal of %src), so a table
+    # that holds a corrected title cannot hide an old one in extract-run.pl.
+    my %src_name;
+    while ($code =~ /\{ name => '([^']*)',\s*pat\s*=> qr\/(.*?)\/,/sg) {
+        my ($n, $pt) = ($1, $2);
+        for my $k (keys %src) { push @{ $src_name{$k} }, $n if index($pt, $src{$k}) >= 0 && index($n, ' 101 ') >= 0; }
+    }
+    for my $k (qw(own mrk gfw pbk pwt rst rpc ref pcm cmd sc ann crd hld sfl)) {
+        ok((grep { index($p101_hdr{$k}, $_) >= 0 } @{ $p101_lit{$k} }) == 0, "101 X: the '$k' category title carries none of its pattern's literals");
+        my @sn = @{ $src_name{$k} || [] };
+        ok(@sn == 1 && (grep { index($sn[0], $_) >= 0 } @{ $p101_lit{$k} }) == 0,
+            "101 X: the '$k' title in the source of extract-run.pl carries none of its pattern's literals") or diag("source titles: @sn");
+        ok(index($code, $src{$k}) >= 0, "101 X: the '$k' pattern is in the code of extract-run.pl, not only in a comment");
+        my $l = $list{$k};
+        is(scalar(grep { $_ eq $p101_hdr{$k} } @{ $names{$l} }), 1, "101 X: exactly one \@${l}_CATS entry carries the '$k' title");
+        isnt($names{$l}[-1], $p101_hdr{$k}, "101 X: the '$k' entry is not the last \@${l}_CATS entry");
+    }
+    is($names{SRV}[-1], 'server.log: SpotOn next-title dispatch to Control (Backend::Soloist _trackFromGetNextTrack, origin lms or connect; phase 90.1-07)',
+        '101 X: the 90.1-07 next-title entry is still the last @SRV_CATS entry');
+    # 101-08 A4-WR-06: the 95-04 entry stays the last of @DMN_CATS (its section is followed by the remainder line).
+    is($names{DMN}[-1], 'Daemon-Log: phase-95 CONN-03 old-serial drop (mark, drop state, resync suppression; helper)',
+        '101 X: the 95-04 old-serial drop entry is still the last @DMN_CATS entry');
+}
+
+# 101-08 (review area A4): cells built from REAL rig lines. Every line below is copied byte for byte from the raw logs of the
+# phase-101 rig runs (spoton-messdaten/<run>/fixture/logs/server.log or <mac>-unified.log, run named in the comment); only the
+# leading time stamp is rebased into the cell window at run time ($srv_at / $dmn_at), the emitter, its line number and the text
+# stay as the rig wrote them. A line marked DERIVED does not occur on the rig: it is the nearest real line with the one field
+# changed that the comment names, taken from the source the comment names.
+my $p10108_srv_at = sub { my ($sec, $line) = @_; $line =~ s/^\[[^\]]*\]/${p90_pfx}$sec]/; return $line; };
+my $p10108_dmn_at = sub { my ($sec, $line) = @_; $line =~ s/^\[\S+Z /[2026-11-20T11:00:0${sec}Z /; return $line; };
+my %p10108_hdr = (
+    sc  => 'server.log: 101 StreamingController event that re-fetches the entry',
+    cmd => 'server.log: 101 LMS command dispatch',
+    ann => 'server.log: 101 offset-final renotify',
+    crd => 'Daemon-Log: 101 skip credit',
+    mrk => 'server.log: 101 paused-session marks',
+    pbk => 'server.log: 101 pull-back of a moved session',
+    pcm => 'Daemon-Log: 101 PCM track generation',
+    hld => 'Daemon-Log: 101 late hold of a GET-first relay start',
+    sfl => 'Daemon-Log: 101 relay queue at a seek',
+);
+
+subtest 'extract-run-101-08-real-lines' => sub {
+    my %sl = (
+        # 95-skip95-pauseplay-prev2-1-261220-1750 server.log (the Skip of a prev: _Skip calls _StopGetNext, SC:975-988)
+        sc_skip   => '[26-12-20 17:52:01.4121] Slim::Player::StreamingController::_eventAction (271) 02:00:00:86:00:02: Skip in PLAYING-STREAMING -> Slim::Player::StreamingController::_Skip',
+        # 88-gh247-pc250-judged-flac-2-261220-1241 server.log
+        sc_play   => '[26-12-20 12:42:20.4740] Slim::Player::StreamingController::_eventAction (271) 02:00:00:86:00:02: Play in PAUSED-STREAMING -> Slim::Player::StreamingController::_StopGetNext',
+        # DERIVED from sc_play: state WAITING_TO_SYNC-STREAMING (a grouped player; StreamingController.pm Play row WAITING_TO_SYNC
+        # column STREAMING = _StopGetNext). No grouped player ran on the rig.
+        sc_wts    => '[26-12-20 12:42:20.4740] Slim::Player::StreamingController::_eventAction (271) 02:00:00:86:00:02: Play in WAITING_TO_SYNC-STREAMING -> Slim::Player::StreamingController::_StopGetNext',
+        # DERIVED: event StreamingFailed in WAITING_TO_SYNC-STREAMING (StreamingController.pm StreamingFailed row WAITING_TO_SYNC = _StopNextIfMore)
+        sc_wtsf   => '[26-12-20 12:42:20.4740] Slim::Player::StreamingController::_eventAction (271) 02:00:00:86:00:02: StreamingFailed in WAITING_TO_SYNC-STREAMING -> Slim::Player::StreamingController::_StopNextIfMore',
+        # 95-skip95-prev-1-261220-1804 server.log (no re-fetch: the heartbeat)
+        sc_hb     => '[26-12-20 18:00:28.0015] Slim::Player::StreamingController::_eventAction (271) 02:00:00:86:00:02: StatusHeartbeat in PLAYING-STREAMING -> Slim::Player::StreamingController::_CheckSync',
+        # 95-skip95-pauseplay-seek0-1-261220-1755 server.log (no re-fetch: a pause)
+        sc_pause  => '[26-12-20 17:56:41.3002] Slim::Player::StreamingController::_eventAction (271) 02:00:00:86:00:02: Pause in PLAYING-STREAMING -> Slim::Player::StreamingController::_Pause',
+        # 88-gh247-pg247-judged-flac-2-261220-1355 server.log (a jump with its source)
+        cmd_src   => '[26-12-20 13:56:03.6432] Slim::Control::Request::dump (2335) Request: Command [02:00:00:86:00:02->playlist jump] from JSONRPC  (Dispatchable)',
+        # 95-skip95-prev-1-261220-1804 server.log (the LMS-internal jump of `play` and its playtracks: no source)
+        cmd_nosrc => '[26-12-20 18:05:12.2425] Slim::Control::Request::dump (2335) Request: Command [02:00:00:86:00:02->playlist jump] (Dispatchable)',
+        cmd_ptr   => '[26-12-20 18:05:12.2415] Slim::Control::Request::dump (2335) Request: Command [02:00:00:86:00:02->playlist playtracks] (Dispatchable)',
+        # DERIVED from cmd_src / cmd_nosrc: a request with a callback (Slim::Control::Request::dump writes ` cb+ ` or ` cb- `
+        # between `]` and ` from `); no such line occurs in the rig logs.
+        cmd_cbsrc => '[26-12-20 13:56:03.6432] Slim::Control::Request::dump (2335) Request: Command [02:00:00:86:00:02->playlist jump] cb+  from JSONRPC  (Dispatchable)',
+        cmd_cbno  => '[26-12-20 18:05:12.2425] Slim::Control::Request::dump (2335) Request: Command [02:00:00:86:00:02->playlist jump] cb-  (Dispatchable)',
+        # 95-skip95-prev-1-261220-1804 server.log (the end of the same jump, and a status query: neither is a dispatch of a command)
+        cmd_done  => '[26-12-20 18:05:12.2508] Slim::Control::Request::dump (2335) Request: Command [02:00:00:86:00:02->playlist jump] (Done)',
+        cmd_query => '[26-12-20 18:05:10.9310] Slim::Control::Request::dump (2335) Request: Query [02:00:00:86:00:02->status] from JSONRPC  (Dispatchable)',
+        # the D-11 mark set by a seek (95-skip95-pauseplay-prev2-1-261220-1750 server.log) and cleared by the resume
+        # (95-skip95-pauseplay-prev-1-261220-1748 server.log)
+        mrk_cset  => '[26-12-20 17:52:45.8291] Plugins::SpotOn::Connect::_setChangedWhilePaused (319) changed-while-paused mark set (02:00:00:86:00:02) by seek',
+        mrk_cclr  => '[26-12-20 17:49:30.1453] Plugins::SpotOn::Connect::_clearChangedWhilePaused (331) changed-while-paused mark cleared (resume) for 02:00:00:86:00:02',
+        # 88-gh247-sm247-judged-flac-2-261220-1728 server.log (the DEBUG twin of `pending seek dropped (`: the seek was applied)
+        mrk_psclr => '[26-12-20 17:29:55.5667] Plugins::SpotOn::Connect::_clearPendingSeek (346) pending seek cleared (applied) for 02:00:00:86:00:02',
+        # 88-gh247-pg247-judged-flac-2-261220-1355 server.log (the D-08 guard-stop mark)
+        mrk_gset  => '[26-12-20 13:55:57.4606] Plugins::SpotOn::Connect::_setGuardStop (278) guard-stop mark set (02:00:00:86:00:02) at paused_start',
+        mrk_gclr  => '[26-12-20 13:56:03.6491] Plugins::SpotOn::Connect::_clearGuardStop (288) guard-stop mark cleared (forwarded) for 02:00:00:86:00:02',
+        # 88-gh247-st247-judged-flac-1-261220-1722 server.log (names the paused-seek mark, but is the stale play decision, not the mark)
+        mrk_near  => '[26-12-20 17:24:24.1325] Plugins::SpotOn::Connect::_onLmsPlay (2224) LMS play on paused Connect session after the session left this player (stale stream, paused-seek mark set) - sending play to daemon for eject and pull-back (GH #159/#247 stale, 02:00:00:86:00:02)',
+        # 88-gh247-st247-judged-flac-1-261220-1722 server.log (the POST of a pull-back, its confirmation, and the [DIAG] twin of the
+        # same POST that the control-command category prints, not this one)
+        pbk_post  => '[26-12-20 17:24:24.1367] Plugins::SpotOn::Backend::Librespot::transferBack (712) transfer-back: POST http://127.0.0.1:33091/control/transfer for 02:00:00:86:00:02',
+        pbk_conf  => '[26-12-20 17:24:24.5048] Plugins::SpotOn::Backend::Librespot::transferConfirmed (769) transfer-back confirmed by start',
+        pbk_diag  => '[26-12-20 17:24:24.1367] Plugins::SpotOn::Backend::Librespot::transferBack (713) [DIAG] control_cmd_sent: mac=02:00:00:86:00:02 endpoint=/control/transfer body={}',
+        # DERIVED from pbk_post (no pull-back was refused, shared or timed out on the rig): the other outcomes of the same POST as
+        # Backend/Librespot.pm writes them, `transfer-back for <mac> refused (refused:<code>)` (the error callback, an __ANON__ sub
+        # as the rig's other callbacks show), `transfer-back already pending for <mac> - sharing the outcome (<n> waiters)`,
+        # `transfer-back: no start/change within 8 s - falling back` (_transferTimeout, TRANSFER_WAIT_S 8) and the waiter WARN.
+        pbk_ref   => '[26-12-20 17:24:24.6000] Plugins::SpotOn::Backend::Librespot::__ANON__ (736) transfer-back for 02:00:00:86:00:02 refused (refused:409)',
+        pbk_shr   => '[26-12-20 17:24:24.1400] Plugins::SpotOn::Backend::Librespot::transferBack (703) transfer-back already pending for 02:00:00:86:00:02 - sharing the outcome (2 waiters)',
+        pbk_tmo   => '[26-12-20 17:24:32.1400] Plugins::SpotOn::Backend::Librespot::_transferTimeout (784) transfer-back: no start/change within 8 s - falling back',
+        pbk_wfail => '[26-12-20 17:24:32.1401] Plugins::SpotOn::Backend::Librespot::_runWaiters (801) transfer-back: on_fallback waiter failed: died at Connect.pm line 400.',
+        # 95-skip95-prev-1-261220-1804 server.log (the D-15 re-announce, and the forward of the same Previous as its negative)
+        ann       => '[26-12-20 18:05:55.3024] Plugins::SpotOn::Connect::_posbarRenotify (350) Previous: position re-announced once the offset is final (02:00:00:86:00:02)',
+        ann_near  => '[26-12-20 18:05:52.8477] Plugins::SpotOn::Backend::Librespot::control (231) Connect mode: forwarding skip-previous to binary /control/prev (D-14)',
+    );
+    my %dl = (
+        # 95-skip95-pcm-pb3hb3-1-261220-1202 020000860001-unified.log (the beta.3 helper of the bisect legs: the bare form)
+        pcm_bare  => '[2026-12-20T11:04:07Z INFO  spoton::unified] [spoton/unified] Connect track generation 1 -> 2',
+        # 95-skip95-pcm-pb3h42-1-261220-1205 020000860001-unified.log (the 4.2 helper: old_track_bytes, no dropped_bytes)
+        pcm_42    => '[2026-12-20T11:07:21Z INFO  spoton::unified] [spoton/unified] Connect track generation 2 -> 3 mono_ms=86410 old_track_bytes=27392',
+        # 95-skip95-pcm-after-1-261220-1830 020000860001-unified.log (the phase-101 helper: dropped_bytes too, and its drop line)
+        pcm_101   => '[2026-12-20T17:31:12Z INFO  spoton::unified] [spoton/unified] Connect track generation 0 -> 1 mono_ms=24534 old_track_bytes=0 dropped_bytes=0',
+        pcm_drop  => '[2026-12-20T17:32:08Z INFO  spoton::unified] [spoton/unified] /stream: pcm old-title bytes dropped bytes=19200 gen=2',
+        # 95-skip95-pcm-after-1-261220-1830 020000860001-unified.log:160 (RR1-IN-A4-2: the TrackChanged line of a title change, the
+        # nearest real sibling of the generation line; it keeps the helper's own dash)
+        pcm_near  => '[2026-12-20T17:31:52Z INFO  spoton::unified] [spoton/unified] Connect TrackChanged "1ZOKrwEwR3uWeioP7wMduN" -> 4nyn5AdhXYtLwSxRLfZxEP — track_gen=2',
+        # 95-skip95-pauseplay-prev2-1-261220-1750 020000860002-unified.log (the D-13 credit of a skip-driven start, and the credit of
+        # a fresh start, which is not D-13, as its negative)
+        crd       => '[2026-12-20T16:52:01Z INFO  spoton::unified] [spoton/unified] skip-driven relay start: burst credit 98440 frames (2232ms) for the new serial 2489192040 gen=1',
+        crd_near  => '[2026-12-20T16:51:22Z INFO  spoton::unified] [spoton/unified] fresh relay start on a fresh sink timeline (952ms old): burst credit 98440 frames (2232ms)',
+        # DERIVED: unified.rs skip_refund_line (101-08 A2-CR-01, after the rig runs), 4410 frames = 100 ms at 44.1 kHz
+        crd_ref   => '[2026-12-20T16:52:02Z INFO  spoton::unified] [spoton/unified] skip refund: 4410 frames (100ms) of dropped old-serial pages gen=1 refund_total=4410',
+        # DERIVED (RR1-IN-A4-1): the two DEBUG denials of the same budget, unified.rs apply_skip_refund (a report of the generation
+        # that bought the skip credit) and grant_skip_credit (a second write of an already credited mark generation); neither
+        # occurs in the rig runs
+        crd_drop  => '[2026-12-20T16:52:03Z DEBUG spoton::unified] [spoton/unified] skip refund dropped: gen=1 skip_credit_gen=1 refund_gen=0',
+        crd_used  => '[2026-12-20T16:52:04Z DEBUG spoton::unified] [spoton/unified] skip-driven relay start: no burst credit, mark generation 1 already used',
+        # 95-skip95-late-220ms-1-261221-2338 020000860002-unified.log:168 (RR8-FIX: the late-skip hold ended by the late mark), and
+        # :167 of the same log, the `late skip armed` line of the same skip, as its negative (it has its own 96.4 section)
+        hld       => '[2026-12-21T22:40:07Z INFO  spoton::unified] [spoton/unified] /stream: late skip hold ended relay_gen=2 reason=skip held_chunks=1 after_ms=136',
+        hld_near  => '[2026-12-21T22:40:07Z INFO  spoton::unified] [spoton/unified] /stream: late skip armed relay_gen=2 gen=1 s0=2596437461 after_ms=136',
+        # DERIVED (101-08 RR10-FIX, RR10-WR-A2-1): unified.rs seek_flush_line / seek_flush_level (written after the rig runs, no
+        # rig line exists yet), the emitter prefix of the real hld line above with the level the code picks: an OGG relay drops
+        # nothing (DEBUG, the rig runs with spoton=debug), a PCM relay drops the queue (INFO); the text after the prefix is the
+        # format cell gh247_seek_flush_line_form
+        sfl       => '[2026-12-21T22:40:07Z DEBUG spoton::unified] [spoton/unified] /stream: seek flush relay_gen=2 flush_gen=3 dropped_chunks=0',
+        sfl_drop  => '[2026-12-21T22:40:07Z INFO  spoton::unified] [spoton/unified] /stream: seek flush relay_gen=7 flush_gen=12 dropped_chunks=41',
+    );
+    my @order = sort keys %sl;
+    my @dorder = sort keys %dl;
+    my %at;
+    my $i = 0;
+    for my $k (@order) { $at{$k} = $p10108_srv_at->(sprintf('%d.%04d', 1 + int($i / 9), 10 * (($i % 9) + 1)), $sl{$k}); $i++; }
+    $i = 0;
+    for my $k (@dorder) { $at{$k} = $p10108_dmn_at->(1 + int($i / 2), $dl{$k}); $i++; }
+    my $tail = sub { my ($l) = @_; return substr($l, index($l, '[spoton/unified]')); };
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ map { $at{$_} } @order ], daemon => [ map { $at{$_} } @dorder ]);
+    is($exit, 0, '101-08 R: extract-run runs on the real lines (exit 0)') or diag("stderr: $stderr");
+    my %sec = map { $_ => $p90_section->($stdout, $p10108_hdr{$_}) } keys %p10108_hdr;
+
+    # A4-WR-01: _Skip re-fetches the entry (it calls _StopGetNext) and a grouped player's state has an underscore.
+    ok(index($sec{sc}, $at{sc_skip}) >= 0, '101-08 A4-WR-01: the real Skip -> _Skip line is printed in the StreamingController section');
+    ok(index($sec{sc}, $at{sc_play}) >= 0, '101-08 A4-WR-01: the real Play -> _StopGetNext line is printed');
+    ok(index($sec{sc}, $at{sc_wts}) >= 0 && index($sec{sc}, $at{sc_wtsf}) >= 0,
+        '101-08 A4-WR-01: a Play and a StreamingFailed in WAITING_TO_SYNC-STREAMING are printed');
+    ok(index($sec{sc}, $at{sc_hb}) < 0 && index($sec{sc}, $at{sc_pause}) < 0,
+        '101-08 A4-WR-01: the real heartbeat (_CheckSync) and pause (_Pause) lines stay out');
+
+    # A4-WR-02: a command without a source (the LMS-internal jump of `play`) and one with a callback are dispatches too.
+    ok(index($sec{cmd}, $at{cmd_src}) >= 0, '101-08 A4-WR-02: the real jump with its source is printed in the dispatch section');
+    ok(index($sec{cmd}, $at{cmd_nosrc}) >= 0 && index($sec{cmd}, $at{cmd_ptr}) >= 0,
+        '101-08 A4-WR-02: the real sourceless jump and playtracks are printed');
+    ok(index($sec{cmd}, $at{cmd_cbsrc}) >= 0 && index($sec{cmd}, $at{cmd_cbno}) >= 0,
+        '101-08 A4-WR-02: a dispatch with a callback, with and without a source, is printed');
+    ok(index($sec{cmd}, $at{cmd_done}) < 0 && index($sec{cmd}, $at{cmd_query}) < 0,
+        '101-08 A4-WR-02: the real (Done) line and the real status query stay out');
+
+    # A4-WR-03: the marks section shows a mark being cleared as well as set.
+    ok(index($sec{mrk}, $at{mrk_cset}) >= 0 && index($sec{mrk}, $at{mrk_gset}) >= 0 && index($sec{mrk}, $at{mrk_gclr}) >= 0,
+        '101-08 A4-WR-03: the real changed-while-paused set and guard-stop set and clear lines are printed');
+    ok(index($sec{mrk}, $at{mrk_cclr}) >= 0, '101-08 A4-WR-03: the real changed-while-paused mark cleared line is printed');
+    ok(index($sec{mrk}, $at{mrk_psclr}) >= 0, '101-08 A4-WR-03: the real pending seek cleared (applied) line is printed');
+    ok(index($sec{mrk}, $at{mrk_near}) < 0, '101-08 A4-WR-03: the real stale-play line that names the paused-seek mark stays out');
+
+    # A4-WR-04: every outcome of a pull-back POST is printed, the refused one (D-10 starvation) included.
+    ok(index($sec{pbk}, $at{pbk_post}) >= 0 && index($sec{pbk}, $at{pbk_conf}) >= 0 && index($sec{pbk}, $at{pbk_tmo}) >= 0,
+        '101-08 A4-WR-04: the real POST and confirmation and the timeout line are printed in the pull-back section');
+    ok(index($sec{pbk}, $at{pbk_ref}) >= 0, '101-08 A4-WR-04: a refused pull-back is printed');
+    ok(index($sec{pbk}, $at{pbk_shr}) >= 0, '101-08 A4-WR-04: a pull-back that shares a pending outcome is printed');
+    ok(index($sec{pbk}, $at{pbk_wfail}) >= 0, '101-08 A4-WR-04: a failed pull-back waiter is printed');
+    ok(index($sec{pbk}, $at{pbk_diag}) < 0, '101-08 A4-WR-04: the real [DIAG] twin of the POST stays out of the pull-back section');
+
+    # A4-WR-05: the generation line of every helper build, the bare beta.3 form included.
+    ok(index($sec{pcm}, $tail->($at{pcm_42})) >= 0 && index($sec{pcm}, $tail->($at{pcm_101})) >= 0 && index($sec{pcm}, $tail->($at{pcm_drop})) >= 0,
+        '101-08 A4-WR-05: the real 4.2 and phase-101 generation lines and the real drop line are printed in the PCM section');
+    # anchored at the line end: the bare text is a prefix of the longer forms
+    like($sec{pcm}, qr/\Q@{[ $tail->($at{pcm_bare}) ]}\E$/m, '101-08 A4-WR-05: the real bare generation line of the beta.3 helper is printed');
+    ok(index($sec{pcm}, $tail->($at{pcm_near})) < 0, '101-08 RR1-IN-A4-2: the real TrackChanged line of a title change stays out of the PCM section');
+
+    # A4-IN-02: the D-15 re-announce and the D-13 credit and refund have a section each.
+    ok(index($sec{ann}, $at{ann}) >= 0, '101-08 A4-IN-02: the real D-15 re-announce line is printed in its section');
+    ok(index($sec{ann}, $at{ann_near}) < 0, '101-08 A4-IN-02: the real forward of the same Previous stays out of the re-announce section');
+    ok(index($sec{crd}, $tail->($at{crd})) >= 0 && index($sec{crd}, $tail->($at{crd_ref})) >= 0,
+        '101-08 A4-IN-02: the real skip-driven credit line and the refund line are printed in the credit section');
+    ok(index($sec{crd}, $tail->($at{crd_near})) < 0, '101-08 A4-IN-02: the real fresh-start credit stays out of the skip credit section');
+    # RR1-IN-A4-1: a denied refund and a denied skip credit are printed too, so a denial does not read as "no report came".
+    ok(index($sec{crd}, $tail->($at{crd_drop})) >= 0, '101-08 RR1-IN-A4-1: a dropped refund report is printed in the credit section');
+    ok(index($sec{crd}, $tail->($at{crd_used})) >= 0, '101-08 RR1-IN-A4-1: a denied skip credit (mark generation already used) is printed in the credit section');
+
+    # RR8-FIX: the real end-of-hold line of the late 220 ms run is printed byte for byte in its own section, the `late skip armed`
+    # line of the same skip stays out of it.
+    # the section prints `[UTC->lokal <local time>] ` and then the raw line; everything after that prefix must be the line as written
+    like($sec{hld}, qr/^\[UTC->lokal [^\]]*\] \Q$at{hld}\E$/m, '101-08 RR8-FIX: the real late skip hold line is printed byte for byte in its section');
+    ok(index($sec{hld}, $tail->($at{hld_near})) < 0, '101-08 RR8-FIX: the real late skip armed line of the same skip stays out of the hold section');
+    like($stdout, qr/^--- \Q$p10108_hdr{hld}\E[^\n]*\(Anzahl: 1 im Fenster/m, '101-08 RR8-FIX: the hold section counts its one line');
+
+    # RR10-FIX (RR10-WR-A2-1): both flush lines (OGG at DEBUG, PCM drop at INFO) are printed byte for byte in their own section;
+    # the late-skip lines stay out of it and the flush lines stay out of the hold section.
+    like($sec{sfl}, qr/^\[UTC->lokal [^\]]*\] \Q$at{sfl}\E$/m, '101-08 RR10-FIX: the DERIVED OGG seek flush line (dropped_chunks=0, DEBUG) is printed byte for byte in its section');
+    like($sec{sfl}, qr/^\[UTC->lokal [^\]]*\] \Q$at{sfl_drop}\E$/m, '101-08 RR10-FIX: the DERIVED PCM seek flush line (dropped_chunks>0, INFO) is printed byte for byte in its section');
+    ok(index($sec{sfl}, $tail->($at{hld})) < 0 && index($sec{sfl}, $tail->($at{hld_near})) < 0,
+        '101-08 RR10-FIX: the late skip hold and armed lines stay out of the seek flush section');
+    ok(index($sec{hld}, $tail->($at{sfl})) < 0 && index($sec{hld}, $tail->($at{sfl_drop})) < 0,
+        '101-08 RR10-FIX: the seek flush lines stay out of the late skip hold section');
+    like($stdout, qr/^--- \Q$p10108_hdr{sfl}\E[^\n]*\(Anzahl: 2 im Fenster/m, '101-08 RR10-FIX: the seek flush section counts its two lines');
+};
+
 done_testing();

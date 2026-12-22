@@ -1,6 +1,6 @@
 [package]
 name = "spoton"
-version = "4.1.1"
+version = "4.2.1"
 edition = "2021"
 authors = ["SpotOn Contributors"]
 description = "SpotOn librespot integration binary for LMS"
@@ -35,3 +35,8 @@ http-body-util = "0.1"
 tokio-stream   = "0.1"
 log            = "0.4"
 env_logger     = "0.11"
+
+[dev-dependencies]
+# 101-08 RR2-WR-A2-2: tests build a real PlayerEvent::TrackChanged (its AudioItem lives here).
+# Same fork branch as the three crates above, so Cargo.lock keeps one librespot-metadata entry.
+librespot-metadata = { git = "https://github.com/stiefenm/librespot", branch = "spoton/rebase-2026-11", default-features = false, features = ["rustls-tls-native-roots"] }

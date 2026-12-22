@@ -542,9 +542,12 @@ impl LMS {
     }
 
     /// TrackChanged handling, split out of `handle_player_event` so the unit
-    /// tests can drive it without building an `AudioItem` (that type lives in
-    /// librespot-metadata, which this crate does not depend on directly).
-    /// Behaviour is exactly the former TrackChanged arm.
+    /// tests can drive it with a bare id. The TrackChanged arm passes
+    /// `audio_item.track_id.to_id()`. 101-08 RR3-WR-A2-1: the tests can build a
+    /// real `AudioItem` since librespot-metadata became a dev-dependency (RR2-WR-A2-2);
+    /// `test_events::track_changed_event` is that event, and
+    /// `track_changed_event_through_the_arm_sends_start_and_change_with_bare_ids` pins
+    /// the arm itself. Behaviour is exactly the former TrackChanged arm.
     async fn handle_track_changed(&self, new_id: &str, current_track: &mut Option<String>) {
         log::debug!("[spoton] TrackChanged: track_id={new_id}");
         // GH #230: any track announcement answers the paused-start question.
@@ -654,6 +657,48 @@ impl LMS {
         };
         if tokio::time::timeout(Duration::from_secs(5), send).await.is_err() {
             log::debug!("[spoton] notify({cmd}): timed out after 5s");
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Shared test events (101-08 RR3-WR-A2-1)
+// -------------------------------------------------------------------------
+
+/// Player events as the fork's player sends them, shared by the test modules of
+/// connect.rs and unified.rs.
+#[cfg(test)]
+pub(crate) mod test_events {
+    use librespot_playback::player::PlayerEvent;
+
+    /// 101-08 RR2-WR-A2-2 (moved here from unified.rs by RR3-WR-A2-1): a real TrackChanged
+    /// as the player sends it (`player.rs`, `audio_item: Box<AudioItem>`); librespot-metadata
+    /// is a dev-dependency for this. `UniqueFields::Local` needs no catalogue data; the
+    /// consumers read only `track_id`. `uri` carries the `spotify:track:` form, so a consumer
+    /// that read it instead of `track_id` would be told apart from one that reads the id.
+    pub(crate) fn track_changed_event(id: &str) -> PlayerEvent {
+        use librespot_metadata::audio::{AudioFiles, AudioItem, UniqueFields};
+        PlayerEvent::TrackChanged {
+            audio_item: Box::new(AudioItem {
+                track_id: librespot_core::SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap(),
+                uri: format!("spotify:track:{id}"),
+                files: AudioFiles::default(),
+                name: String::new(),
+                covers: Vec::new(),
+                language: Vec::new(),
+                duration_ms: 0,
+                is_explicit: false,
+                availability: Ok(()),
+                alternatives: None,
+                unique_fields: UniqueFields::Local {
+                    artists: None,
+                    album: None,
+                    album_artists: None,
+                    number: None,
+                    disc_number: None,
+                    path: std::path::PathBuf::new(),
+                },
+            }),
         }
     }
 }
@@ -951,6 +996,26 @@ mod event_translation_tests {
         let mut cur: Option<String> = None;
         lms.handle_track_changed(TRACK_A, &mut cur).await;
         assert_eq!(fake.drain(&lms).await, vec![format!("start {TRACK_A} 0 1")]);
+    }
+
+    /// 101-08 RR3-WR-A2-1: the TrackChanged arm of `handle_player_event` itself, not only
+    /// `handle_track_changed`. Two real `PlayerEvent::TrackChanged` through the arm: the
+    /// session start sends `start <bare id> 0 1`, the next title `change <bare id> <bare id>`
+    /// (the arm passes `track_id.to_id()`, never the `spotify:track:` uri), and the cursor
+    /// holds the bare id.
+    #[tokio::test]
+    async fn track_changed_event_through_the_arm_sends_start_and_change_with_bare_ids() {
+        use super::test_events::track_changed_event;
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let mut cur: Option<String> = None;
+        lms.handle_player_event(&track_changed_event(TRACK_A), &mut cur).await;
+        lms.handle_player_event(&track_changed_event(TRACK_B), &mut cur).await;
+        assert_eq!(
+            fake.drain(&lms).await,
+            vec![format!("start {TRACK_A} 0 1"), format!("change {TRACK_B} {TRACK_A}")]
+        );
+        assert_eq!(cur.as_deref(), Some(TRACK_B));
     }
 
     /// D-20: `stop inactive` carries the counter of the session it ends in

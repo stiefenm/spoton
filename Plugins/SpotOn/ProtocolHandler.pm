@@ -849,6 +849,10 @@ sub getNextTrack {
                             );
                             # 88 review WR-04: the fallback is terminal for LMS's own retry
                             $client->pluginData(connectPullbackFellBack => { url => $url, at => Time::HiRes::time() });
+                            # 101-08 A1-WR-04 (GH #247, D-09): a seek remembered for this pull-back goes with it - a
+                            # later Play of the entry (inside the seek's ttl) must not apply a seek made before a full
+                            # Browse playback
+                            Plugins::SpotOn::Connect::_clearPendingSeek($client, 'pullback_fallback');
                             _openDeadConnectUrl($song, $url, $successCb, $errorCb);
                         },
                         on_confirmed => sub {

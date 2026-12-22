@@ -5,6 +5,32 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.1-beta.1] - 2026-12-22
+
+**Installing this beta.** This is the first beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta1 as an update over 4.2.0. Restart LMS after the update. All changes are for librespot with Spotify Connect; Soloist is unchanged.
+
+### Fixed
+- **librespot with Spotify Connect: Play in the Spotify app after a longer pause in the app is no longer ignored.** Before, LMS could stop following the session after such a pause. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/250
+- **librespot with Spotify Connect: Play in LMS or Material after the paused session was moved to another device now brings the session back and continues where it was paused**, instead of waiting in buffering for minutes. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/247
+- **librespot with Spotify Connect: a new position set in LMS while the paused session is on another device is kept**, so Play continues from there once the session is back. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/247
+- **librespot with Spotify Connect: Previous, or another change of title or position, while paused no longer plays a piece of the old audio first when you press Play.** A pause with nothing changed still resumes at once. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/247
+- **librespot with Spotify Connect: on a title that Spotify plays from another release of the same song, a position set while the session was away is no longer lost when the session comes back, and Play after the title was reloaded during a pause no longer restarts the stream when nothing changed.** Found in our own tests of the fix for https://github.com/stiefenm/spoton/issues/247.
+- **librespot with Spotify Connect: a rare stall without sound after a seek right after the session was taken back to the player is fixed.** Found in our own tests of the fix for https://github.com/stiefenm/spoton/issues/247.
+- **librespot with PCM: Next starts the new title sooner again, about as fast as before 4.2.0.** Fixed, please confirm: https://github.com/stiefenm/spoton/issues/236
+- **librespot with OGG: a Next that arrives just after the player asked for the new stream no longer plays a moment of the old title.** Fixed, please confirm: https://github.com/stiefenm/spoton/issues/236
+- **librespot with OGG: pressing Previous several times while playing no longer empties the player's buffer step by step.** Fixed, please confirm: https://github.com/stiefenm/spoton/issues/236
+- **librespot with Spotify Connect: the progress bar in Material follows a single Previous again** instead of running on for a few seconds. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/236
+- **librespot: when the Spotify session is on another device, the player's stream request is answered at once** instead of after up to 5 seconds.
+- **librespot: taking a session back to the player is faster, and a hand-over from the Spotify app no longer ends the session early.** The librespot helper now carries two upstream librespot changes for hand-overs (https://github.com/librespot-org/librespot/pull/1885 and https://github.com/librespot-org/librespot/pull/1814). On our test setup the 3-second wait at a hand-over is gone, and the first sound after taking the session back came after about 1.7 seconds instead of about 5 seconds. Reported in https://github.com/stiefenm/spoton/issues/247.
+
+### Changed
+- **The librespot helper is version 4.2.1.**
+
+### Known issues
+- **librespot with PCM: a very short rest of the previous title, about 20 ms, can still be heard after Next.**
+- **librespot with Spotify Connect: a pause in the Spotify app reaches the player about a third of a second later, because LMS fades the volume out first.** A reported emptying of the player's buffer during that time did not show on our test setup; this beta does not change it.
+- The known issues of 4.2.0 below still apply.
+
 ## [4.2.0] - 2026-12-19
 
 **SpotOn 4.2 is an update over 4.1.0 for both backends.** Soloist keeps a Connect-off player out of the Spotify app's device list, fills the reserve against the short silence at title ends, crossfades as set in the Spotify app and plays as loud as librespot. With librespot, Next, Play after moving the position while paused, and stop or clear in LMS behave better during a Spotify Connect session. The Christmas greeting and the Christmas logo are new, and the fixes of the eleven 4.2 betas are included. The plugin manager offers 4.2.0 as an update over 4.1.0 and over every 4.2 beta. Restart LMS after the update. The sections below sum up what changes when you come from 4.1.0; the 4.2 beta entries further down list every change in detail.

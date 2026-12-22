@@ -1572,6 +1572,1593 @@ sub gh247_after_paused_seek {
     is_deeply([ gh219_post_urls() ], [], 'GH247-S1: a role without connectClaimGate posts nothing');
 }
 
+# ------------------------------------------------------------
+# 101-04 (GH #250, D-06): the player's own live Connect entry without metadata. After an app pause LMS
+# re-fetched the entry (_StopGetNext -> _getNextTrack -> Slim::Player::Song->new): the new Song carries no
+# `info` pluginData, the URL has a cached spotifyUri, so the `info` heuristic read it as a dead history entry.
+# _onPause's D-16 block then released the claim and the resume handler dropped the app's Play. The own live
+# entry (url eq lastConnectPlayUrl, claim held, not a per-track URL) keeps both; a genuine history entry
+# (another URL with a cached spotifyUri) is still dropped (the guard stays).
+# ------------------------------------------------------------
+my $GH250_URL = 'spoton://connect-1794684238324';
+sub gh250_setup {
+    gh219_setup();
+    $Slim::Utils::Cache::STORE{ 'spoton_connect_last_' . $C->id } = $GH250_URL;   # _rememberConnectPlayUrl
+    return;
+}
+# LMS re-creates the entry: a fresh Song without `info` (StreamingController.pm _getNextTrack)
+sub gh250_refetch { my (%a) = @_; $LMS->{song} = MockSong->new(url => $GH250_URL, info => undef, %a); return; }
+sub gh250_lit_hits {
+    my ($lit) = @_;
+    my $id = $C->id;
+    return scalar grep { index($_, $lit) >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO;
+}
+# the predicate through can(): at RED the sub is absent and the cells fail on their assertion (-1), not on a die
+sub gh250_own { my $f = Plugins::SpotOn::Connect->can('_isOwnLiveConnectEntry'); return $f ? $f->($C) : -1; }
+sub gh250_info_has { my ($lit) = @_; return scalar grep { index($_, $lit) >= 0 } @Slim::Utils::Log::INFO; }
+# LMS's playmode as Slim::Player::Source reports it (the D-16 block reads it)
+sub gh250_playmode { my ($c) = @_; return $c->isStopped ? 'stop' : $c->isPaused ? 'pause' : 'play'; }
+# the #250 state: app pause (source-marked pause 1 applied, its echo delivered), then the re-fetch
+sub gh250_paused_refetched {
+    gh250_setup();
+    ev('stop');            # "Spotify told us to pause": connectPauseTs stamped, source-marked pause 1
+    gh219_apply_sent();
+    gh219_deliver();       # the echo of that pause, still on the old song with `info`
+    gh250_refetch();
+    return;
+}
+
+# GH250-1: the `playlist stop` of the re-fetch inside the echo window keeps the claim
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    gh250_paused_refetched();
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    ok($CONNECT->isSpotifyConnect($C), 'GH250-1: the stop of the re-fetched own entry keeps the Connect claim');
+    is(gh250_lit_hits('Connect claim kept: own live Connect entry without metadata ('), 1,
+        'GH250-1: ... with one claim-kept INFO line naming the player');
+    is(gh250_info_has('D-16: stale Connect claim on'), 0, 'GH250-1: ... and no D-16 stale-claim line');
+}
+
+# GH250-2: the app's Play on that entry is not dropped (LMS paused: plain pause 0; LMS stopped: the GH #230 re-entry)
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    gh250_paused_refetched();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'TRK250', '12.000');
+    my @c = cmds();
+    is(gh250_info_has('Dropping spurious resume'), 0, 'GH250-2: the resume on the own entry without metadata is not dropped');
+    is(gh250_lit_hits('resume on own live Connect entry without metadata - not dropped ('), 1,
+        'GH250-2: ... with one not-dropped INFO line naming the player');
+    is_deeply(\@c, ['pause 0'], 'GH250-2: ... LMS paused gets the plain pause 0, no playlist play');
+
+    gh250_paused_refetched();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    $LMS->stop;
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'TRK250', '12.000');
+    @c = cmds();
+    is(gh250_info_has('Dropping spurious resume'), 0, 'GH250-2: LMS stopped on the own entry: the resume is not dropped either');
+    ok((grep { m{^playlist play spoton://connect-\d+$} } @c), 'GH250-2: ... it re-enters via playlist play (GH #230 stopped own entry)');
+}
+
+# GH250-3 (D-06: the guard stays): another connect URL with a cached spotifyUri, not lastConnectPlayUrl
+{
+    local $main::INFO_ON = 1;
+    gh250_setup();
+    my $old = 'spoton://connect-77';
+    $Slim::Utils::Cache::STORE{ 'spoton_meta_' . md5_hex($old) } = { spotifyUri => 'spotify:track:OLD' };
+    $LMS->{song} = MockSong->new(url => $old, info => undef);
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'TRK203', '3.0');
+    is_deeply([ cmds() ], [], 'GH250-3: a genuine history entry (other URL, cached spotifyUri) is still dropped, nothing sent');
+    is(gh250_info_has('Dropping spurious resume for dead history URL'), 1, 'GH250-3: ... with the dead-history line');
+}
+
+# GH250-4: own URL without metadata but the claim released: the predicate is 0 and the old drop holds
+{
+    local $main::INFO_ON = 1;
+    gh250_setup();
+    gh250_refetch();
+    $CONNECT->releaseConnectClaim($C, 'test');
+    is(gh250_own(), 0, 'GH250-4: own URL with the claim released: not the own live entry');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'TRK250', '12.000');
+    is(gh250_info_has('Dropping spurious resume for dead history URL'), 1, 'GH250-4: ... the resume is dropped as before');
+}
+
+# GH250-5: own URL with a per-track streamUrl (a Browse translation): predicate 0
+{
+    gh250_setup();
+    gh250_refetch(streamUrl => 'spoton://track:XYZ');
+    is(gh250_own(), 0, 'GH250-5: own URL with a per-track streamUrl: not the own live entry');
+    $LMS->{song} = MockSong->new(url => $GH250_URL, info => undef);
+    is(gh250_own(), 1, 'GH250-5: ... the same entry with the connect streamUrl is');
+    {
+        no warnings 'redefine';
+        local *Plugins::SpotOn::Unified::DaemonManager::backendFor = sub { NoTransferRole->new };
+        is(gh250_own(), 0, 'GH250-5: ... and never for a role without connectClaimGate');
+    }
+}
+
+# GH250-6 (the pause path goes on): an unmarked LMS pause 1 on the own entry outside the echo window
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    gh250_setup();
+    gh250_refetch();
+    $C->pluginData(connectPauseTs => 1);       # the last plugin pause was long ago
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $LMS->pause;
+    gh219_deliver();
+    ok($CONNECT->isSpotifyConnect($C), 'GH250-6: an LMS pause on the own entry without metadata keeps the claim');
+    is_deeply([ gh219_post_urls() ], ['/control/pause'], 'GH250-6: ... and posts exactly one /control/pause');
+}
+
+# GH250-7: an LMS unpause on that entry is not skipped as a history replay
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    gh250_setup();
+    gh250_refetch();
+    $LMS->{ps} = 'PAUSED';
+    $C->pluginData(connectPauseTs => 1);
+    $C->pluginData(connectSessionPaused => 1);
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $LMS->pause;               # PAUSED -> PLAYING, `playlist pause 0`
+    gh219_deliver();
+    is(gh250_info_has('Skipping daemon unpause - history replay URL detected'), 0, 'GH250-7: the LMS unpause on the own entry is not skipped as a history replay');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH250-7: ... and posts exactly one /control/play');
+}
+
+# GH250-8: _playsOwnLiveConnectStream sees the own entry without metadata (never-started and stop-inactive reads)
+{
+    gh250_setup();
+    gh250_refetch();
+    is(Plugins::SpotOn::Connect::_playsOwnLiveConnectStream($C), 1, 'GH250-8: _playsOwnLiveConnectStream reads 1 for the own live entry without metadata');
+    $CONNECT->releaseConnectClaim($C, 'test');
+    is(Plugins::SpotOn::Connect::_playsOwnLiveConnectStream($C), 0, 'GH250-8: ... and 0 after the claim is released');
+}
+
+# ------------------------------------------------------------
+# 101-04 (GH #247, D-08): Play from LMS after the GH #230 guard stop. The paused transfer stopped LMS with the
+# plugin's own source-marked `stop` (paused-start, stuck rebuffer, never-started app pause); a `play` from STOPPED
+# re-opens the entry (`playlist jump <index>`, a new Song without `info`) and must reach the daemon as ONE
+# /control/play. A user stop after the guard stop (outside the 1 s echo window) clears the guard mark, so A7's
+# shape stays silent. The guard branch keeps the 96.3 state gate (BUFFERING at delivery only).
+# ------------------------------------------------------------
+sub gd_hits { my ($lit) = @_; my $id = $C->id; return scalar grep { index($_, $lit) >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO; }
+sub gd_mark { return ($C->pluginData('connectGuardStop') // 0) ? 1 : 0; }
+# the GH #230 paused transfer on the own entry: LMS opened it and never started (INITIAL buffering), the daemon
+# reports `stop paused-start`, Connect stops LMS (source-marked) and the echo of that stop arrives inside 1 s
+sub gd_guard_stop {
+    my (%a) = @_;
+    gh250_setup();
+    $LMS->{ps} = 'BUFFERING';
+    if ($a{site} && $a{site} eq 'never') { ev('stop'); }            # app pause while LMS never started
+    else                                  { ev('stop', 'paused-start'); }
+    gh219_apply_sent();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));   # the unmarked LMS echo of the guard stop (inside 1 s)
+    return;
+}
+# LMS `play` from STOPPED: playcontrolCommand executes `playlist jump <index>` (Commands.pm), _StopGetNext creates a
+# new Song without `info`; delivery order: the `play` notification first, then the jump's
+sub gd_play_from_stopped {
+    gh250_refetch();
+    gh247_play(gh247_req('play'), 'playFromStopped');
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('0'));
+    return;
+}
+
+# GH247-GD1: guard stop (paused-start), then LMS play from STOPPED: one /control/play, marks cleared
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    is(gd_mark(), 1, 'GH247-GD1: the paused-start guard stop sets the guard-stop mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gd_play_from_stopped();
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-GD1: play from STOPPED after the guard stop posts exactly one /control/play');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 1, 'GH247-GD1: ... with one guard-forward INFO line naming the player');
+    is(gd_mark(), 0, 'GH247-GD1: ... the guard-stop mark is cleared');
+    is($C->pluginData('connectSessionPaused'), 0, 'GH247-GD1: ... and connectSessionPaused is cleared');
+}
+# GH247-GD1 (stuck-rebuffer site): LMS rebuffers on its own entry at the paused start, Connect stops it
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    local *LmsModel::buffering = sub { 2 };
+    gd_guard_stop();
+    is(gd_mark(), 1, 'GH247-GD1: the stuck-rebuffer guard stop sets the guard-stop mark too');
+    gh219_reset_wire();
+    gd_play_from_stopped();
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-GD1: ... and the play from STOPPED after it posts exactly one /control/play');
+}
+
+# GH247-GD2: Material's `playlist jump 0` (index == the current index) after the guard stop
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh250_refetch();
+    $LMS->playFromStopped;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('0'));
+    gh219_deliver();
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-GD2: playlist jump 0 to the current index after the guard stop posts one /control/play');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 1, 'GH247-GD2: ... with one guard-forward INFO line');
+}
+
+# GH247-GD3 (A7 shape, 101-08 A1-WR-01): guard stop, then the user's stop 2 s later, then play: nothing. After the
+# guard stop LMS is STOPPED: a user `stop` (or power off) there is a no-op in playcontrolCommand and _Stop suppresses
+# the `playlist stop` notification, so the ONLY notification is the bare `stop` command itself (_onLmsStop).
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_onLmsStop(Test::Req->new(client => $C, cmd => ['stop']));   # the user's own stop
+    is(gd_mark(), 0, 'GH247-GD3: a bare user stop on the STOPPED player after the echo window clears the guard-stop mark');
+    is(scalar(grep { index($_, 'guard-stop mark cleared (user_stop)') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-GD3: ... with reason user_stop');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gd_play_from_stopped();
+    is_deeply([ gh219_post_urls() ], [], 'GH247-GD3: the play after guard stop + user stop posts nothing');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 0, 'GH247-GD3: ... and writes no guard-forward line');
+}
+# GH247-GD3-PS: the same user stop delivered as `playlist stop` (_onPause) clears the mark too
+{
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    is(gd_mark(), 0, 'GH247-GD3-PS: a user `playlist stop` after the echo window clears the guard-stop mark');
+}
+# GH247-GD3-EW: a bare `stop` inside the 1 s echo window, and the plugin's own source-marked `stop`, keep the mark
+{
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    gd_guard_stop();
+    Plugins::SpotOn::Connect::_onLmsStop(Test::Req->new(client => $C, cmd => ['stop']));
+    is(gd_mark(), 1, 'GH247-GD3-EW: a bare stop inside the 1 s echo window keeps the guard-stop mark');
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    Plugins::SpotOn::Connect::_onLmsStop(Test::Req->new(client => $C, cmd => ['stop'], source => 'Plugins::SpotOn::Connect'));
+    is(gd_mark(), 1, 'GH247-GD3-EW: ... and so does the plugin\'s own source-marked stop outside it');
+    Plugins::SpotOn::Connect::_onLmsClear(Test::Req->new(client => $C, cmd => ['playlist', 'clear']));
+    is(gd_mark(), 1, 'GH247-GD3-EW: ... and a `playlist clear` (not a stop) leaves it');
+    {
+        local *Slim::Player::Source::playmode = sub { 'play' };   # LMS's own stop inside a jump
+        Plugins::SpotOn::Connect::_onLmsStop(Test::Req->new(client => $C, cmd => ['stop']));
+    }
+    is(gd_mark(), 1, 'GH247-GD3-EW: ... and a stop delivered with playmode play (a jump\'s own) leaves it');
+}
+
+# GH247-GD4: the guard stop's own echo inside 1 s does not clear the mark
+{
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    gd_guard_stop();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));   # a second echo, still inside 1 s
+    is(gd_mark(), 1, 'GH247-GD4: the echo of the guard stop inside 1 s keeps the guard-stop mark');
+}
+
+# GH247-GD5: the never-started site (app pause while LMS never started) behaves like GD1
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop(site => 'never');
+    is(gd_mark(), 1, 'GH247-GD5: the never-started stop sets the guard-stop mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gd_play_from_stopped();
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-GD5: play from STOPPED after the never-started stop posts exactly one /control/play');
+}
+
+# GH247-GD6 (101-08 A1-WR-02): `playlist jump 1` onto another entry after the guard stop: no play forwarded. LMS runs
+# the handler after the jump (_getNextTrack queued the new Song), so playingSongIndex IS the jump target (1) and the
+# playing song is the jumped-to entry: here a foreign Connect entry that still carries `info` (an older session's).
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 1 };
+    gd_guard_stop();
+    gh219_reset_wire();
+    $LMS->{song} = MockSong->new(url => 'spoton://connect-1794684200000', info => { spotifyUri => 'spotify:track:OLDSESS' });
+    $LMS->playFromStopped;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('1'));
+    gh219_deliver();
+    is_deeply([ gh219_post_urls() ], [], 'GH247-GD6: playlist jump onto a foreign Connect entry after the guard stop posts nothing');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 0, 'GH247-GD6: ... writes no guard-forward line');
+    is(gd_mark(), 1, 'GH247-GD6: ... and the guard-stop mark stays');
+}
+# GH247-GD11 (101-08 RR1-IN-A1-4): Next (`playlist jump +1`) from STOPPED after the guard stop is never the guard
+# forward (the absolute-index gate): it stays skip_next plus the paused-session play
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh250_refetch();
+    $LMS->playFromStopped;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('+1'));
+    gh219_deliver();
+    is_deeply([ gh219_post_urls() ], ['/control/next', '/control/play'], 'GH247-GD11: playlist jump +1 after the guard stop posts /control/next then /control/play');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 0, 'GH247-GD11: ... and writes no guard-forward line');
+}
+
+# GH247-GD6-OWN: an absolute jump onto the own entry at another index forwards once (the index is not the gate)
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 2 };
+    gd_guard_stop();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh250_refetch();
+    $LMS->playFromStopped;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('2'));
+    gh219_deliver();
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-GD6-OWN: playlist jump 2 onto the own entry after the guard stop posts one /control/play');
+}
+# GH247-GD8: guard-stop mark set but the session no longer paused: the play from STOPPED is not guard-forwarded
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    $C->pluginData(connectSessionPaused => 0);
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh250_refetch();
+    $LMS->playFromStopped;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('0'));
+    gh219_deliver();
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 0, 'GH247-GD8: a jump after the guard stop with the session not paused writes no guard-forward line');
+    is(gd_mark(), 1, 'GH247-GD8: ... and leaves the guard-stop mark');
+}
+# GH247-GD9: the `play` notification alone (no jump) while the playing song is a foreign Connect entry: not forwarded
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $LMS->{song} = MockSong->new(url => 'spoton://connect-1794684200000', info => undef);
+    gh247_play(gh247_req('play'), 'playFromStopped');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 0, 'GH247-GD9: a play onto a foreign dead Connect entry after the guard stop writes no guard-forward line');
+    is(gd_mark(), 1, 'GH247-GD9: ... and leaves the guard-stop mark');
+}
+
+# GH247-GD7 (state gate kept): the play delivered with LMS still STOPPED, and with LMS strictly PLAYING
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh250_refetch();
+    gh247_play(gh247_req('play'), 'none');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-GD7: guard mark set, play delivered while LMS still reads STOPPED: posts nothing');
+    $LMS->{ps} = 'PLAYING'; $LMS->{ss} = 'STREAMING';
+    gh247_play(gh247_req('play'), 'none');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-GD7: ... and while LMS reads strictly PLAYING: posts nothing');
+    is(gd_hits('forwarding play to daemon after the guard stop ('), 0, 'GH247-GD7: ... and no guard-forward line');
+}
+
+# ------------------------------------------------------------
+# 101-04 (GH #247, D-09): an LMS seek while the session is moved away (claim released by `stop inactive`, LMS paused
+# on the player's own last Connect entry, no peer holds the claim) is remembered and applied ONCE after the pull-back
+# is confirmed (`transfer-back confirmed by`), one tick later, through the librespot seek path. Dropped after 60 s
+# (ttl), when another session starts instead (session_change) or on the user's own stop (user_stop).
+# ------------------------------------------------------------
+sub rs_hits { my ($lit) = @_; my $id = $C->id; return scalar grep { index($_, $lit) >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO; }
+# the session moved away while paused: LMS paused on its own entry, then `stop inactive` released the claim
+sub rs_moved_away {
+    gh250_setup();
+    $LMS->pause;
+    $LMS->{notif} = [];
+    ev('stop', 'inactive', '');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Timers::SET = ();
+    return;
+}
+# the pull-back: ProtocolHandler armed it (connectTransferPending), the session arrives as `start`, then one tick
+sub rs_pullback {
+    my (%a) = @_;
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] }) unless $a{no_pending};
+    ev('start', $a{track} // 'TRK247', '0.000');
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek) if Plugins::SpotOn::Connect->can('_applyPendingSeek');
+    return;
+}
+sub rs_seek_bodies { return map { $_->{rest}[2] } grep { $_->{url} =~ m{/control/seek$} } posts(); }
+sub rs_debounced { return scalar grep { $_->[2] == \&Plugins::SpotOn::Connect::_forwardLibrespotSeek } @Slim::Utils::Timers::SET; }
+
+# GH247-RS1: the seek while moved away is remembered, nothing is sent now
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    ok(!$CONNECT->isSpotifyConnect($C), 'GH247-RS1 precondition: the claim is released');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    is(scalar(posts()), 0, 'GH247-RS1: an LMS seek while the session is moved away posts nothing now');
+    is(rs_debounced(), 0, 'GH247-RS1: ... and arms no debounced seek');
+    is(rs_hits('seek remembered for the pull-back: 42000 ms ('), 1, 'GH247-RS1: ... it is remembered once (42000 ms, player id)');
+}
+
+# GH247-RS1-T (101-08 A1-WR-03): the Browse translation of the own entry (streamUrl spoton://track:) is not the moved-away
+# session: a seek there, playing or paused, is not remembered and stamps no paused-seek mark
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $LMS->{song} = MockSong->new(url => $GH250_URL, info => undef, streamUrl => 'spoton://track:XYZ');
+    $LMS->{ps} = 'PLAYING'; $LMS->{ss} = 'STREAMING';
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    is(rs_hits('seek remembered for the pull-back: '), 0, 'GH247-RS1-T: a seek on the Browse translation of the own entry (LMS playing) is not remembered');
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS1-T: ... and leaves no pending seek');
+    $LMS->{ps} = 'PLAYING';
+    $LMS->pause;
+    $LMS->seekWhilePaused;
+    Plugins::SpotOn::Connect::_onSeek(seek_req(50));
+    is(rs_hits('seek remembered for the pull-back: '), 0, 'GH247-RS1-T: ... nor a paused seek there');
+    is($C->pluginData('connectPausedSeek') // 0, 0, 'GH247-RS1-T: ... which stamps no paused-seek mark');
+}
+# GH247-RS1-F: a seek on another Connect entry (not the last play URL) while moved away is not remembered
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $LMS->{song} = MockSong->new(url => 'spoton://connect-1794684200000', info => undef);
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    is(rs_hits('seek remembered for the pull-back: '), 0, 'GH247-RS1-F: a seek on a foreign Connect entry while moved away is not remembered');
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS1-F: ... and leaves no pending seek');
+}
+
+# GH247-RS2: the confirmed pull-back applies it once, one tick later
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback();
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":42000}'], 'GH247-RS2: the confirmed pull-back posts exactly one /control/seek with 42000');
+    is(rs_hits('pending seek applied after transfer-back: 42000 ms ('), 1, 'GH247-RS2: ... with one applied INFO line');
+    is($C->pluginData('connectPendingSeek') || 0, 0, 'GH247-RS2: ... and the pending seek is cleared');
+    gh219_reset_wire();
+    rs_pullback();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS2: a second confirmation applies nothing');
+}
+
+# GH247-RS3: a second seek before the pull-back replaces the first
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    Plugins::SpotOn::Connect::_onSeek(seek_req(77));
+    gh219_reset_wire();
+    rs_pullback();
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":77000}'], 'GH247-RS3: only the last seek (77000) is applied');
+}
+
+# GH247-RS4: the pull-back 61 s after the seek applies nothing (ttl)
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    my $p = $C->pluginData('connectPendingSeek');
+    $p->{at} -= 61 if ref $p eq 'HASH';
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS4: a pull-back 61 s after the seek posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (ttl') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS4: ... the pending seek is dropped with reason ttl');
+}
+
+# GH247-RS5: another session starts before the pull-back (no transfer pending): dropped, session_change
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(no_pending => 1);
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS5: a start that is not the pull-back applies no seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS5: ... the pending seek is dropped with reason session_change');
+
+    # a pull-back confirmed by `change` (no own playlist play) after another entry became the last play URL
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    $Slim::Utils::Cache::STORE{ 'spoton_connect_last_' . $C->id } = 'spoton://connect-1794684299999';
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_transferConfirmed($DM->backendFor($C), $C, 'change', 0);
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek);
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS5: a confirmation for another entry (last play URL changed) applies no seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS5: ... and drops it with reason session_change');
+}
+
+# GH247-RS8 (101-08 A1-CR-01): the seek was made on title OLDTRK; the pull-back brings title OTHERTRK. The seek
+# belongs to the old title and is dropped (session_change), nothing is posted.
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(track => 'OTHERTRK');
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS8: a pull-back that brings another title posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS8: ... and drops the seek with reason session_change');
+}
+
+# GH247-RS9 (101-08 A1-CR-01, guard): the pull-back brings the title the seek was made on: applied once
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:track:TRK247');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(track => 'TRK247');
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":142000}'], 'GH247-RS9: a pull-back of the same title applies the seek once');
+}
+
+# GH247-RS10 (101-08 A1-CR-01): a pull-back confirmed by `change` to another title drops the seek too
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('change', 'OTHERTRK', '0.000');
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek);
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS10: a change-confirmed pull-back to another title posts no /control/seek');
+}
+
+# GH247-RS15 (101-08 RR1-WR-A1-1): the seek was made on a podcast episode. librespot sends the bare id, so the
+# confirming item is spotify:track:<id>, while _fetchTrackMetadata flipped eventTrackUri to spotify:episode:<id> after
+# the getTrack 404. The pull-back of the same id applies the seek once (ids are compared, not URIs); another id drops it.
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:episode:EP247');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(track => 'EP247');
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":142000}'], 'GH247-RS15: the pull-back of the same episode id applies the seek remembered on the episode once');
+
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:episode:EP247');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    gh219_reset_wire();
+    ev('change', 'EP247', '0.000');
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek);
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":142000}'], 'GH247-RS15: ... and so does a change-confirmed pull-back of the same episode id');
+
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:episode:EP247');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(track => 'OTHEREP');
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS15: a pull-back of another id after a seek on an episode posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS15: ... and drops the seek with reason session_change');
+}
+
+# GH247-RS16 (101-08 RR1-WR-A1-2): a pull-back confirmed by `change` to the title the seek was made on applies it once
+# (the apply direction of the change site; RS10 asks for the drop only)
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('change', 'OLDTRK', 'OLDTRK');
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek);
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":142000}'], 'GH247-RS16: a change-confirmed pull-back of the same title applies the seek once');
+    is(rs_hits('pending seek applied after transfer-back: 142000 ms ('), 1, 'GH247-RS16: ... with one applied INFO line');
+}
+
+# GH247-RS17 (101-08 RR1-WR-A1-2): the pull-back's start suppressed by the restart gate (daemon spawned 4 s ago, LMS
+# idle; issuedPlay 0, the open continues on the live stream): the same title applies the seek once, another title
+# drops it (session_change)
+{
+    local $main::INFO_ON = 1;
+    local $Plugins::SpotOn::Unified::DaemonManager::UPTIME;
+    rs_moved_away();
+    $Plugins::SpotOn::Unified::DaemonManager::UPTIME = 4;   # after the setup (fresh resets it)
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(track => 'OLDTRK');
+    is(scalar(grep { index($_, 'Suppressing Connect autoplay for ') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS17: setup: the restart gate suppressed the pull-back start');
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":142000}'], 'GH247-RS17: a restart-suppressed pull-back start of the same title applies the seek once');
+
+    rs_moved_away();
+    $Plugins::SpotOn::Unified::DaemonManager::UPTIME = 4;
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    Plugins::SpotOn::Connect::_onSeek(seek_req(142));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    rs_pullback(track => 'OTHERTRK');
+    is(scalar(grep { index($_, 'Suppressing Connect autoplay for ') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS17: setup: ... also for the other title');
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS17: a restart-suppressed pull-back start of another title posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS17: ... and drops the seek with reason session_change');
+}
+
+# 101-09 (rig sm247, 2026-12-21 17:29:17 and 17:32:56, V2 FAIL seek_not_applied): a relinked title has two ids under
+# librespot. The helper sends `start` from PlayerEvent::TrackChanged with the id of the LOADED file (0yNtt...) and,
+# when PlayerEvent::Playing names another id, `change <title id> <loaded id>` (4uLU6..., 15-51 ms later); eventTrackUri
+# holds the title id, so that is the title the seek was made on. A start with another id therefore cannot tell
+# "the same relinked title" from "another title"; the change that follows can.
+# rs_tick: one main-loop tick - only the _applyPendingSeek timers that are due now (rs_pullback's run_timers fires
+# every one, whatever its time).
+sub rs_tick {
+    my $cb  = \&Plugins::SpotOn::Connect::_applyPendingSeek;
+    my $now = Time::HiRes::time();
+    my @due = grep { $_->[2] == $cb && $_->[1] <= $now } @Slim::Utils::Timers::TIMERS;
+    @Slim::Utils::Timers::TIMERS = grep { !($_->[2] == $cb && $_->[1] <= $now) } @Slim::Utils::Timers::TIMERS;
+    for my $t (@due) { my ($obj, undef, $f, @extra) = @$t; $f->($obj, @extra); }
+    return scalar(@due);
+}
+my ($RS_TITLE, $RS_LOADED) = ('4uLU6hMCjMI75M1A2tKUQC', '0yNttAVwMr39qyODHNIkrY');   # server.log of the rig run
+# the seek of the rig row (1 s) made on the title id while the session is moved away, then the pull-back's start
+# with the LOADED id (`start <loaded> 0 <counter>`) and one tick
+sub rs_relinked_start {
+    my (%a) = @_;
+    rs_moved_away();
+    $C->pluginData(eventTrackUri => "spotify:track:$RS_TITLE");
+    Plugins::SpotOn::Connect::_onSeek(seek_req(1));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    ev('start', $a{loaded} // $RS_LOADED, '0', '2');
+    rs_tick();
+    return;
+}
+sub rs_drop_lines { return scalar grep { index($_, 'pending seek dropped (') >= 0 } @Slim::Utils::Log::INFO; }
+sub rs_title_wait { my $f = Plugins::SpotOn::Connect->can('PENDING_SEEK_TITLE_WAIT_S'); return $f ? $f->() : 3; }
+
+# GH247-RS18: order and values of server.log 17:29:11.5587-17:29:17.4232: seek 1 s while moved away, start <loaded id>,
+# change <title id> <loaded id>, resume <title id> 0.000, one tick after each. The seek is applied once.
+{
+    local $main::INFO_ON = 1;
+    rs_relinked_start();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS18: the start with the loaded id of a relinked title posts no /control/seek by itself');
+    ev('change', $RS_TITLE, $RS_LOADED);
+    rs_tick();
+    ev('resume', $RS_TITLE, '0.000');
+    rs_tick();
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":1000}'], 'GH247-RS18: the pull-back of a relinked title (start <loaded id>, change <title id> <loaded id>) applies the seek once');
+    is(rs_hits('pending seek applied after transfer-back: 1000 ms ('), 1, 'GH247-RS18: ... with one applied INFO line');
+    is(rs_drop_lines(), 0, 'GH247-RS18: ... and no drop line');
+    is($C->pluginData('connectPendingSeek') || 0, 0, 'GH247-RS18: ... and the pending seek is cleared');
+    gh219_reset_wire();
+    is(run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek), 0, 'GH247-RS18: ... and no timer of the seek is left');
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS18: ... so nothing more is posted');
+}
+
+# GH247-RS19 (A1-CR-01 on the relinked path): the pull-back brings ANOTHER relinked title (start <its loaded id>,
+# change <its title id> <its loaded id>): no seek, dropped (session_change) by that change, not later
+{
+    local $main::INFO_ON = 1;
+    rs_relinked_start(loaded => 'OTHERLOADED');
+    ev('change', 'OTHERTITLE', 'OTHERLOADED');
+    rs_tick();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS19: a pull-back of another relinked title posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS19: ... and drops the seek with reason session_change');
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS19: ... at that change (nothing waits any longer)');
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek);
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS19: ... and a later tick posts nothing either');
+    is(rs_drop_lines(), 1, 'GH247-RS19: ... nor a second drop line');
+}
+
+# GH247-RS20: the change must name the title inside the wait (PENDING_SEEK_TITLE_WAIT_S after the start): 0.5 s before
+# its end the seek is applied, 0.5 s after it is dropped (a later change back to the title is not the pull-back)
+for my $case (['inside', -0.5, 1], ['outside', 0.5, 0]) {
+    my ($name, $off, $want) = @$case;
+    local $main::INFO_ON = 1;
+    rs_relinked_start();
+    my $p = $C->pluginData('connectPendingSeek');
+    $p->{wait} -= rs_title_wait() + $off if ref $p eq 'HASH' && $p->{wait};
+    ev('change', $RS_TITLE, $RS_LOADED);
+    rs_tick();
+    is(scalar(rs_seek_bodies()), $want, "GH247-RS20 ($name): a change to the title " . abs($off) . " s " . ($off < 0 ? 'before' : 'after') . " the end of the wait posts $want /control/seek");
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, "GH247-RS20 ($name): ... and nothing waits any longer");
+}
+
+# GH247-RS21: only a `change` on the entry the pull-back was confirmed on decides for the title: another entry as
+# the last play URL, or a second `start` of the title id, drops the waiting seek. That start is one the restart gate
+# suppresses (daemon spawned 4 s ago, LMS idle, as RS17): it issues no play, so the entry stays and only the `change`
+# term can drop it.
+{
+    local $main::INFO_ON = 1;
+    local $Plugins::SpotOn::Unified::DaemonManager::UPTIME;
+    rs_relinked_start();
+    $Slim::Utils::Cache::STORE{ 'spoton_connect_last_' . $C->id } = 'spoton://connect-1794684299999';
+    ev('change', $RS_TITLE, $RS_LOADED);
+    rs_tick();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS21: a change to the title after another entry became the last play URL posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS21: ... and drops the seek with reason session_change');
+
+    rs_relinked_start();
+    $Plugins::SpotOn::Unified::DaemonManager::UPTIME = 4;   # after the setup (fresh resets it)
+    my $entry = $CONNECT->lastConnectPlayUrl($C);
+    ev('start', $RS_TITLE, '0', '3');
+    rs_tick();
+    is(scalar(grep { index($_, 'Suppressing Connect autoplay for ') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS21: setup: the restart gate suppressed the second start');
+    is($CONNECT->lastConnectPlayUrl($C), $entry, 'GH247-RS21: setup: ... so the entry is the one the pull-back was confirmed on');
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS21: a second start (no pull-back in flight) that names the title posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS21: ... and drops the seek with reason session_change');
+}
+
+# GH247-RS22: no change names the title: the end of the wait drops the seek (session_change); the end of an EARLIER
+# wait (another stamp) leaves a seek that waits now alone
+{
+    local $main::INFO_ON = 1;
+    rs_relinked_start();
+    is(rs_drop_lines(), 0, 'GH247-RS22: the start with another id drops nothing by itself');
+    my $p = $C->pluginData('connectPendingSeek');
+    my $stamp = ref $p eq 'HASH' ? ($p->{wait} // 0) : 0;
+    ok($stamp > 0, 'GH247-RS22: ... the seek waits for the title (stamped)');
+    Plugins::SpotOn::Connect::_applyPendingSeek($C, undef, $stamp - 10);
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 'HASH', 'GH247-RS22: the end of an earlier wait leaves the waiting seek alone');
+    is(rs_drop_lines(), 0, 'GH247-RS22: ... and logs no drop');
+    is(run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek), 1, 'GH247-RS22: one timer is armed for the end of the wait');
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS22: the end of its own wait drops the seek');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS22: ... with reason session_change');
+    ev('change', $RS_TITLE, $RS_LOADED);
+    rs_tick();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS22: ... and a change to the title after that posts no /control/seek');
+}
+
+# GH247-RS23 (101-08 RR6-WR-A1-1): the start's own `playlist play` queues a `playlist stop` (the 4th notification of
+# the start on the rig, 3-26 ms after the change). When it reaches _onPause BEFORE the change that names the title
+# (a late helper POST), it is the start's transitional stop-before-play (newTrack still set), not the user's: the
+# waiting seek stays and the change applies it once. A real user stop inside the wait (the start's metadata is done,
+# newTrack cleared) still drops it (user_stop) and the change applies nothing.
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    rs_relinked_start();
+    ok($C->pluginData('newTrack'), "GH247-RS23: setup: the start's new-track mark is still set (its metadata is pending)");
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    is(rs_drop_lines(), 0, "GH247-RS23: the start's own playlist stop inside the title wait drops nothing");
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 'HASH', 'GH247-RS23: ... and the seek still waits for the title');
+    ev('change', $RS_TITLE, $RS_LOADED);
+    rs_tick();
+    is_deeply([ rs_seek_bodies() ], ['{"position_ms":1000}'], "GH247-RS23: ... so the change to the title after the start's own stop applies the seek once");
+    is(rs_hits('pending seek applied after transfer-back: 1000 ms ('), 1, 'GH247-RS23: ... with one applied INFO line');
+
+    rs_relinked_start();
+    Plugins::SpotOn::Connect::_finishNewTrack($C);   # the start's metadata callback ran
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS23: a user stop inside the title wait (new-track mark cleared) drops the waiting seek');
+    is(scalar(grep { index($_, 'pending seek dropped (user_stop') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS23: ... with reason user_stop');
+    ev('change', $RS_TITLE, $RS_LOADED);
+    rs_tick();
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS23: ... and the change to the title after it posts no /control/seek');
+
+    # only a WAITING record is exempt: a seek remembered while moved away (no wait) goes with the user's stop even
+    # while a new-track mark of an earlier start is still set
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    $C->pluginData(newTrack => 1);
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS23: a user stop drops a seek that does not wait, also with the new-track mark set');
+    $C->pluginData(newTrack => 0);
+}
+
+# GH247-RS11 (101-08 A1-WR-04): the user's own LMS stop while moved away (LMS PAUSED -> STOPPED: `playlist stop`, outside
+# the 1 s window) drops the remembered seek (user_stop); the stop of the pull-back's own open (transfer pending) keeps it
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS11: a user stop while moved away drops the remembered seek');
+    is(scalar(grep { index($_, 'pending seek dropped (user_stop') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS11: ... with reason user_stop');
+
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 'HASH', 'GH247-RS11: the LMS stop while the pull-back is in flight keeps the remembered seek');
+    $C->pluginData(connectTransferPending => 0);
+}
+# GH247-RS12: the session end (`stop inactive`) on another entry drops the seek remembered for the old one; on the
+# same entry it stays
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    ev('stop', 'inactive', '');
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 'HASH', 'GH247-RS12: a session end on the same entry keeps the remembered seek');
+    $LMS->{song} = MockSong->new(url => 'spoton://connect-1794684299999', info => undef);
+    @Slim::Utils::Log::INFO = ();
+    ev('stop', 'inactive', '');
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, 'GH247-RS12: a session end on another entry drops it');
+    is(scalar(grep { index($_, 'pending seek dropped (session_change') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS12: ... with reason session_change');
+}
+# GH247-RS13: the claim is gone again when the zero-delay apply fires: nothing is posted (no_claim)
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    $C->pluginData(connectTransferPending => { started => Time::HiRes::time(), waiters => [] });
+    ev('start', 'TRK247', '0.000');
+    $CONNECT->releaseConnectClaim($C, 'test');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    run_timers(\&Plugins::SpotOn::Connect::_applyPendingSeek);
+    is(scalar(rs_seek_bodies()), 0, 'GH247-RS13: the apply after the claim went posts no /control/seek');
+    is(scalar(grep { index($_, 'pending seek dropped (no_claim') >= 0 } @Slim::Utils::Log::INFO), 1, 'GH247-RS13: ... and logs no_claim');
+}
+
+# GH247-RS6: a peer of the sync group holds the claim: not remembered (the old return)
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    my $peer = MockClient->new(playing => 1);
+    $CONNECT->bindConnectClaim($peer, 'test');
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    is(rs_hits('seek remembered for the pull-back: '), 0, 'GH247-RS6: with a peer holding the claim the seek is not remembered');
+    is($C->pluginData('connectPendingSeek') || 0, 0, 'GH247-RS6: ... and no pending seek is stored');
+    $CONNECT->releaseConnectClaim($peer, 'test');
+}
+
+# GH247-RS7 (rig sm247 after-run 2026-12-20 12:51, V1 FAIL: no /control/play): the seek while the session is moved away
+# closes LMS's paused stream (_JumpPaused, PAUSED-IDLE) like the paused seek of 96.3, so it stamps the paused-seek mark too;
+# the LMS play then re-opens the stream (BUFFERING) and takes the 96.4 D-01 stale forward: exactly one /control/play with
+# the stale INFO line (the pull-back follows from the 409 eject or the open). LMS still PAUSED at delivery sends nothing.
+{
+    local $main::INFO_ON = 1;
+    rs_moved_away();
+    $LMS->seekWhilePaused;
+    Plugins::SpotOn::Connect::_onSeek(seek_req(1));
+    is($C->pluginData('connectPausedSeek') // 0, 1, 'GH247-RS7: the seek while moved away into PAUSED-IDLE stamps the paused-seek mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    gh247_play(gh247_req('play'), 'resumeAfterSeek');
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-RS7: ... the LMS play posts exactly one /control/play');
+    is(gh247_stale_hits(), 1, 'GH247-RS7: ... with exactly one stale INFO line');
+    ok(ref $C->pluginData('connectPendingSeek') eq 'HASH', 'GH247-RS7: ... and the remembered seek waits for the pull-back');
+
+    rs_moved_away();
+    $LMS->seekWhilePaused;
+    Plugins::SpotOn::Connect::_onSeek(seek_req(1));
+    gh219_reset_wire();
+    gh247_play(gh247_req('play'), 'none');
+    is_deeply([ gh219_post_urls() ], [], 'GH247-RS7: LMS still PAUSED at delivery: nothing is posted');
+}
+
+# ------------------------------------------------------------
+# 101-07 (GH #247, D-11): an app Play after a change during an app pause (Previous in Material: the daemon
+# seeks to 0:00 or changes to the previous title while paused) restarts the stream (the re-entry `playlist
+# play`) instead of the strm-u unpause, so the player's buffer of the old title or position is not played.
+# A pause with nothing changed keeps the plain `pause 0`. LmsModel PAUSED with the stream alive.
+# ------------------------------------------------------------
+sub cp_hits {
+    my ($lit) = @_;
+    my $id = $C->id;
+    return scalar grep { index($_, $lit) >= 0 && index($_, $id) >= 0 } @Slim::Utils::Log::INFO;
+}
+sub cp_mark { return ($C->pluginData('connectChangedWhilePaused') // 0) ? 1 : 0; }
+# the app pause at 0:42 on the live Connect stream: source-marked pause 1 applied, its echo delivered
+sub cp_app_paused {
+    gh219_setup();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    $Slim::Player::Source::SONGTIME = 42;
+    ev('stop');
+    gh219_apply_sent();
+    gh219_deliver();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    return;
+}
+my $CP_RESTART = 'unpause after a change during pause - restarting the stream (';
+my $CP_SET     = 'changed-while-paused mark set (';
+
+# GH247-CP1: daemon seek to 0:00 while paused (Previous), then the app play: restart, no strm-u
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ok($LMS->isPaused && $LMS->isStreaming, 'GH247-CP1: setup: LMS PAUSED with the stream alive');
+    ev('seek', '0.000');
+    is(cp_hits($CP_SET), 1, 'GH247-CP1: the seek to 0:00 while paused sets the changed-while-paused mark once');
+    gh219_reset_wire();
+    ev('resume', 'OLDTRK', '0.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP1: the resume writes the restart line once, naming the player');
+    is(scalar(grep { /^playlist play spoton:\/\/connect-\d+$/ } @c), 1, 'GH247-CP1: ... and re-enters with one playlist play of a connect entry');
+    is(scalar(grep { $_ eq 'pause 0' } @c), 0, 'GH247-CP1: ... and sends no pause 0 (no strm-u of the old buffer)');
+}
+
+# GH247-CP2: daemon change to another title while paused (Previous to the previous title), then the app play
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('change', 'PREVTRK', 'OLDTRK');
+    is(cp_hits($CP_SET), 1, 'GH247-CP2: the change while paused sets the changed-while-paused mark once');
+    gh219_reset_wire();
+    ev('resume', 'PREVTRK', '0.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP2: the resume writes the restart line once');
+    is(scalar(grep { /^playlist play spoton:\/\/connect-\d+$/ } @c), 1, 'GH247-CP2: ... and re-enters with one playlist play');
+    is(scalar(grep { $_ eq 'pause 0' } @c), 0, 'GH247-CP2: ... and sends no pause 0');
+}
+
+# GH247-CP7 (101-08 A1-CR-02): pause, Previous in Material (daemon seek to 0:00 while paused), then Play in Material:
+# LMS runs its own unpause (strm-u of the old buffer) before any handler, _onPause forwards /control/play, and the
+# daemon's resume finds LMS playing. The stream is still restarted once, and the mark is gone after it.
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('seek', '0.000');
+    is(cp_mark(), 1, 'GH247-CP7: setup: the seek to 0:00 while paused set the mark');
+    gh219_reset_wire();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);   # the Play comes later than the 1 s echo window
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    ev('resume', 'OLDTRK', '0.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP7: the LMS Play after a change during pause restarts the stream once');
+    is(scalar(grep { /^playlist play spoton:\/\/connect-\d+$/ } @c), 1, 'GH247-CP7: ... with one playlist play of a connect entry');
+    is(cp_mark(), 0, 'GH247-CP7: ... and the mark is cleared');
+}
+
+# GH247-CP15 (101-08 RR1-WR-A1-3): the whole Material gesture inside 1 s: pause, Previous (the real _onPlaylistJump
+# '-1', which stamps the 1 s echo window for the jump's own pause/stop), daemon seek to 0:00, Play 0.x s later. The
+# jump's echo stamp does not swallow the unpause: /control/play is sent, the mark is carried, the resume restarts.
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    ok(Time::HiRes::time() - ($C->pluginData('connectPauseTs') || 0) < 1, 'GH247-CP15: setup: the Previous stamped the 1 s echo window');
+    ev('seek', '0.000');
+    is(cp_mark(), 1, 'GH247-CP15: setup: the seek to 0:00 while paused set the mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-CP15: an LMS Play inside 1 s of the Previous posts one /control/play');
+    ok(($C->pluginData('connectChangedLmsUnpauseTs') || 0) > 0, 'GH247-CP15: ... and carries the changed-while-paused mark');
+    ev('resume', 'OLDTRK', '0.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP15: ... and the daemon resume restarts the stream once');
+    is(scalar(grep { /^playlist play spoton:\/\/connect-\d+$/ } @c), 1, 'GH247-CP15: ... with one playlist play of a connect entry');
+}
+# GH247-CP16 (101-08 RR1-WR-A1-3, guard): the real echoes inside 1 s of the Previous stay suppressed - the jump's own
+# `playlist stop` and `playlist pause 1` - and so does an unpause after a later stamp of the plugin's own pause/play
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 1));
+    is_deeply([ gh219_post_urls() ], [], 'GH247-CP16: the stop and the pause 1 inside 1 s of the Previous post nothing');
+    is(scalar(grep { index($_, 'Suppressing _onPause echo from _connectEvent (within 1s)') >= 0 } @Slim::Utils::Log::INFO), 2, 'GH247-CP16: ... both by the echo window');
+    $C->pluginData(connectPauseTs => Time::HiRes::time() + 0.001);   # a later stamp: the plugin's own pause/play
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    is_deeply([ gh219_post_urls() ], [], 'GH247-CP16: an unpause inside the window of a later own stamp posts nothing');
+}
+
+# GH247-CP17 (101-08 RR1-IN-A1-4): the carry is bounded by CHANGED_UNPAUSE_CARRY_S: a carry older than 5 s (LMS
+# playing) restarts nothing, the resume takes the plain pause 0
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('seek', '0.000');
+    is(cp_mark(), 1, 'GH247-CP17: setup: the seek to 0:00 while paused set the mark');
+    gh219_reset_wire();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    $C->pluginData(connectChangedLmsUnpauseTs => Time::HiRes::time() - 6);   # the daemon resume 6 s after the LMS Play
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'OLDTRK', '0.000');
+    is(cp_hits($CP_RESTART), 0, 'GH247-CP17: a carry older than 5 s writes no restart line');
+    is_deeply([ cmds() ], ['pause 0'], 'GH247-CP17: ... and the resume takes the plain pause 0');
+}
+# GH247-CP18 (101-08 RR1-IN-A1-4): the carry needs LMS playing: a fresh carry while LMS is paused with the stream
+# gone (path B) keeps the existing jumpToTime path, no restart
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $LMS->seekWhilePaused;
+    ev('change', 'PREVTRK', 'OLDTRK');
+    is(cp_mark(), 1, 'GH247-CP18: setup: the change while paused set the mark');
+    $C->pluginData(connectChangedLmsUnpauseTs => Time::HiRes::time());
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'PREVTRK', '30.000');
+    is(cp_hits($CP_RESTART), 0, 'GH247-CP18: a fresh carry with LMS paused (stream gone) writes no restart line');
+    is(cp_hits('resume while LMS paused with the stream gone'), 1, 'GH247-CP18: ... and takes the existing jumpToTime path');
+}
+# GH247-CP19 (101-08 RR2-WR-A1-1, probe E2c): pause, Previous in Material onto the previous title, Play in Material
+# BEFORE the daemon's `change` arrives (librespot sends it at TrackChanged, after the load). The LMS unpause of the
+# paused session is stamped without a mark; the later change finds that stamp fresh, sets the mark, and the resume
+# restarts the stream instead of the plain pause 0 (D-11: the old title's buffer).
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    is_deeply([ gh219_post_urls() ], ['/control/play'], 'GH247-CP19: setup: the LMS Play inside 1 s of the Previous posts one /control/play');
+    is(cp_mark(), 0, 'GH247-CP19: setup: no mark yet (the change has not arrived)');
+    ev('change', 'PREVTRK', 'OLDTRK');
+    is(cp_mark(), 1, 'GH247-CP19: a change arriving after the LMS Play of the paused session sets the mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'PREVTRK', '0.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP19: ... and the daemon resume restarts the stream once');
+    is(scalar(grep { /^playlist play spoton:\/\/connect-\d+$/ } @c), 1, 'GH247-CP19: ... with one playlist play of a connect entry');
+    is(scalar(grep { $_ eq 'pause 0' } @c), 0, 'GH247-CP19: ... and no pause 0 (no strm-u of the old buffer)');
+}
+# GH247-CP20 (101-08 RR2-WR-A1-1, probe E2): the same with the daemon's seek to 0:00 arriving after the LMS Play
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    gh219_reset_wire();
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    is(cp_mark(), 0, 'GH247-CP20: setup: no mark before the seek');
+    ev('seek', '0.000');
+    is(cp_mark(), 1, 'GH247-CP20: a seek to 0:00 arriving after the LMS Play of the paused session sets the mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'OLDTRK', '0.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP20: ... and the daemon resume restarts the stream once');
+    is(scalar(grep { $_ eq 'pause 0' } @c), 0, 'GH247-CP20: ... and sends no pause 0');
+}
+# GH247-CP21 (101-08 RR2-WR-A1-1, guard): the unpause stamp counts for CHANGED_UNPAUSE_CARRY_S only, and only for a
+# real change: a change 6 s after the LMS Play, and a same-title change or a seek to the pause position right after
+# it, set no mark; the resume takes the plain pause 0
+for my $case (['stale change', sub { $C->pluginData(connectChangedLmsUnpauseTs => Time::HiRes::time() - 6); ev('change', 'PREVTRK', 'OLDTRK') }, 'PREVTRK'],
+              ['same title',   sub { ev('change', 'OLDTRK', 'OLDTRK') }, 'OLDTRK'],
+              ['same position', sub { ev('seek', '42.000') }, 'OLDTRK']) {
+    my ($label, $act, $resumeTrk) = @$case;
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    $act->();
+    is(cp_mark(), 0, "GH247-CP21 ($label): no mark after the LMS Play");
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', $resumeTrk, '42.000');
+    is(cp_hits($CP_RESTART), 0, "GH247-CP21 ($label): ... and the resume writes no restart line");
+}
+# GH247-CP22 (101-08 RR2-IN-A1-2): the jump stamp exempts only the user's Play after a Previous (-1 or +0) of a PAUSED
+# session. Previous while playing (probe E5) and Next while paused (probe E4: the jump resumes the session itself)
+# keep the 1 s echo window for an unpause; +0 while paused (Material's previous button >= 5 s into the title) is exempt
+for my $case (['-1 while playing', 0, '-1', []],
+              ['+1 while paused',  1, '+1', []],
+              ['+0 while paused',  1, '+0', ['/control/play']]) {
+    my ($label, $paused, $idx, $want) = @$case;
+    local $main::INFO_ON = 1;
+    if ($paused) { cp_app_paused(); } else { gh219_setup(); $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK'); }
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req($idx));
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    $LMS->resume if $paused;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    is_deeply([ gh219_post_urls() ], $want, "GH247-CP22 ($label): an unpause inside 1 s of the jump posts " . (@$want ? 'one /control/play' : 'nothing'));
+}
+# GH247-CP23 (101-08 RR2-IN-A1-3): the item at the pause is unknown (no eventTrackUri when the pause was stamped): a
+# change still marks
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPausedAt => { pos => 42, track => '' });
+    ev('change', 'PREVTRK', 'OLDTRK');
+    is(cp_mark(), 1, 'GH247-CP23: a change while paused with an unknown pause item sets the changed-while-paused mark');
+}
+# GH247-CP24 (101-08 RR3-WR-A1-1, guard): the unpause stamp is cleared at the daemon's resume. Pause, Play in LMS,
+# the daemon's resume, then a Next in the app (or a natural title end) inside CHANGED_UNPAUSE_CARRY_S: the change
+# finds a playing session and no window, so it sets no mark (a surviving stamp would mark it, and the next pause and
+# play would restart the stream instead of the plain pause 0)
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    ev('resume', 'OLDTRK', '42.000');
+    ev('change', 'NEXTTRK', 'OLDTRK');
+    is(cp_mark(), 0, 'GH247-CP24: a change after the daemon resume of the LMS Play sets no mark (the stamp went with the resume)');
+}
+# GH247-CP25 (101-08 RR3-WR-A1-1, guard): only an unpause of the PAUSED session is stamped. An unpause that reaches
+# _onPause while the session plays (a rebuffer-end _Resume) opens no window: a title change right after it sets no mark
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 30);
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    ev('change', 'NEXTTRK', 'OLDTRK');
+    is(cp_mark(), 0, 'GH247-CP25: a change after an unpause of the playing session sets no mark (no stamp, no window)');
+}
+# GH247-CP26 (101-08 RR4-IN-A1-1, the mark arm of the unpause stamp): a second unpause while the mark is set re-stamps.
+# Pause, Previous in the app (change: mark), Play in LMS (stamp), then a rebuffer-end _Resume of the playing session
+# more than 5 s later while the daemon still loads: the mark arm stamps again, so the daemon's resume still restarts
+# the stream (without it the carry would have ended 5 s after the first Play)
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('change', 'PREVTRK', 'OLDTRK');
+    is(cp_mark(), 1, 'GH247-CP26: setup: the change while paused set the mark');
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    $C->pluginData(connectChangedLmsUnpauseTs => Time::HiRes::time() - 6);   # the first Play's stamp 6 s old
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));               # the second unpause (rebuffer end)
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'PREVTRK', '0.000');
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP26: a second unpause while the mark is set re-stamps: the daemon resume restarts the stream once');
+}
+
+# ------------------------------------------------------------
+# 101-08 SM247-FIX (the sibling of 55f0958c, debug session sm247-pending-seek-dropped, Evidence 19:02): a relinked
+# title has two ids under librespot. A reload of the paused title (the app plays it again) arrives as
+# `change <loaded id> <title id>` (TrackChanged, the loaded file) and right after it `change <title id> <loaded id>`
+# plus `resume` (Playing, the title id; connect.rs handle_track_changed and the Playing arm). The paused item
+# (connectPausedAt, eventTrackUri) is the title id. A title that is not relinked sends no change at all (same id),
+# so the pair must not leave the changed-while-paused mark either: the resume keeps the plain pause 0 (101-08
+# RR6-WR-A1-2: only when it resumes within SEEK_THRESHOLD of the pause position, see CP27).
+# The ids of the rig title (sm247: 4uLU6hMCjMI75M1A2tKUQC relinked to 0yNttAVwMr39qyODHNIkrY).
+# ------------------------------------------------------------
+my ($CP_TITLE, $CP_LOADED) = ('4uLU6hMCjMI75M1A2tKUQC', '0yNttAVwMr39qyODHNIkrY');
+sub cp_relinked_paused {
+    cp_app_paused();
+    $C->pluginData(eventTrackUri => "spotify:track:$CP_TITLE");
+    $C->pluginData(connectPausedAt => { pos => 42, track => "spotify:track:$CP_TITLE" });
+    return;
+}
+my $CP_WITHDRAWN = 'changed-while-paused mark withdrawn (';
+
+# GH247-CP27: the reload pair of the paused relinked title, then the resume. 101-08 RR6-WR-A1-2: the withdrawal is
+# provisional, the resume's position decides: a reload at the pause position (0:42, within SEEK_THRESHOLD) takes the
+# plain pause 0; a reload with play from 0:00 (the user taps the same title in the app: change, change, resume 0.000)
+# is a changed position (D-11) and restarts the stream as before the withdrawal. 2.5 s and 3.5 s off pin the
+# threshold from both sides.
+for my $case (['at the pause position', '42.000', 0], ['2.5 s after the pause position', '44.500', 0],
+              ['3.5 s after the pause position', '45.500', 1], ['at 0:00', '0.000', 1]) {
+    my ($name, $pos, $restart) = @$case;
+    local $main::INFO_ON = 1;
+    cp_relinked_paused();
+    ev('change', $CP_LOADED, $CP_TITLE);
+    ev('change', $CP_TITLE, $CP_LOADED);
+    is(cp_mark(), 0, "GH247-CP27 ($name): the reload pair of a paused relinked title (change <loaded> <title>, change <title> <loaded>) leaves no changed-while-paused mark");
+    is(cp_hits($CP_WITHDRAWN), 1, "GH247-CP27 ($name): ... with one withdrawn INFO line naming the player");
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', $CP_TITLE, $pos);
+    is(cp_hits($CP_RESTART), $restart, "GH247-CP27 ($name): ... the resume at $pos writes $restart restart line(s)");
+    if ($restart) {
+        my @c = cmds();
+        ok((grep { m{^playlist play spoton://connect-\d+$} } @c), "GH247-CP27 ($name): ... and restarts the stream via playlist play spoton://connect-<ts>");
+        ok(!(grep { $_ eq 'pause 0' } @c), "GH247-CP27 ($name): ... not the plain pause 0");
+    }
+    else {
+        is_deeply([ cmds() ], ['pause 0'], "GH247-CP27 ($name): ... and takes the plain pause 0");
+    }
+    is(cp_mark(), 0, "GH247-CP27 ($name): ... and no mark is left after the resume");
+}
+# GH247-CP28 (guard, A1 D-11 on the relinked path): the change after the loaded id names ANOTHER title: the mark stays
+# and the resume restarts the stream; that change decided, so a later change back to the paused title keeps it too
+{
+    local $main::INFO_ON = 1;
+    cp_relinked_paused();
+    ev('change', $CP_LOADED, $CP_TITLE);
+    ev('change', 'PREVTRK', $CP_LOADED);
+    is(cp_mark(), 1, 'GH247-CP28: a change to another title after the loaded id keeps the changed-while-paused mark');
+    ev('change', $CP_TITLE, 'PREVTRK');
+    is(cp_mark(), 1, 'GH247-CP28: ... and a later change back to the paused title keeps it (the change after the loaded id decided)');
+    is(cp_hits($CP_WITHDRAWN), 0, 'GH247-CP28: ... no withdrawn line');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', $CP_TITLE, '0.000');
+    is(cp_hits($CP_RESTART), 1, 'GH247-CP28: ... and the resume restarts the stream once');
+}
+# GH247-CP29 (guard): the title id must follow inside CHANGE_MARK_RELINK_WAIT_S of the loaded id: 0.5 s before the end
+# of the wait it withdraws the mark, 0.5 s after it the mark stays
+for my $case ([ 'inside', -0.5, 0 ], [ 'outside', 0.5, 1 ]) {
+    my ($name, $off, $want) = @$case;
+    local $main::INFO_ON = 1;
+    cp_relinked_paused();
+    ev('change', $CP_LOADED, $CP_TITLE);
+    my $at = $C->pluginData('connectPausedAt');
+    ok(ref $at && ref $at->{relink}, "GH247-CP29 ($name): setup: the change to the loaded id waits for the title id");
+    $at->{relink}{at} = Time::HiRes::time() - Plugins::SpotOn::Connect::CHANGE_MARK_RELINK_WAIT_S() - $off if ref $at && ref $at->{relink};
+    ev('change', $CP_TITLE, $CP_LOADED);
+    is(cp_mark(), $want, "GH247-CP29 ($name): the title id " . abs($off) . ' s ' . ($off < 0 ? 'before' : 'after') . " the end of the wait leaves the mark at $want");
+}
+# GH247-CP30 (guard): a seek away from the pause position is a second reason: before the loaded id or after it, the
+# reload pair does not withdraw the mark the seek set
+{
+    local $main::INFO_ON = 1;
+    cp_relinked_paused();
+    ev('seek', '0.000');
+    ev('change', $CP_LOADED, $CP_TITLE);
+    ev('change', $CP_TITLE, $CP_LOADED);
+    is(cp_mark(), 1, 'GH247-CP30: a seek to 0:00 BEFORE the reload pair keeps the changed-while-paused mark');
+    cp_relinked_paused();
+    ev('change', $CP_LOADED, $CP_TITLE);
+    ev('seek', '0.000');
+    ev('change', $CP_TITLE, $CP_LOADED);
+    is(cp_mark(), 1, 'GH247-CP30: a seek to 0:00 BETWEEN the two changes of the reload pair keeps the mark');
+    is(cp_hits($CP_WITHDRAWN), 0, 'GH247-CP30: ... no withdrawn line');
+    cp_relinked_paused();
+    ev('change', $CP_TITLE, $CP_LOADED);   # names the paused title: sets no mark, so nothing waits
+    ev('seek', '0.000');
+    ev('change', $CP_TITLE, $CP_LOADED);
+    is(cp_mark(), 1, 'GH247-CP30: a seek after a change that set no mark keeps the mark at the next change to the title');
+}
+
+# GH247-CP8 (101-08 A1-CR-02, guard): pause with nothing changed, then Play in Material: no restart
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    gh219_reset_wire();
+    $C->pluginData(connectPauseTs => Time::HiRes::time() - 2);   # the Play comes later than the 1 s echo window
+    $LMS->resume;
+    Plugins::SpotOn::Connect::_onPause(pause_req('pause', 0));
+    ev('resume', 'OLDTRK', '42.000');
+    my @c = cmds();
+    is(cp_hits($CP_RESTART), 0, 'GH247-CP8: an LMS Play with nothing changed writes no restart line');
+    is(scalar(grep { /^playlist play / } @c), 0, 'GH247-CP8: ... and issues no playlist play');
+}
+
+# GH247-CP3: pause with nothing changed, then the app play: the plain strm-u unpause stays
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('resume', 'OLDTRK', '42.000');
+    is_deeply([ cmds() ], ['pause 0'], 'GH247-CP3: an unchanged pause resumes with the plain pause 0 only');
+    is(cp_hits($CP_RESTART), 0, 'GH247-CP3: ... and writes no restart line');
+    is(cp_mark(), 0, 'GH247-CP3: ... and no changed-while-paused mark is set');
+}
+
+# GH247-CP4: paused with the stream gone (path B), a change, then the app play: the existing jumpToTime path
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $LMS->seekWhilePaused;
+    ev('change', 'PREVTRK', 'OLDTRK');
+    gh219_reset_wire();
+    ev('resume', 'PREVTRK', '30.000');
+    is_deeply([ cmds() ], ['pause 0'], 'GH247-CP4: stream gone: the resume keeps the plain pause 0 (no new restart branch)');
+    is(cp_hits($CP_RESTART), 0, 'GH247-CP4: ... writes no restart line');
+    is(cp_hits('resume while LMS paused with the stream gone'), 1, 'GH247-CP4: ... and takes the existing jumpToTime path');
+}
+
+# GH247-CP5: the mark is cleared by the resume, by a session end and by a new start; a second resume plain
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('seek', '0.000');
+    ev('resume', 'OLDTRK', '0.000');
+    is(cp_mark(), 0, 'GH247-CP5: the restarting resume clears the mark');
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', 'OLDTRK', '0.000');
+    is_deeply([ cmds() ], ['pause 0'], 'GH247-CP5: a second resume after the restart takes the plain pause 0');
+    is(cp_hits($CP_RESTART), 0, 'GH247-CP5: ... with no second restart line');
+
+    cp_app_paused();
+    ev('seek', '0.000');
+    is(cp_mark(), 1, 'GH247-CP5: setup: the seek while paused set the mark');
+    ev('stop', 'inactive');
+    is(cp_mark(), 0, 'GH247-CP5: the session end clears the mark');
+
+    cp_app_paused();
+    ev('change', 'PREVTRK', 'OLDTRK');
+    is(cp_mark(), 1, 'GH247-CP5: setup: the change while paused set the mark');
+    ev('start', 'NEWSESSTRK');
+    is(cp_mark(), 0, 'GH247-CP5: a new start clears the mark');
+}
+
+# GH247-CP6: a seek while paused to the pause position (within SEEK_THRESHOLD) sets no mark
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('seek', '42.500');
+    is(cp_hits($CP_SET), 0, 'GH247-CP6: a seek to the pause position while paused writes no mark line');
+    is(cp_mark(), 0, 'GH247-CP6: ... sets no mark');
+    gh219_reset_wire();
+    ev('resume', 'OLDTRK', '42.500');
+    is_deeply([ cmds() ], ['pause 0'], 'GH247-CP6: ... and the resume keeps the plain pause 0');
+}
+# GH247-CP9 (101-08 A1-WR-05): the pause position is the one stamped at the pause (connectPausedAt), not LMS's time
+# now: paused at 0:42, LMS's time then reads 0:00 (a seek's startOffset adjust), a daemon seek back to 0:42 sets no mark
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    is(ref($C->pluginData('connectPausedAt')) || 0, 'HASH', 'GH247-CP9: setup: the app pause stamps the pause position and item');
+    $Slim::Player::Source::SONGTIME = 0;
+    ev('seek', '42.000');
+    is(cp_mark(), 0, 'GH247-CP9: a seek back to the stamped pause position sets no mark although LMS time reads 0:00');
+    $Slim::Player::Source::SONGTIME = 42;
+}
+# GH247-CP10: a change to the SAME item while paused (the item stamped at the pause) sets no mark
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    ev('change', 'OLDTRK', 'OLDTRK');
+    is(cp_mark(), 0, 'GH247-CP10: a same-item change while paused sets no changed-while-paused mark');
+}
+# GH247-CP14 (101-08 RR1-WR-A1-1): an episode paused (eventTrackUri flipped to spotify:episode:<id>, stamped at the
+# pause); librespot's `change` carries the bare id: the same id sets no mark, another id sets it
+{
+    local $main::INFO_ON = 1;
+    cp_app_paused();
+    $C->pluginData(connectPausedAt => { pos => 42, track => 'spotify:episode:EPI247' });
+    ev('change', 'EPI247', 'EPI247');
+    is(cp_mark(), 0, 'GH247-CP14: a same-id change on a paused episode sets no changed-while-paused mark');
+    ev('change', 'OTHEREP', 'EPI247');
+    is(cp_mark(), 1, 'GH247-CP14: ... a change to another id on the paused episode sets it');
+}
+# GH247-CP11: the LMS pause (Material) stamps the pause position too; a seek back to it sets no mark
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    $Slim::Player::Source::SONGTIME = 42;
+    $C->pluginData(connectPausedAt => 0);
+    $C->pluginData(connectPauseTs => 1);
+    $LMS->pause;
+    gh219_deliver();
+    is(ref($C->pluginData('connectPausedAt')) || 0, 'HASH', 'GH247-CP11: the LMS pause stamps the pause position and item');
+    $Slim::Player::Source::SONGTIME = 0;
+    ev('seek', '42.000');
+    is(cp_mark(), 0, 'GH247-CP11: ... and a seek back to it sets no mark although LMS time reads 0:00');
+    $Slim::Player::Source::SONGTIME = 42;
+}
+# GH247-CP13: the other sites that remember the session pause stamp the pause position too: the app pause inside
+# the start grace, the paused start (never started, stuck rebuffer)
+{
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    $C->pluginData(connectPausedAt => 0);
+    $C->pluginData(connectStartTime => Time::HiRes::time());
+    $LMS->{ps} = 'BUFFERING';
+    ev('stop');
+    is($C->pluginData('connectSessionPaused') // 0, 1, 'GH247-CP13: setup: the app pause inside the start grace is remembered');
+    is(ref($C->pluginData('connectPausedAt')) || 0, 'HASH', 'GH247-CP13: ... and stamps the pause position and item');
+}
+for my $case (['never started', undef], ['stuck rebuffer', 2]) {
+    my ($label, $buf) = @$case;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *LmsModel::buffering = sub { $buf } if defined $buf;
+    gd_guard_stop();
+    is(gd_mark(), 1, "GH247-CP13 (paused start, $label): setup: the guard stop ran");
+    is(ref($C->pluginData('connectPausedAt')) || 0, 'HASH', "GH247-CP13 (paused start, $label): the paused start stamps the pause position and item");
+}
+# GH247-CP12: a seek and a change while PLAYING set no mark ("set only while paused"): the later unchanged pause
+# resumes with the plain pause 0
+for my $case (['seek', sub { ev('seek', '10.000') }, '10.000', 'OLDTRK'],
+              ['change', sub { ev('change', 'NEXTTRK', 'OLDTRK') }, '0.000', 'NEXTTRK']) {
+    my ($label, $act, $resumePos, $resumeTrk) = @$case;
+    local $main::INFO_ON = 1;
+    gh219_setup();
+    $C->pluginData(eventTrackUri => 'spotify:track:OLDTRK');
+    $C->pluginData(connectPausedAt => 0);
+    $Slim::Player::Source::SONGTIME = 42;
+    $act->();
+    is(cp_mark(), 0, "GH247-CP12 ($label): a $label while playing sets no changed-while-paused mark");
+    $Slim::Player::Source::SONGTIME = $resumePos + 0;
+    ev('stop');
+    gh219_apply_sent();
+    gh219_deliver();
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    ev('resume', $resumeTrk, $resumePos);
+    is_deeply([ cmds() ], ['pause 0'], "GH247-CP12 ($label): ... the unchanged pause after it resumes with the plain pause 0");
+    is(cp_hits($CP_RESTART), 0, "GH247-CP12 ($label): ... and writes no restart line");
+    $Slim::Player::Source::SONGTIME = 42;
+}
+$Slim::Player::Source::SONGTIME = 0;
+
+# ------------------------------------------------------------
+# 101-07 (GH #236, D-15): after ONE Material Previous (LMS `jump -1` -> /control/prev, the daemon seeks to
+# 0:00) LMS's own time is right (D15_101 reading=lms_time_right); the status push is the late part. The
+# plugin re-announces the position once more when the offset is final (one more `['newmetadata']`), and
+# never through a request it subscribes to (`time`, `playlist pause`, `playlist newsong`).
+# ------------------------------------------------------------
+sub pb_newmeta { return scalar grep { ref $_->[1] eq 'ARRAY' && join(' ', @{ $_->[1] }) eq 'newmetadata' } @Slim::Control::Request::NOTIFIED; }
+sub pb_reentry {
+    my @n = grep { my $a = join(' ', @{ $_->[1] || [] }); $a =~ /^(?:time\b|playlist (?:pause|newsong)\b)/ } @Slim::Control::Request::NOTIFIED;
+    my @s = grep { /^(?:time\b|playlist (?:pause|newsong)\b)/ } cmds();
+    return scalar(@n) + scalar(@s);
+}
+sub pb_fire_renotify {
+    my $cb = Plugins::SpotOn::Connect->can('_posbarRenotify');
+    my @due = $cb ? grep { $_->[2] == $cb } @Slim::Utils::Timers::TIMERS : ();
+    @Slim::Utils::Timers::TIMERS = grep { !$cb || $_->[2] != $cb } @Slim::Utils::Timers::TIMERS;
+    $_->[2]->($_->[0]) for @due;
+    return scalar(@due);
+}
+
+# GH236-PB1: one Material Previous while playing: the seek's newmetadata, then exactly one more once the offset is final
+# GH236-PB2: ... and no request the plugin subscribes to
+{
+    local $main::INFO_ON = 1;
+    connect_player();
+    $C->{elapsed} = 30;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    is(scalar(grep { $_->{url} =~ m{/control/prev$} } posts()), 1, 'GH236-PB1: setup: jump -1 posts /control/prev');
+    @Slim::Utils::Log::INFO = ();
+    ev('seek', '0.000');
+    is($C->playingSong->startOffset, -30, 'GH236-PB1: the seek after the Previous sets startOffset = 0 - elapsed');
+    is(pb_newmeta(), 1, 'GH236-PB1: ... with the one immediate newmetadata');
+    is(pb_fire_renotify(), 1, 'GH236-PB1: one re-announce is armed for when the offset is final');
+    is(pb_newmeta(), 2, 'GH236-PB1: ... which sends exactly one more newmetadata');
+    is(pb_fire_renotify(), 0, 'GH236-PB1: ... and nothing is armed after it (one per Previous)');
+    is(pb_newmeta(), 2, 'GH236-PB1: ... so the total stays two');
+    is(pb_reentry(), 0, 'GH236-PB2: no time, playlist pause or playlist newsong request or notification (no re-entry into _onSeek, _onPause, _onNewSong)');
+}
+
+# GH236-PB3: a plain stream-mode seek (no Previous) keeps the phase-base behaviour
+{
+    connect_player();
+    $C->{elapsed} = 10;
+    ev('seek', '42.000');
+    is($C->playingSong->startOffset, 32, 'GH236-PB3: a plain seek sets startOffset = position - elapsed as before');
+    is(pb_newmeta(), 1, 'GH236-PB3: ... with exactly one newmetadata');
+    is(pb_fire_renotify(), 0, 'GH236-PB3: ... and no re-announce is armed');
+    is(pb_reentry(), 0, 'GH236-PB3: ... and no re-entering request');
+}
+
+# GH236-PB4 (101-08 A1-WR-05): a seek 6 s after the Previous is outside the 5 s window: no re-announce
+{
+    connect_player();
+    $C->{elapsed} = 30;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    $C->pluginData(connectPrevSentTs => Time::HiRes::time() - 6);
+    ev('seek', '0.000');
+    is(pb_fire_renotify(), 0, 'GH236-PB4: a seek 6 s after the Previous arms no re-announce (PREV_SEEK_WINDOW_S)');
+}
+# GH236-PB5: one re-announce per Previous: a second seek after the re-announce fired arms nothing
+{
+    connect_player();
+    $C->{elapsed} = 30;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    ev('seek', '0.000');
+    is(pb_fire_renotify(), 1, 'GH236-PB5: setup: the seek after the Previous arms one re-announce, fired');
+    ev('seek', '20.000');
+    is(pb_fire_renotify(), 0, 'GH236-PB5: a second seek after the re-announce (still inside 5 s) arms none');
+}
+# GH236-PB6: a second seek inside the window before the re-announce fired moves it: still exactly one armed
+{
+    connect_player();
+    $C->{elapsed} = 30;
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    ev('seek', '0.000');
+    ev('seek', '0.500');
+    is(pb_fire_renotify(), 1, 'GH236-PB6: two seeks inside the window before it fired leave exactly one re-announce armed');
+}
+# GH236-PB7..PB9 (101-08 A1-IN-01): the Previous stamp is written only for a sent /control/prev under the claim gate with
+# the claim held - never on the stale pass-through, never when the send failed, never for a role without the gate
+{
+    stale_connect_stream();
+    $C->pluginData(connectPrevSentTs => 0);
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    is(scalar(grep { $_->{url} =~ m{/control/prev$} } posts()), 1, 'GH236-PB7: setup: the stale pass-through posts /control/prev');
+    ok(!$C->pluginData('connectPrevSentTs'), 'GH236-PB7: a Previous on the stale pass-through (no claim) writes no Previous stamp');
+}
+{
+    connect_player();
+    $C->{elapsed} = 30;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Backend::Librespot::_sendControlCommand = sub { return 0 };
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    ok(!$C->pluginData('connectPrevSentTs'), 'GH236-PB8: a Previous whose /control/prev could not be sent (down) writes no Previous stamp');
+}
+{
+    package PB9Role;
+    sub new { return bless { sent => [] }, shift; }
+    sub capabilities { return { connectClaimGate => 0 }; }
+    sub capabilitiesDefault { return { samplesize => 32 }; }
+    sub state { return { mode => 'connect' }; }
+    sub control { my ($s, $verb) = @_; push @{ $s->{sent} }, $verb; return 'ok'; }
+    package main;
+    connect_player();
+    my $role = PB9Role->new;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Unified::DaemonManager::backendFor = sub { $role };
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('-1'));
+    is_deeply($role->{sent}, ['skip_prev'], 'GH236-PB9: setup: a role without connectClaimGate gets skip_prev');
+    ok(!$C->pluginData('connectPrevSentTs'), 'GH236-PB9: ... and writes no Previous stamp (the re-announce is the librespot role only)');
+}
+
+# GH247-GD10 (101-08 A1-WR-05): the guard-stop mark goes at the daemon's resume, at a new start and at the session end
+for my $case (['resume', sub { ev('resume', 'TRK247', '0.000') }],
+              ['start', sub { ev('start', 'NEWSESSTRK') }],
+              ['session_end', sub { ev('stop', 'inactive') }]) {
+    my ($label, $act) = @$case;
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local *Slim::Player::Source::playmode = \&gh250_playmode;
+    local *Slim::Player::Source::playingSongIndex = sub { 0 };
+    gd_guard_stop();
+    is(gd_mark(), 1, "GH247-GD10 ($label): setup: the guard stop set the mark");
+    @Slim::Utils::Log::INFO = ();
+    $act->();
+    is(gd_mark(), 0, "GH247-GD10 ($label): the $label clears the guard-stop mark");
+    is(scalar(grep { index($_, "guard-stop mark cleared ($label)") >= 0 } @Slim::Utils::Log::INFO), 1, "GH247-GD10 ($label): ... with reason $label");
+}
+
 # GH247-N1 (regression pin; _onLmsPlay is not called, there is no play command): an app-side change after
 # a paused seek posts no play
 {
@@ -2730,6 +4317,27 @@ for my $case (['404', sub { $_[0]->fire_error('404 Not Found', undef) }],
     $t->fire_error('404 Not Found', undef) if $t;
     is("$r->{ok}/$r->{err}", '0/1', 'GH223-O2 (no cached spotifyUri): errorCb once, as today');
     is($r->{eargs} && $r->{eargs}[0], 'PROBLEM_OPENING', 'GH223-O2 (no cached spotifyUri): PROBLEM_OPENING');
+}
+
+# --- GH247-RS14 (101-08 A1-WR-04): a pull-back that is refused or times out drops the remembered seek, so a later
+# explicit Play of the entry (inside the 60 s ttl, after the 30 s Browse fallback hold) cannot apply a seek made before
+# a full Browse playback
+for my $case (['404', sub { $_[0]->fire_error('404 Not Found', undef) }],
+              ['timeout', sub { $_[0]->fire_ok; timeout(); }]) {
+    my ($label, $outcome) = @$case;
+    local $main::INFO_ON = 1;
+    my $url = moved_session();
+    meta_for($url, 'DEADTRK');
+    Plugins::SpotOn::Connect::_setPendingSeek($C, 42000, $url);
+    my $song = GNSong->new(client => $C, url => $url);
+    $C->{song} = $song;
+    @Slim::Utils::Log::INFO = ();
+    my $r = gnt($song);
+    my ($t) = transfer_posts();
+    $outcome->($t) if $t;
+    is("$r->{ok}/$r->{err}", '1/0', "GH247-RS14 ($label): precondition, the Browse fallback ran");
+    is(ref($C->pluginData('connectPendingSeek')) || 0, 0, "GH247-RS14 ($label): the failed pull-back drops the remembered seek");
+    is(scalar(grep { index($_, 'pending seek dropped (pullback_fallback') >= 0 } @Slim::Utils::Log::INFO), 1, "GH247-RS14 ($label): ... with reason pullback_fallback");
 }
 
 # --- GH223-O3: the session arrives with a start that issues its own playlist play -> the open is superseded

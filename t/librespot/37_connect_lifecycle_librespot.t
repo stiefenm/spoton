@@ -260,8 +260,10 @@ $INC{'Plugins/SpotOn/Soloist/Control.pm'}       = __FILE__;
 
 my %role_src;
 # _songIsLiveConnect: _onPause calls it inside the connectClaimGate chain (the D-16 cases below
+# (101-04: and _isOwnLiveConnectEntry, which _songIsLiveConnect asks with the client, and _clearGuardStop, which
+# _onPause calls on a stop in that chain)
 # run that chain with gate => 1; without the real sub they would die instead of classifying).
-for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _songIsLiveConnect _clearPausedSeekMark)) {
+for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _songIsLiveConnect _clearPausedSeekMark _isOwnLiveConnectEntry _clearGuardStop _clearPendingSeek _setPendingSeek)) {
     ($role_src{$name}) = $connect =~ /(sub \Q$name\E \{.*?\n\})\n/s;
 }
 my $role_compiled = !grep { !defined } values %role_src;
@@ -284,6 +286,8 @@ $role_compiled &&= eval(
     . "sub _holdJumpLanded { return undef; }\n"
     . "sub _holdAdvancedPlaying { return 0; }\n"    # 90.2 review R2 CR-01 (_onLmsStop)
     . "sub _isDeadHistoryUrl { return 0; }\n"
+    # 101-04 (GH #250): _songIsLiveConnect asks _isOwnLiveConnectEntry, which reads the stored last play URL
+    . "sub lastConnectPlayUrl { return undef; }\n"
     . "sub _seekPositionFromRequest { return \$_[1]->getParam('_newvalue'); }\n"
     # a leftover direct HTTP send (the pre-84-07 route) counts as a POST
     . "sub _sendControlCommand { \$Slim::Networking::SimpleAsyncHTTP::NEW++; return; }\n"

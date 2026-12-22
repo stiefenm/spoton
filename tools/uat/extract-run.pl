@@ -808,6 +808,81 @@ my @SRV_CATS = (
     # entry, which stays last (its section is followed by the remainder line).
     { name => 'server.log: 97.1 Soloist take-over before play (activate, confirmation; MEAS-02 evidence)',
       pat  => qr/not the active Spotify device -- taking the session over|take-over confirmed after \d+ ms|take-over confirmed but LMS no longer wants/, count => 1 },
+    # 101-01 (rule 4: uncategorised lines are only counted, never printed): six groups of server.log lines the phase-101 rig sessions
+    # (plans 02-11) quote. They sit before the 90.1-07 next-title entry, which stays last (its section is followed by the remainder
+    # line). The TITLES carry none of the literals the patterns match, because an empty block prints the title too. Absence reads
+    # "nicht gefunden im Fenster" for every group, never "the plugin did not take that decision".
+    # (a) CONN-04, own-entry claim and resume decisions: `D-16: stale Connect claim on <mac> - ..` (_onPause, a stale claim is released),
+    #     `Connect claim released by _onPause (D-D2)`, `[DIAG] resume_check: streamUrl=..` (the resume decision input),
+    #     `Dropping spurious resume for dead history URL ..` (the #250 drop) and the two lines plan 101-02/03 add for an own live
+    #     Connect entry without metadata (`Connect claim kept: ..`, `resume on .. - not dropped (..)`).
+    { name => 'server.log: 101 own-entry claim and resume decisions (CONN-04; stale-claim release, dead-history resume drop, resume check)',
+      pat  => qr/D-16: stale Connect claim on |Connect claim released by _onPause \(D-D2\)|\[DIAG\] resume_check: streamUrl=|Dropping spurious resume for dead history URL|Connect claim kept: own live Connect entry without metadata \(|resume on own live Connect entry without metadata - not dropped \(/, count => 1 },
+    # (b) CONN-05/06, the marks of a paused session: `guard-stop mark set (..)` / `guard-stop mark cleared (..)` (D-08), `changed-while-paused
+    #     mark set (..)` (D-11), `paused-seek mark cleared (<why>) for <mac>` (Connect.pm 253, old and new reasons) and `pending seek
+    #     dropped (<reason>, <id>)` (D-09). 101-08 A4-WR-03: the clears of the same writers too, `changed-while-paused mark cleared
+    #     (<why>) for <mac>` (Connect.pm _clearChangedWhilePaused, INFO; without it the D-11 loop question, was the mark gone after the
+    #     restart, cannot be read) and the DEBUG twin of the drop, `pending seek cleared (applied) for <mac>` (_clearPendingSeek).
+    #     101-08 SM247-FIX: the withdrawal of the same mark, `changed-while-paused mark withdrawn (relinked title: <loaded id> is the
+    #     loaded id of <title id>) for <mac>` (Connect.pm _withdrawChangedWhilePaused, the reload pair of a paused relinked title).
+    { name => 'server.log: 101 paused-session marks (guard stop, change while paused, paused seek, dropped pending seek; CONN-05, CONN-06)',
+      pat  => qr/guard-stop mark (?:set|cleared) \(|changed-while-paused mark (?:set|cleared|withdrawn) \(|paused-seek mark cleared \(|pending seek (?:dropped|cleared) \(/, count => 1 },
+    # (c) D-08: the LMS play that is forwarded to the daemon after the guard stopped LMS (`.. forwarding play to daemon after the guard
+    #     stop (<id>)`). The older GH #247 forward line (`forwarding play to daemon (GH #247 ..`) has its own category above and does
+    #     not match here.
+    { name => 'server.log: 101 LMS play forwarded to the daemon once the guard had stopped LMS (D-08)',
+      pat  => qr/forwarding play to daemon after the guard stop \(/,                  count => 1 },
+    # (d) D-09/D-10: the pull-back of a moved session (Backend::Librespot, three lines: `transfer-back: POST <url> for <mac>`,
+    #     `transfer-back confirmed by <cmd>`, `transfer-back: no start/change within <n> s ..`) and the seek remembered during the move
+    #     and applied after the confirmation (`seek remembered for the pull-back: <ms> ms (<id>)`, `pending seek applied after
+    #     transfer-back: <ms> ms (<id>)`). 101-08 A4-WR-04: the other outcomes of the same POST too, `transfer-back for <mac> refused
+    #     (refused:<code>)` (the error callback; a POST with no outcome line was the D-10 starvation case), `transfer-back already
+    #     pending for <mac> - sharing the outcome (<n> waiters)` and the waiter WARN `transfer-back: <which> waiter failed: ..`. The
+    #     `[DIAG] control_cmd_sent: .. endpoint=/control/transfer` twin of the POST stays in the control-command category.
+    { name => 'server.log: 101 pull-back of a moved session and the remembered seek (D-09, D-10)',
+      pat  => qr/transfer-back: POST |transfer-back confirmed by |transfer-back: no start\/change within |transfer-back for \S+ refused \(|transfer-back already pending for |transfer-back: \S+ waiter failed: |seek remembered for the pull-back: |pending seek applied after transfer-back: /, count => 1 },
+    # (d2) 101-08 SM247-FIX (rig sm247, fix 55f0958c): the remembered seek waits for the title id after a pull-back that was
+    #     confirmed with another id, the loaded file of a relinked title (Connect.pm _waitPendingSeek: `pending seek waits for the
+    #     title: <cmd> names <id>, the seek was made on <id> (<mac>)`). Its outcome stands in (d) (applied) or in (b) (dropped).
+    { name => 'server.log: 101 remembered seek held for the title id of a relinked title (rig sm247; D-09)',
+      pat  => qr/pending seek waits for the title: /,                                count => 1 },
+    # (e) D-11: the restart of the stream on an unpause after the track changed during the pause (`unpause after a change during pause -
+    #     restarting the stream (<id>)`).
+    { name => 'server.log: 101 restart of the stream on an unpause after a change (D-11)',
+      pat  => qr/unpause after a change during pause - restarting the stream \(/,    count => 1 },
+    # (f) D-07 discriminator: the LMS JSON-RPC requests of `network.jsonrpc` at INFO (`Slim::Web::JSONRPC::handleURI (..) POST data:
+    #     [{..}]`, one line per request). The status poll of the rig sampler (`["status","-",1]`, once a second) is left out, it would
+    #     bury the requests that matter (`playlist jump`, `play`, `pause`, `time`). Absence reads "nicht gefunden im Fenster" (the
+    #     category is not raised to INFO, or no such request came), never "no request came". 101-08 A4-IN-01: on the rig this
+    #     section was empty in all 55 phase-101 extracts: no `POST data` line falls inside a window (the last one ends at least
+    #     30 s before it opens), while over the raw logs the pattern matches 571 real requests and none of the 172 status polls.
+    #     The D-07 discriminator in use is (g), the command dispatch line; read an empty (f) as "category not at INFO in the
+    #     window" (101-03-EVIDENCE.md).
+    { name => 'server.log: 101 LMS JSON-RPC requests other than status (network.jsonrpc INFO; D-07 discriminator)',
+      pat  => qr/Slim::Web::JSONRPC::handleURI \(\d+\) POST data: \[(?!.*"status")/,  count => 1 },
+    # (g) D-07 discriminator, plan 101-03: the dispatch line of every LMS command with its source (control.command INFO,
+    #     `Request: Command [<mac>-><cmd>] from <JSONRPC|CLI|Plugins::..>  (Dispatchable)`, Slim::Control::Request::dump). The
+    #     `POST data` line of (f) exists only while network.jsonrpc is at INFO; this line names the source of a command without it.
+    #     Queries (status) are `Query [`, never matched. 101-08 A4-WR-02: Slim::Control::Request::dump writes no ` from ` for a
+    #     request without a source (the LMS-internal `playlist jump` and `playlist playtracks` of a `play`, 116 and 75 rig lines)
+    #     and puts ` cb+ ` / ` cb- ` between `]` and ` from ` for a request with a callback; both are dispatches and are printed,
+    #     so an LMS-internal jump reads as a command without a source, never as "no command came". The end line `(Done)` is not.
+    { name => 'server.log: 101 LMS command dispatch, with its source or without one (control.command INFO; D-07 discriminator)',
+      pat  => qr/Request: Command \[[^\]]+\](?: cb[+-] )?(?: from \S.*?)? +\(Dispatchable\)/, count => 1 },
+    # (h) D-07 discriminator, plan 101-03: the StreamingController event that reaches _getNextTrack (player.source DEBUG,
+    #     `<mac>: <Event> in <STATE> -> Slim::Player::StreamingController::<action>` for the actions of 101-RESEARCH.md D-07 facts).
+    #     101-08 A4-WR-01: `_Skip` is one of them (it calls `_StopGetNext`, StreamingController.pm _Skip; 81 of 182 rig re-fetches
+    #     came from `Skip in PLAYING-STREAMING -> .._Skip`), and the playing state may hold an underscore (`WAITING_TO_SYNC` on a
+    #     grouped player), so the state class is `[A-Z_]+`.
+    #     101-08 A4-WR-06: the title carries none of the action names (an empty block prints the title too).
+    { name => 'server.log: 101 StreamingController event that re-fetches the entry (player.source DEBUG, the actions that reach _getNextTrack; D-07 discriminator)',
+      pat  => qr/ in [A-Z_]+-[A-Z]+ -> Slim::Player::StreamingController::_(?:StopGetNext|FlushGetNext|NextIfMore|StopNextIfMore|SyncStopNext|RetryOrNext|PlayAndNext|Skip)\b/, count => 1 },
+    # (i) 101-08 A4-IN-02, D-15: the re-announce of the position once the offset of a Previous is final (Connect.pm _posbarRenotify,
+    #     INFO `Previous: position re-announced once the offset is final (<mac>)`). Absence reads "nicht gefunden im Fenster" (no
+    #     Previous in the window), never "the position was not re-announced". The title carries none of the literals the pattern
+    #     matches; the entry sits before the 90.1-07 entry, which stays last.
+    { name => 'server.log: 101 offset-final renotify of a Previous (Connect.pm _posbarRenotify; D-15)',
+      pat  => qr/Previous: position re-announced once the offset is final \(/,     count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -1069,6 +1144,56 @@ my @DMN_CATS = (
     # none of the literals the pattern matches.
     { name => 'Daemon-Log: 96.4 helper stream diag lines (late skip, cancelled resync, relay takeover, effective settings; plan 96.4-03)',
       pat  => qr/\[spoton\/unified\] \/stream: late skip armed |\[spoton\/unified\] \/stream: relay start resync cancelled |\[spoton\/unified\] \/stream: relay_active was true - taking over relay_gen |\[spoton\/unified\] effective settings: passthrough=/, count => 1 },
+    # 101-08 RR8-FIX (GH #236, debug late160-old-after-stop): the helper line of the late-skip hold, next to the `late skip armed`
+    # line above. A GET-first relay start without a mark holds the start serial's pages for LATE_SKIP_WINDOW; when the hold ended
+    # with pages in it the relay writes `/stream: late skip hold ended relay_gen=.. reason=skip|fresh|window|serial held_chunks=..
+    # after_ms=..` (late_hold_line, INFO, message text only). Reading rule: reason=skip is the late mark (the held pages are
+    # dropped by the filter), fresh the sink's fresh-start credit, window and serial forward the held pages. A hold that ended
+    # empty writes nothing, so absence reads "nicht gefunden im Fenster", never "the relay did not hold". Before this entry the
+    # line was only counted (rule 4). The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 101 late hold of a GET-first relay start and how it ended (helper; GH #236)',
+      pat  => qr/\[spoton\/unified\] \/stream: late skip hold ended /, count => 1 },
+    # 101-08 RR10-FIX (RR10-WR-A2-1, GH #247, rig sm247, debug sm247-stall-after-seek-r3): the helper line of the relay's seek
+    # flush, next to the late-hold entry. Since c0d700b8 an OGG relay drops nothing at a flush and writes `/stream: seek flush
+    # relay_gen=.. flush_gen=.. dropped_chunks=0` (seek_flush_line, DEBUG; the rig runs with diagnosticMode 1); a PCM relay drops
+    # the queue and writes dropped_chunks>0 at INFO. Reading rule: on a GET-first sm247 run (the seek chunk queued before the
+    # flush) a dropped_chunks=0 line says the fixed path ran. No line in the window means no flush reached a running relay (a
+    # seek-first run, a dispatcher respawned after a reconnect, which carries no flush sender) or an OGG flush under
+    # diagnosticMode 0, never "the relay dropped nothing". Before this entry the line was only counted (rule 4). The title
+    # carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 101 relay queue at a seek and what was dropped from it (helper; GH #247, rig sm247)',
+      pat  => qr/\[spoton\/unified\] \/stream: seek flush /, count => 1 },
+    # 101-01 (rule 4: uncategorised lines are only counted, never printed): two groups of helper lines the phase-101 rig sessions quote
+    # (`[spoton/unified]`, message text only). They sit before the 95-04 entry, which stays last (its section is followed by the
+    # remainder line). The TITLES carry none of the literals the patterns match. Absence reads "nicht gefunden im Fenster", never "the
+    # helper did not do it".
+    # (g) D-10/D-17: `/stream: GET refused 503 (Spirc not active) arrived_mono_ms=..` (a stream GET before the Spirc was up) and
+    #     `/stream: device deselected - refused without Spirc wait ..` (the app deselected the rig device, no wait for a Spirc).
+    #     101-08 RR1-IN-A4-1: `/control/<cmd>: held back - pull-back pending, not dispatched` (A2-WR-03, INFO: a pause, play,
+    #     next or prev that arrived while a pull-back was pending and was not dispatched to the Spirc).
+    { name => 'Daemon-Log: 101 refused stream GET, the deselected-device refusal and a control command kept from a pending pull-back (helper; D-10, D-17)',
+      pat  => qr/\[spoton\/unified\] \/stream: GET refused 503 \(Spirc not active\)|\[spoton\/unified\] \/stream: device deselected - refused without Spirc wait |\[spoton\/unified\] \/control\/\S+: held back - pull-back pending/, count => 1 },
+    # (h) D-07 follow-on of #250: `Connect track generation <a> -> <b> mono_ms=.. old_track_bytes=..` (the PCM generation moves on),
+    #     `/stream: pcm old-title bytes dropped ..` (PCM bytes of the previous title are discarded after a generation change) and
+    #     `Connect sink: no reader on /stream, dropped <n> chunks` (the sink had no reader, audio was lost). 101-08 A4-WR-05: the
+    #     generation line ends at its second number on the beta.3 helper of the bisect legs (`Connect track generation 0 -> 1`, no
+    #     fields), so the number is closed by `\b`, not by a space. 101-08 RR1-IN-A4-2: `Connect sink: channel accepts chunks again
+    #     after <n> dropped (total <t>)` (push_live, INFO) is the end of the same drop episode, so the section shows how long the
+    #     loss lasted and its total, not only its start. The `Connect TrackChanged .. track_gen=<n>` line of a title change is
+    #     not matched (the generation line next to it carries the PCM fields).
+    { name => 'Daemon-Log: 101 PCM track generation, old-title drop and the Connect sink without a reader (helper; D-07 follow-on)',
+      pat  => qr/\[spoton\/unified\] Connect track generation \d+ -> \d+\b|\[spoton\/unified\] \/stream: pcm old-title bytes dropped |\[spoton\/unified\] Connect sink: no reader on \/stream|\[spoton\/unified\] Connect sink: channel accepts chunks again after /, count => 1 },
+    # (i) 101-08 A4-IN-02, D-13: the burst credit of a skip-driven relay start (`skip-driven relay start: burst credit <n> frames
+    #     (<ms>ms) for the new serial <s> gen=<g>`, skip_credit_line) and the refund of dropped old-serial pages that A2-CR-01 added
+    #     (`skip refund: <n> frames (<ms>ms) of dropped old-serial pages gen=<g> refund_total=<t>`, skip_refund_line); both INFO,
+    #     message text only. The credit of a fresh start (`fresh relay start on a fresh sink timeline ..: burst credit ..`) is not
+    #     D-13 and is not matched. Absence reads "nicht gefunden im Fenster", never "no credit was granted". The title carries none
+    #     of the literals the pattern matches; the entry sits before the 95-04 entry, which stays last. 101-08 RR1-IN-A4-1: the two
+    #     DEBUG denials of the same budget are printed too (`skip refund dropped: gen=.. skip_credit_gen=.. refund_gen=..`,
+    #     apply_skip_refund; `skip-driven relay start: no burst credit, mark generation <g> already used`, grant_skip_credit), so
+    #     a denied refund does not read as "no refund report came"; at INFO they are absent by design.
+    { name => 'Daemon-Log: 101 skip credit of a skip-driven relay start and its refund, granted or denied (helper; D-13)',
+      pat  => qr/\[spoton\/unified\] skip-driven relay start: burst credit |\[spoton\/unified\] skip refund: \d+ frames |\[spoton\/unified\] skip refund dropped: |\[spoton\/unified\] skip-driven relay start: no burst credit/, count => 1 },
     # 95-04 (D-95-03, CONN-03, GH #236): the helper's old-serial drop after a skip-driven relay start, four INFO lines
     # (`[spoton/unified]`, message text only): `/control/next|prev: skip mark armed gen=.. s0=.. ttl_ms=3000` (a next/prev that
     # reached a live Spirc left the mark), `/stream: skip filter armed relay_gen=.. gen=.. s0=.. at=start|loop` (the relay now drops

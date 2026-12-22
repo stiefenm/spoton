@@ -428,6 +428,10 @@ our @BN_ARGS;
     # of silence (rig lt0, 5/5); no text may promise gapless for that case.
     ok(defined $para && $para =~ /about half a second/ && $para !~ /off: gapless/,
         'ST-7 (WR-11): the paragraph names the short pause with Crossfade off and does not promise gapless');
+    # 97.3-03 (D-01 item 3): documented limit - a paused session from earlier on the account can make the first
+    # title changes of a new Browse session play without crossfade; no test may let that sentence vanish.
+    ok(defined $para && $para =~ /paused session from earlier/ && $para =~ /without crossfade/ && $para =~ /later changes crossfade again/,
+        'ST-7 (97.3-03 item 3): the paragraph names the missing crossfade after a paused session from earlier and that later changes crossfade again');
     my ($tsrc) = $handler =~ /((?:^#[^\n]*\n)+)sub transitionType \{/m;
     ok(defined $tsrc && $tsrc !~ /plays gapless when the app setting is off/ && $tsrc !~ /turn a gapless change into a fade/,
         'ST-7 (WR-11): the comment above transitionType does not promise gapless with the app Crossfade off');

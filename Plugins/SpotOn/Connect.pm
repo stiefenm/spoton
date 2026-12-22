@@ -18,6 +18,11 @@ use Slim::Networking::SimpleAsyncHTTP;
 
 # Seconds; delta threshold to trigger a seek on change events
 use constant SEEK_THRESHOLD => 3;
+# 101-07 (GH #236, D-15): a daemon seek within PREV_SEEK_WINDOW_S of a forwarded Previous (/control/prev) is that
+# Previous; its position is announced once more POSBAR_RENOTIFY_S after the startOffset write (past the 1.3 s
+# status-push delay of Queries::statusQuery_filter), so the client reads the final offset.
+use constant PREV_SEEK_WINDOW_S => 5;
+use constant POSBAR_RENOTIFY_S  => 1.5;
 
 # Fallback artwork for stream-mode metadata updates
 use constant IMG_TRACK => '/html/images/cover.png';
@@ -46,6 +51,22 @@ use constant VOLUME_DEBOUNCE => 0.5;
 
 # Seek debounce: coalesce rapid seek events (0.3s window)
 use constant SEEK_DEBOUNCE => 0.3;
+
+# 101-04 (GH #247, D-09): a seek remembered while the session is moved away is applied after the pull-back only
+# within this many seconds (the transfer wait is 8 s, Backend::Librespot TRANSFER_WAIT_S); older marks are dropped.
+use constant PENDING_SEEK_TTL => 60;
+# 101-09 (rig sm247): how long a remembered seek waits for the title id after a pull-back that was confirmed with
+# another id (the `change` of a relinked title follows its `start` within 15-51 ms on the rig; 3 s is the rig's own
+# budget for the seek, gh247.json SEEK_APPLY_BUDGET_S). 101-08 RR6-WR-A1-1: the start's own `playlist stop` (its
+# stop-before-play) does not end the wait while newTrack is set (_onPause), so a slow helper `change` still fits.
+use constant PENDING_SEEK_TITLE_WAIT_S => 3;
+# 101-08 A1-CR-02 (D-11): how long an LMS-side unpause carries the changed-while-paused mark to the daemon's resume
+# (the /control/play round trip; the app answers within a second, 5 s leaves room for a slow daemon).
+use constant CHANGED_UNPAUSE_CARRY_S => 5;
+# 101-08 SM247-FIX (the sibling of 101-09's PENDING_SEEK_TITLE_WAIT_S): how long the changed-while-paused mark set by a
+# change to another id waits for the change that names the paused title again (a relinked title: `change <loaded id>`
+# from TrackChanged, then `change <title id>` from Playing, back to back on the rig; the same 3 s budget).
+use constant CHANGE_MARK_RELINK_WAIT_S => 3;
 
 # H7: newTrack flag fallback — the flag only needs to suppress the transitional
 # stop-before-play burst (~1-2s); 10s is generous. Without a fallback, a failed
@@ -255,6 +276,308 @@ sub _clearPausedSeekMark {
     return;
 }
 
+# _setGuardStop($client, $site) / _clearGuardStop($client, $why) -- 101-04 (GH #247, D-08): the ONE writer pair of
+# the guard-stop mark (connectGuardStop, a timestamp). Set right after the plugin's own source-marked LMS `stop` at the
+# three GH #230 sites (paused-start, stuck rebuffer, never-started app pause): LMS is then STOPPED on the player's own
+# entry while the daemon stays paused, and a later LMS play from STOPPED is forwarded once (_forwardPlayAfterGuardStop).
+# Cleared by the user's own LMS stop outside the 1 s echo window (_onPause, user_stop: cell A7's shape stays silent),
+# at every site that clears connectPausedStart (resume, start, session_end) and when the play is forwarded. Only a
+# backend role with connectClaimGate (librespot) gets the mark; Soloist never does. Written and logged only on change.
+sub _setGuardStop {
+    my ($client, $site) = @_;
+    return unless $client;
+    my $be = eval {
+        require Plugins::SpotOn::Unified::DaemonManager;
+        Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
+    };
+    return unless $be && $be->capabilities->{connectClaimGate};
+    $client->pluginData(connectGuardStop => Time::HiRes::time());
+    main::INFOLOG && $log->is_info && $log->info(
+        "guard-stop mark set (" . ($client->id // '?') . ") at " . ($site // '?')
+    );
+    return;
+}
+
+sub _clearGuardStop {
+    my ($client, $why) = @_;
+    return unless $client && ($client->pluginData('connectGuardStop') // 0);
+    $client->pluginData(connectGuardStop => 0);
+    main::INFOLOG && $log->is_info && $log->info(
+        "guard-stop mark cleared (" . ($why // '?') . ") for " . ($client->id // '?')
+    );
+    return;
+}
+
+# _notePausedAt($client) / _setChangedWhilePaused($client, $why) / _clearChangedWhilePaused($client, $why) -- 101-07
+# (GH #247, D-11): the ONE writer set of the changed-while-paused mark (connectChangedWhilePaused) and its companion
+# (connectPausedAt: the LMS song time and the item uri at the pause, stamped at the sites that remember the session
+# pause). A daemon `seek` while the session is paused more than SEEK_THRESHOLD away from the pause position, or a
+# daemon `change` to another item, sets the mark; the next `resume` then restarts the stream (the re-entry `playlist
+# play`) instead of the strm-u unpause, so the player's buffer of the old title or position is dropped. Only a backend
+# role with connectClaimGate (librespot) gets the mark; Soloist never does. Cleared at resume, start and session end.
+# 101-08 SM247-FIX: _withdrawChangedWhilePaused is the third writer (the reload pair of a paused relinked title).
+sub _notePausedAt {
+    my ($client) = @_;
+    return unless $client;
+    my $pos = eval { Slim::Player::Source::songTime($client) } || 0;
+    $client->pluginData(connectPausedAt => { pos => $pos, track => ($client->pluginData('eventTrackUri') // '') });
+    return;
+}
+
+# _pausedForChangeMark($client) -- 101-08 RR2-WR-A1-1 (D-11): the seek and the change handler set the mark while the
+# session is paused, or within CHANGED_UNPAUSE_CARRY_S of the LMS unpause of the paused session (_onPause stamps
+# connectChangedLmsUnpauseTs for every such unpause, mark or not): a Play in Material can come before the daemon's
+# `change` (librespot sends it at TrackChanged, after the load) or its seek. Cleared with the mark at resume.
+sub _pausedForChangeMark {
+    my ($client) = @_;
+    return 1 if ($client->pluginData('connectSessionPaused') // 0) == 1;
+    my $ts = $client->pluginData('connectChangedLmsUnpauseTs') || 0;
+    return ($ts && Time::HiRes::time() - $ts <= CHANGED_UNPAUSE_CARRY_S) ? 1 : 0;   # 101-08 unpause window
+}
+
+sub _setChangedWhilePaused {
+    my ($client, $why) = @_;
+    return unless $client;
+    my $be = eval {
+        require Plugins::SpotOn::Unified::DaemonManager;
+        Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
+    };
+    return unless $be && $be->capabilities->{connectClaimGate};
+    if ($client->pluginData('connectChangedWhilePaused') // 0) {
+        # 101-08 SM247-FIX: a second reason (a seek, another change) - the mark no longer waits to be withdrawn
+        my $at = $client->pluginData('connectPausedAt');
+        delete $at->{relink} if ref $at;   # 101-08 relink second reason
+        return;
+    }
+    $client->pluginData(connectChangedWhilePaused => 1);
+    main::INFOLOG && $log->is_info && $log->info(
+        "changed-while-paused mark set (" . ($client->id // '?') . ") by " . ($why // '?')
+    );
+    return;
+}
+
+sub _clearChangedWhilePaused {
+    my ($client, $why) = @_;
+    return unless $client;
+    $client->pluginData(connectPausedAt => 0) if ref $client->pluginData('connectPausedAt');
+    $client->pluginData(connectChangedLmsUnpauseTs => 0);   # 101-08 A1-CR-02: the carry goes with the mark
+    return unless ($client->pluginData('connectChangedWhilePaused') // 0);
+    $client->pluginData(connectChangedWhilePaused => 0);
+    main::INFOLOG && $log->is_info && $log->info(
+        "changed-while-paused mark cleared (" . ($why // '?') . ") for " . ($client->id // '?')
+    );
+    return;
+}
+
+# _withdrawChangedWhilePaused($client, $loaded, $title) -- 101-08 SM247-FIX (the sibling of 101-09's title wait of the
+# pending seek): the third writer of the mark. The change that set it named $loaded, the next one names the paused
+# title $title again: under librespot that is ONE relinked title (`change <loaded>` from TrackChanged, `change <title>`
+# from Playing), reloaded while paused - not another item. A title that is not relinked sends no change at all for the
+# same reload, so the mark goes; the pause record (connectPausedAt) and the unpause carry stay.
+# 101-08 RR6-WR-A1-2: provisionally. The pair says "same title", not "same position": a load with play from 0:00 (the
+# user taps the paused title in the app) sends the same pair, and its position arrives only with the `resume <pos>`.
+# So the pause record keeps `withdrawn`, and the resume puts the mark back unless it resumes within SEEK_THRESHOLD of
+# the pause position (the restart as before the withdrawal; a wrong "changed" only costs that restart).
+sub _withdrawChangedWhilePaused {
+    my ($client, $loaded, $title) = @_;
+    return unless $client && ($client->pluginData('connectChangedWhilePaused') // 0);
+    $client->pluginData(connectChangedWhilePaused => 0);
+    my $at = $client->pluginData('connectPausedAt');
+    $at->{withdrawn} = 1 if ref $at;   # 101-08 withdrawn note
+    main::INFOLOG && $log->is_info && $log->info(
+        "changed-while-paused mark withdrawn (relinked title: " . ($loaded // '?') . " is the loaded id of "
+        . ($title // '?') . ") for " . ($client->id // '?')
+    );
+    return;
+}
+
+# _posbarRenotify($client) -- 101-07 (GH #236, D-15): the one extra position announcement after a Previous. A
+# `['newmetadata']` notification only: no `time`, `playlist pause` or `playlist newsong`, so _onSeek, _onPause and
+# _onNewSong are not re-entered (101-08 A1-IN-01: the plugin's only newmetadata listener is
+# ChristmasGreeting::onNewMetadata, Plugin.pm, which only re-arms its own timer, as for the seek's newmetadata).
+# One per Previous (the stamp goes). The stamp is written only for a /control/prev sent ok under the claim gate
+# with the claim held (_onPlaylistJump).
+sub _posbarRenotify {
+    my ($client) = @_;
+    return unless $client;
+    $client->pluginData(connectPrevSentTs => 0);
+    Slim::Control::Request::notifyFromArray($client, ['newmetadata']);   # 101-07 renotify
+    main::INFOLOG && $log->is_info && $log->info(
+        "Previous: position re-announced once the offset is final (" . ($client->id // '?') . ")"
+    );
+    return;
+}
+
+# _forwardPlayAfterGuardStop($client, $be, $via) -- 101-04 (GH #247, D-08): an LMS play from STOPPED (`play` ->
+# playcontrolCommand -> `playlist jump <index>`, or Material's `playlist jump <current index>`) after the GH #230 guard
+# stop reaches the daemon as ONE /control/play, so the session resumes at its pause point. Conditions: claim held,
+# session paused, guard-stop mark set (the plugin's own stop, not the user's: a user stop cleared it, A7), the 96.3
+# state gate (LMS neither paused, stopped nor strictly playing at delivery: BUFFERING after the re-open of a play from
+# STOPPED) and the own-entry gate (the re-open's fresh Song is the player's own live entry, GH #250 row a; 101-08
+# A1-WR-02: _isOwnLiveConnectEntry, not the looser _songIsLiveConnect, which passes a foreign Connect entry). One play
+# per mark: the mark is cleared on the forward, so the `play` notification and the jump's own one cannot both send.
+# Returns 1 when it forwarded, else 0 (the caller goes on as before).
+sub _forwardPlayAfterGuardStop {
+    my ($client, $be, $via) = @_;
+    return 0 unless $client && $be && $be->capabilities->{connectClaimGate};
+    return 0 unless __PACKAGE__->isSpotifyConnect($client);
+    return 0 unless ($client->pluginData('connectSessionPaused') // 0) == 1;
+    return 0 unless ($client->pluginData('connectGuardStop') // 0);
+    return 0 if $client->isPaused || $client->isStopped || $client->isPlaying(1);   # 101-04 guard state gate (96.3)
+    return 0 unless _isOwnLiveConnectEntry($client);   # 101-08 A1-WR-02 own-entry gate
+    $client->pluginData(connectSessionPaused => 0);
+    $client->pluginData(connectFollowUpPause => 0);
+    $client->pluginData(connectPausedSeek => 0);   # inline, as _onLmsPlay does (the one-writer keeps its seven sites)
+    _clearGuardStop($client, 'forwarded');
+    main::INFOLOG && $log->is_info && $log->info(
+        "LMS play after the GH #230 guard stop (" . ($via // '?') . ") - forwarding play to daemon after the guard stop ("
+        . $client->id . ")"
+    );
+    my $outcome = $be->control('play', source => 'lms_play_after_guard_stop');
+    main::INFOLOG && $log->is_info && $log->info(
+        "LMS play on paused Connect session - control(play) -> " . ($outcome // 'undef') . " (" . $client->id . ")"
+    );
+    return 1;
+}
+
+# _setPendingSeek($client, $ms, $url) / _clearPendingSeek($client, $why) -- 101-04 (GH #247, D-09): the ONE writer
+# pair of connectPendingSeek ({ ms, at, url }): an LMS seek while the session is moved away (claim released, no peer
+# holds it, LMS on its own last Connect entry) is remembered here, the last seek wins; _transferConfirmed applies it
+# once after the pull-back (_pendingSeekAfterConfirm). Dropped after PENDING_SEEK_TTL (ttl), on a start/change that is
+# not the pull-back (session_change), at the session end of another entry (session_change), on the user's own LMS
+# stop (user_stop) and when the pull-back falls back to Browse (pullback_fallback, ProtocolHandler's waiter, 101-08). No LMS-side position is written for it: LMS's bar follows the daemon's seek event after the apply
+# (the existing startOffset adjust). Written and logged only on change.
+# 101-09: _waitPendingSeek is the third writer (the same record plus `wait`, see there).
+sub _setPendingSeek {
+    my ($client, $ms, $url) = @_;
+    return unless $client && defined $ms;
+    # 101-08 A1-CR-01: the title the seek was made on (eventTrackUri), checked against the confirming item.
+    $client->pluginData(connectPendingSeek => {
+        ms => $ms, at => Time::HiRes::time(), url => $url, item => ($client->pluginData('eventTrackUri') // ''),
+    });
+    main::INFOLOG && $log->is_info && $log->info(
+        "seek remembered for the pull-back: $ms ms (" . ($client->id // '?') . ")"
+    );
+    return;
+}
+
+sub _clearPendingSeek {
+    my ($client, $why) = @_;
+    return unless $client && ref $client->pluginData('connectPendingSeek') eq 'HASH';
+    $client->pluginData(connectPendingSeek => 0);
+    if (($why // '') eq 'applied') {
+        main::DEBUGLOG && $log->is_debug && $log->debug("pending seek cleared (applied) for " . ($client->id // '?'));
+    }
+    else {
+        main::INFOLOG && $log->is_info && $log->info(
+            "pending seek dropped (" . ($why // '?') . ", " . ($client->id // '?') . ")"
+        );
+    }
+    return;
+}
+
+# _waitPendingSeek($client, $p, $url, $cmd, $itemUri) -- 101-09 (rig sm247, V2 seek_not_applied): the pull-back was
+# confirmed by an event that names ANOTHER id than the one the seek was made on. Under librespot that does not say
+# "another title": `start` (and a `change` sent from PlayerEvent::TrackChanged) carries the id of the LOADED file, a
+# relinked title has a second id, the title's own, and that one follows as `change <title id> <loaded id>` (sent from
+# PlayerEvent::Playing; it is also what eventTrackUri holds). So the record is kept and marked as waiting: `wait`
+# (the stamp) and `url` (the entry the pull-back was confirmed on, the start's own `playlist play` when it issued
+# one). The next `change` decides (_pendingSeekAfterConfirm), the end of the wait drops it (_pendingSeekWaitOver).
+sub _waitPendingSeek {
+    my ($client, $p, $url, $cmd, $itemUri) = @_;
+    my $now = Time::HiRes::time();
+    $client->pluginData(connectPendingSeek => { %$p, url => $url, wait => $now });
+    main::INFOLOG && $log->is_info && $log->info(
+        "pending seek waits for the title: " . ($cmd // '?') . " names " . (_itemId($itemUri) || 'no item')
+        . ", the seek was made on " . _itemId($p->{item}) . " (" . ($client->id // '?') . ")"
+    );
+    require Slim::Utils::Timers;
+    Slim::Utils::Timers::setTimer($client, $now + PENDING_SEEK_TITLE_WAIT_S, \&_applyPendingSeek, undef, $now);   # 101-09 wait end
+    return;
+}
+
+# _pendingSeekAfterConfirm($client, $cmd, $pullback, $issuedPlay, $itemUri) -- 101-04 (GH #247, D-09): called by
+# _transferConfirmed after the role. A pending seek is applied only by the confirmation of a pull-back that was in
+# flight ($pullback), younger than PENDING_SEEK_TTL, and for the entry it was remembered on (its url is still the
+# last play URL; when the start issued its own `playlist play` the entry was just replaced by that start of the same
+# session). It is sent one tick later (after the waiters, which run from their own zero-delay timer) through the
+# librespot seek path; the mark is cleared here, so a second confirmation applies nothing.
+# 101-08 A1-CR-01: a seek remembered on a known title is applied only when the confirming item ($itemUri, the
+# start/change event's own item) is that title.
+# 101-09 (rig sm247): another or an unknown item does not drop it at once, the seek waits for the title id
+# (_waitPendingSeek). While it waits the pull-back is confirmed already and only a `change` decides: on the entry
+# the pull-back was confirmed on, inside PENDING_SEEK_TITLE_WAIT_S and naming the remembered title it applies the
+# seek, any other start/change drops it (session_change). A1-CR-01 holds: the seek only goes to the title it was
+# made on.
+sub _pendingSeekAfterConfirm {
+    my ($client, $cmd, $pullback, $issuedPlay, $itemUri) = @_;
+    my $p = $client ? $client->pluginData('connectPendingSeek') : undef;
+    return unless ref $p eq 'HASH';
+    if (Time::HiRes::time() - ($p->{at} // 0) > PENDING_SEEK_TTL) {   # 101-04 pending ttl
+        _clearPendingSeek($client, 'ttl');
+        return;
+    }
+    my $last = __PACKAGE__->lastConnectPlayUrl($client);
+    # 101-08 RR1-WR-A1-1: ids, not URIs - librespot's item is always spotify:track:<id>, while eventTrackUri of an
+    # episode is flipped to spotify:episode:<id> after the getTrack 404 (_fetchTrackMetadata).
+    my $seekId = _itemId($p->{item});
+    if ($p->{wait}) {   # 101-09 title wait
+        require Slim::Utils::Timers;
+        Slim::Utils::Timers::killTimers($client, \&_applyPendingSeek);   # 101-09 wait end: decided here
+        my $named = ($cmd // '') eq 'change'
+            && Time::HiRes::time() - $p->{wait} <= PENDING_SEEK_TITLE_WAIT_S   # 101-09 wait window
+            && defined $last && defined $p->{url} && $last eq $p->{url}   # 101-09 wait entry
+            && _itemId($itemUri) eq $seekId;   # 101-09 wait title
+        unless ($named) {
+            _clearPendingSeek($client, 'session_change');
+            return;
+        }
+    }
+    else {
+        unless ($pullback && ($issuedPlay || (defined $last && defined $p->{url} && $last eq $p->{url}))) {   # 101-04 pending url
+            _clearPendingSeek($client, 'session_change');
+            return;
+        }
+        if ($seekId ne '' && _itemId($itemUri) ne $seekId) {   # 101-08 pending item
+            _waitPendingSeek($client, $p, $last, $cmd, $itemUri);   # 101-09 title wait
+            return;
+        }
+    }
+    _clearPendingSeek($client, 'applied');
+    require Slim::Utils::Timers;
+    Slim::Utils::Timers::setTimer($client, Time::HiRes::time(), \&_applyPendingSeek, $p->{ms});
+    return;
+}
+
+# _applyPendingSeek($client, $ms, $wait) -- the timer target of the pending seek (101-04, D-09): one tick after the
+# confirmation with the seek ($ms). 101-09: without $ms it is the end of the title wait stamped $wait
+# (_waitPendingSeek arms it PENDING_SEEK_TITLE_WAIT_S ahead).
+sub _applyPendingSeek {
+    my ($client, $ms, $wait) = @_;
+    return _pendingSeekWaitOver($client, $wait) unless $client && defined $ms;
+    unless (__PACKAGE__->isSpotifyConnect($client)) {
+        main::INFOLOG && $log->is_info && $log->info(
+            "pending seek dropped (no_claim, " . ($client->id // '?') . ")"
+        );
+        return;
+    }
+    main::INFOLOG && $log->is_info && $log->info(
+        "pending seek applied after transfer-back: $ms ms (" . $client->id . ")"
+    );
+    _forwardLibrespotSeek($client, $ms);
+    return;
+}
+
+# _pendingSeekWaitOver($client, $wait) -- 101-09: the end of the title wait stamped $wait. No change named the
+# title in time, so the pull-back did not bring the title the seek was made on: dropped (session_change). A seek
+# that is gone by now, or one that waits since another stamp, is left alone.
+sub _pendingSeekWaitOver {
+    my ($client, $wait) = @_;
+    my $p = ($client && $wait) ? $client->pluginData('connectPendingSeek') : undef;
+    _clearPendingSeek($client, 'session_change') if ref $p eq 'HASH' && ($p->{wait} // 0) == $wait;   # 101-09 wait stamp
+    return;
+}
+
 # bindConnectClaim($class, $client, $source) -- D-D1 (83.1-02 Task 1): the
 # ONE write path for the Soloist Connect claim (%_claim, per player, 90.1-03).
 # Called from Control's transfer-class handler (_onFrameDeviceChanged,
@@ -439,17 +762,47 @@ sub _isDeadHistoryUrl {
     return ($meta && $meta->{spotifyUri}) ? 1 : 0;
 }
 
-# _songIsLiveConnect($song) -- the live-stream classification _onPause hoisted (GH #159, GH #216 D-16)
+# _songIsLiveConnect($song, $client) -- the live-stream classification _onPause hoisted (GH #159, GH #216 D-16)
 # and 88-06's stop-inactive clause shares: the song's url (track url, else streamUrl) is a
 # spoton://connect-* entry, and not a dead history record (a cached spotifyUri WITHOUT the
 # live song's 'info' pluginData; a live track also gets its spotifyUri cached during playback,
 # so the cache entry alone would false-positive).
+# 101-04 (GH #250, D-06): every Song LMS creates in _getNextTrack (a re-fetch, a play from STOPPED) has no
+# `info`, so the heuristic read the player's own live entry as dead history. With $client given (every caller
+# passes it; the song is the client's playing song), the own live entry (_isOwnLiveConnectEntry) is live
+# before the dead-history test.
 sub _songIsLiveConnect {
-    my ($song) = @_;
+    my ($song, $client) = @_;
     return 0 unless $song;
     my $url = $song->track->url || $song->streamUrl || '';
     return 0 unless $url =~ m{spoton://connect-};
+    return 1 if $client && _isOwnLiveConnectEntry($client);   # 101-04 own live entry
     return (!$song->pluginData('info') && _isDeadHistoryUrl($url)) ? 0 : 1;
+}
+
+# _isOwnLiveConnectEntry($client) -- 101-04 (GH #250, D-06; RESEARCH Pattern 1): 1 only when the player's
+# playing song is its OWN live Connect entry, read without the `info` pluginData: the url is a
+# spoton://connect-* entry, equals lastConnectPlayUrl (the entry this module last put into `playlist play`),
+# the Connect claim is held, the streamUrl is not a per-track Browse translation (spoton://track|episode:),
+# and the backend role has connectClaimGate (librespot; Soloist plays per-track entries and is never asked).
+# A genuine history entry (another URL with a cached spotifyUri) is not the own entry: the dead-history
+# guard stays for it.
+sub _isOwnLiveConnectEntry {
+    my ($client) = @_;
+    return 0 unless $client;
+    my $song = $client->playingSong() or return 0;
+    my $url = $song->track->url || $song->streamUrl || '';
+    return 0 unless $url =~ m{^spoton://connect-};
+    my $last = __PACKAGE__->lastConnectPlayUrl($client);
+    return 0 unless defined $last && $last eq $url;   # 101-04 own url
+    return 0 unless __PACKAGE__->isSpotifyConnect($client);   # 101-04 own claim
+    return 0 if ($song->streamUrl || '') =~ m{^spoton://(?:track|episode):};   # 101-04 own per-track
+    my $be = eval {
+        require Plugins::SpotOn::Unified::DaemonManager;
+        Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
+    };
+    return 0 unless $be && $be->capabilities->{connectClaimGate};
+    return 1;
 }
 
 # _playsOwnLiveConnectStream($client) -- 88-06 (D-05): the player's playing song is its own LIVE
@@ -459,7 +812,7 @@ sub _songIsLiveConnect {
 sub _playsOwnLiveConnectStream {
     my ($client) = @_;
     my $song = $client ? $client->playingSong() : undef;
-    return 0 unless _songIsLiveConnect($song);
+    return 0 unless _songIsLiveConnect($song, $client);
     my $streamUrl = $song->streamUrl || '';
     return ($streamUrl =~ m{^spoton://(?:track|episode):}) ? 0 : 1;
 }
@@ -501,15 +854,19 @@ sub _rememberConnectPlayUrl {
     return;
 }
 
-# _transferConfirmed($be, $client, $cmd, $issuedPlay) -- 88-06 (D-03): tell the backend role that
+# _transferConfirmed($be, $client, $cmd, $issuedPlay, $itemUri) -- 88-06 (D-03): tell the backend role that
 # the session reached this player (`start`/`change`) and whether the handler issued its own
 # `playlist play`. Only the librespot role owns a pull-back (D-06: a role without
 # transferConfirmed, Soloist, is not asked); the role delivers the outcome to the open that
 # waits for it, one main-loop tick after this handler finished its own commands.
+# 101-04 (GH #247, D-09): it is also the one consumer of connectPendingSeek (_pendingSeekAfterConfirm); whether a
+# pull-back was in flight is read before the role ends it.
 sub _transferConfirmed {
-    my ($be, $client, $cmd, $issuedPlay) = @_;
+    my ($be, $client, $cmd, $issuedPlay, $itemUri) = @_;
     return unless $be && $be->can('transferConfirmed');
+    my $pullback = ($be->can('transferPending') && $be->transferPending($client)) ? 1 : 0;
     $be->transferConfirmed($client, $cmd, $issuedPlay ? 1 : 0);
+    _pendingSeekAfterConfirm($client, $cmd, $pullback, $issuedPlay, $itemUri);
     return;
 }
 
@@ -1233,6 +1590,16 @@ sub _onLmsStop {
     }
 
     my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
+
+    # 101-08 A1-WR-01 (GH #247, D-08): after the guard stop LMS is STOPPED, so the user's own `stop` (or power off)
+    # there is a no-op that notifies no `playlist stop` (_onPause never sees it); this bare `stop` is its only trace.
+    # Same rule as _onPause's user_stop: outside the 1 s echo window of the plugin's guard stop, not LMS's internal
+    # stop of a jump (playmode play). Only a connectClaimGate role (librespot) ever holds the mark.
+    _clearGuardStop($client, 'user_stop')
+        if $cmd eq 'stop' && $be->capabilities->{connectClaimGate}
+        && (Slim::Player::Source::playmode($client) // '') ne 'play'
+        && Time::HiRes::time() - ($client->pluginData('connectPauseTs') || 0) >= 1;   # 101-08 A1-WR-01 user stop
+
     my $st = $be->state;
     return unless defined $st->{mode};
 
@@ -1771,10 +2138,26 @@ sub _onPause {
     # 2026-10-11: no fallthrough into the librespot HTTP/Web-API path).
     my $staleEject = 0;    # GH #159 pass-through taken (see the unless block below); read by the outcome line
     if ($be->capabilities->{connectClaimGate}) {
+        # 101-04 (GH #247, D-08): the user's own LMS stop (outside the 1 s echo window of the plugin's guard stop)
+        # ends the guard-stop mark, so a later play from STOPPED stays silent (cell A7's shape).
+        _clearGuardStop($client, 'user_stop')
+            if $isStop && Time::HiRes::time() - ($client->pluginData('connectPauseTs') || 0) >= 1;   # 101-04 user stop
+        # 101-04 (GH #247, D-09): the same user stop ends a seek remembered for the pull-back - but not the LMS stop of
+        # the pull-back's own open (the refused /stream GET makes LMS stop while the transfer-back is in flight).
+        # 101-08 RR6-WR-A1-1: nor the stop-before-play of the start's own `playlist play` while the seek waits for the
+        # title (_waitPendingSeek): the start sets newTrack right before that play and its metadata callback (or the
+        # NEW_TRACK_FALLBACK timer) clears it, so the transitional stop that reaches here before the title's `change`
+        # keeps the record; a user stop after the start's metadata still drops it.
+        my $pend = $client->pluginData('connectPendingSeek');
+        _clearPendingSeek($client, 'user_stop')
+            if $isStop && Time::HiRes::time() - ($client->pluginData('connectPauseTs') || 0) >= 1
+            && !($be->can('transferPending') && $be->transferPending($client))
+            && !(ref $pend eq 'HASH' && $pend->{wait} && $client->pluginData('newTrack'));   # 101-08 wait stop
+
         # Live-stream classification (hoisted for the GH #159 pass-through
         # below and read again by the D-16 guard).
         my $onPauseSong = $client->playingSong();
-        my $isLiveConnectStream = _songIsLiveConnect($onPauseSong);
+        my $isLiveConnectStream = _songIsLiveConnect($onPauseSong, $client);
 
         unless (__PACKAGE__->isSpotifyConnect($client)) {
             # GH #159 kept alive by the GH #216 release: with the claim gone at
@@ -1816,6 +2199,19 @@ sub _onPause {
         # for_client() registry this function already found empty. Inlined as
         # the librespot-only check it always was in this call site; no
         # Control-mode question needed (there is no Control instance to ask).
+        # 101-04 (GH #250, D-06): the player's own live entry re-created by LMS without `info` is live
+        # (_songIsLiveConnect with the client): the release below is not entered and _onPause goes on as for a
+        # live stream (echo suppression, history-replay guard, the forward). One line where the `info`
+        # heuristic alone would have released the claim.
+        if ($isLiveConnectStream && !$onPauseSong->pluginData('info')
+            && _isDeadHistoryUrl($onPauseSong->track->url || $onPauseSong->streamUrl || '')
+            && !$client->pluginData('pendingConnect')
+            && Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0) >= CONNECT_START_GRACE)
+        {
+            main::INFOLOG && $log->is_info && $log->info(
+                "Connect claim kept: own live Connect entry without metadata (" . $client->id . ")"
+            );
+        }
         if (!$isLiveConnectStream
             && !$client->pluginData('pendingConnect')
             && Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0) >= CONNECT_START_GRACE)
@@ -1874,7 +2270,16 @@ sub _onPause {
         # notification without source-marking. Suppress within 1s of our last
         # _connectEvent-initiated pause to prevent spirc.pause()/play() echo.
         my $lastConnectPause = $client->pluginData('connectPauseTs') || 0;
-        if (Time::HiRes::time() - $lastConnectPause < 1) {
+        # 101-08 RR1-WR-A1-3 (D-11): while the last stamp is the jump stamp of a Previous (-1/+0) of a PAUSED session
+        # (_onPlaylistJump, RR2-IN-A1-2), the window covers the jump's internal pause/stop only. LMS sends `playlist
+        # pause 0` from _Resume alone, never from a jump; _Resume also ends a rebuffer, but after a Previous of a
+        # paused session LMS stays PAUSED, so an unpause inside it is the user's Play (Previous then Play in Material)
+        # and must reach the daemon and carry the changed-while-paused mark. Every other jump (a Next, a Previous
+        # while playing) writes no jump stamp and keeps the window. A later stamp (the plugin's own pause/play)
+        # suppresses as before.
+        my $jumpStamp = $isUnpause && $lastConnectPause
+            && $lastConnectPause == ($client->pluginData('connectJumpPauseTs') || 0);   # 101-08 jump stamp
+        if (!$jumpStamp && Time::HiRes::time() - $lastConnectPause < 1) {
             $log->warn("[DIAG] echo_suppressed: mac=" . $client->id . " event=onPause reason=connectPauseTs_within_1s age=" . sprintf('%.3f', Time::HiRes::time() - $lastConnectPause) . "s") if $prefs->get('diagnosticMode');
             main::INFOLOG && $log->is_info && $log->info(
                 "Suppressing _onPause echo from _connectEvent (within 1s)"
@@ -1913,7 +2318,7 @@ sub _onPause {
         if ($isUnpause) {
             my $song = $client->playingSong();
             my $songUrl = $song ? ($song->track->url || $song->streamUrl || '') : '';
-            if ($song && !$song->pluginData('info') && _isDeadHistoryUrl($songUrl)) {
+            if ($song && !$song->pluginData('info') && _isDeadHistoryUrl($songUrl) && !_isOwnLiveConnectEntry($client)) {
                 main::INFOLOG && $log->is_info && $log->info(
                     "Skipping daemon unpause - history replay URL detected: $songUrl"
                 );
@@ -1927,15 +2332,24 @@ sub _onPause {
             # echo would clear it too, but not before the next change could race).
             # (The "forwarding to Connect binary" info lines moved with the
             # sender into Backend::Librespot::control, 84-07.)
+            my $wasPaused = ($client->pluginData('connectSessionPaused') // 0) == 1;
             $client->pluginData(connectSessionPaused => 0);
             $client->pluginData(connectFollowUpPause => 0);   # 92-06 WR-02: one-shot mark goes with the pause mark
             $client->pluginData(connectPausedSeek => 0);      # 96.3: this unpause is the play the mark waits for
+            # 101-08 A1-CR-02 (D-11): LMS ran its own unpause (strm-u of the old buffer) before this handler, so the
+            # daemon's resume will find LMS playing. Carry the changed-while-paused mark through it: the resume then
+            # still restarts the stream (CHANGED_UNPAUSE_CARRY_S bounds the carry). RR2-WR-A1-1: stamped for every
+            # unpause of the paused session, mark or not - the daemon's change or seek may still be on its way
+            # (_pausedForChangeMark).
+            $client->pluginData(connectChangedLmsUnpauseTs => Time::HiRes::time())
+                if $wasPaused || ($client->pluginData('connectChangedWhilePaused') // 0);   # 101-08 unpause stamp
         }
         elsif (!$isStop) {
             # GH #219: an LMS pause pauses the Spotify session - remember it now, not only
             # when the daemon stop echo arrives (a Next inside that window must see it).
             $client->pluginData(connectSessionPaused => 1);
             $client->pluginData(connectPausedSeek => 0);      # 96.3: a new pause starts without a paused seek
+            _notePausedAt($client);                           # 101-07 (D-11): position and item at the pause
         }
     }
 
@@ -2003,11 +2417,13 @@ sub _onLmsPlay {
     my $stale = !$claimed && ($client->pluginData('connectPausedSeek') // 0) == 1;   # 96.4 stale gate
     return unless $claimed || $stale;   # 96.3 connect gate
     return unless $stale || ($client->pluginData('connectSessionPaused') // 0) == 1;   # 96.3 session gate
+    # 101-04 (GH #247, D-08): after the GH #230 guard stop the guard-stop mark stands in for the paused-seek mark
+    return if !$stale && _forwardPlayAfterGuardStop($client, $be, 'play');
 
     my $notFwd;
     $notFwd = 'no_paused_seek' unless ($client->pluginData('connectPausedSeek') // 0) == 1;   # 96.3 mark gate
     $notFwd //= ($client->isPaused ? 'lms_paused' : $client->isStopped ? 'lms_stopped' : 'lms_playing') if $client->isPaused || $client->isStopped || $client->isPlaying(1);   # 96.3 state gate
-    $notFwd //= 'not_live_connect' unless _songIsLiveConnect($client->playingSong);   # 96.3 live gate
+    $notFwd //= 'not_live_connect' unless _songIsLiveConnect($client->playingSong, $client);   # 96.3 live gate
 
     if (defined $notFwd) {
         main::DEBUGLOG && $log->is_debug && $log->debug(
@@ -2112,7 +2528,29 @@ sub _onSeek {
     # the daemon's Seeked event only adjusts startOffset and
     # issues no LMS request (T-79-92).
     if ($be->capabilities->{connectClaimGate}) {
-        return unless __PACKAGE__->isSpotifyConnect($client);
+        unless (__PACKAGE__->isSpotifyConnect($client)) {
+            # 101-04 (GH #247, D-09): the session moved away (claim released, e.g. by `stop inactive`) while LMS stays
+            # on the player's own last Connect entry and no peer holds the claim: remember the seek for the pull-back
+            # (_transferConfirmed applies it once). Any other shape returns as before.
+            if ($be->capabilities->{connectSeekViaControl}
+                && !_claimGroupPeers($client)) {   # 101-04 pending peer
+                my $seekSong = $client->playingSong();
+                my $seekUrl  = $seekSong ? ($seekSong->track->url || $seekSong->streamUrl || '') : '';
+                my $last     = __PACKAGE__->lastConnectPlayUrl($client);
+                # 101-08 A1-WR-03: not on the Browse translation of the own entry (the per-track exclusion of
+                # _isOwnLiveConnectEntry): there LMS plays a Browse title, not the moved-away session.
+                if ($seekUrl =~ m{^spoton://connect-} && defined $last && $last eq $seekUrl
+                    && ($seekSong->streamUrl || '') !~ m{^spoton://(?:track|episode):}) {   # 101-08 A1-WR-03 per-track
+                    _setPendingSeek($client, int(_seekPositionFromRequest($client, $request) * 1000), $seekUrl);
+                    # rig sm247 (2026-12-20, V1): the seek closed LMS's paused stream (_JumpPaused, PAUSED-IDLE) as the
+                    # paused seek of 96.3 does, so it stamps the same mark; the LMS play then re-opens the stream and takes
+                    # _onLmsPlay's 96.4 D-01 stale forward (one /control/play, 409 eject and pull-back). Set only, never
+                    # cleared here: the clears stay with _clearPausedSeekMark.
+                    $client->pluginData(connectPausedSeek => 1) if _pausedStreamGone($client);   # 101-04 moved-away mark
+                }
+            }
+            return;
+        }
         return unless $be->capabilities->{connectSeekViaControl};
 
         # 96.3: a seek into PAUSED-IDLE (session paused, stream closed) is what path B of _onLmsPlay needs.
@@ -2267,7 +2705,15 @@ sub _onPlaylistJump {
             # Soloist (D-B2), where the write would be a second, needless
             # command path. (Not stamped on the stale pass-through: no claim, so
             # _onPause forwards nothing but an unpause there.)
-            $client->pluginData(connectPauseTs => Time::HiRes::time());
+            # 101-08 RR1-WR-A1-3: the same value is kept as the jump's own stamp - the jump's internal pause/stop are
+            # the echoes it covers; an unpause inside it is the user's Play (_onPause).
+            # RR2-IN-A1-2: only for a Previous (-1/+0) of a paused session - LMS stays PAUSED there, its only
+            # _Resume is the user's Play; a Next re-opens the stream and resumes the session itself (GH #219).
+            my $jumpTs = Time::HiRes::time();
+            $client->pluginData(connectPauseTs => $jumpTs);
+            my $prevOfPaused = ($index eq '-1' || $index eq '+0')
+                && ($client->pluginData('connectSessionPaused') // 0) == 1;   # 101-08 jump scope
+            $client->pluginData(connectJumpPauseTs => $prevOfPaused ? $jumpTs : 0);
         }
     }
     else {
@@ -2281,6 +2727,14 @@ sub _onPlaylistJump {
 
     # WR-01: no title key for the advancing jump (see the hold block above).
     return if $holdAdvance && ($index eq '+1' || $index eq '-1');
+
+    # 101-04 (GH #247, D-08): Material's `playlist jump <current index>` (and the jump a `play` from STOPPED executes)
+    # after the GH #230 guard stop: forwarded once through the shared branch; never for +1/+0/-1. 101-08 A1-WR-02: no
+    # index comparison - LMS runs this handler after the jump, so playingSongIndex always equals an absolute target;
+    # what keeps another entry out is the own-entry gate inside _forwardPlayAfterGuardStop (the jumped-to song).
+    if ($gate && !$staleEject && $index =~ /^\d+$/) {   # 101-04 jump index
+        return if _forwardPlayAfterGuardStop($client, $be, 'playlist_jump');
+    }
 
     if ($index eq '+1') {
         main::INFOLOG && !$gate && $log->is_info && $log->info(
@@ -2318,6 +2772,10 @@ sub _onPlaylistJump {
             "Connect mode: jump $index -> Control's skip-backward route (D-B2)"
         );
         ($sentVerb, $sentOutcome) = ('skip_prev', $be->control('skip_prev', reason => 'jump' . $index));
+        # 101-07 (D-15): the seek it causes re-announces. 101-08 A1-IN-01: only a Previous sent ok under the claim
+        # gate with the claim held (not the stale pass-through, not a failed send, not a role without the gate).
+        $client->pluginData(connectPrevSentTs => Time::HiRes::time())
+            if $gate && !$staleEject && ($sentOutcome // '') eq 'ok';
     }
 
     # Outcome line of the stale pass-through (review IN-04 rule: logged only after control() really ran).
@@ -2369,6 +2827,15 @@ sub _requestItem {
         ($kind, $known) = ('episode', 1);
     }
     return ($kind, $id, $known);
+}
+
+# _itemId($raw) -- 101-08 RR1-WR-A1-1: the id of an item string (a URI or a bare id) through _connectItem, '' for
+# none or a refused one. Titles are compared by id: the kind of the same item differs between the wire (bare id,
+# track) and a stored eventTrackUri (spotify:episode:<id> after the episode retry).
+sub _itemId {
+    my ($raw) = @_;
+    my (undef, $id) = _connectItem($raw);
+    return $id // '';
 }
 
 # _itemUri($kind, $id) -- the Spotify URI of a Connect item (eventTrackUri).
@@ -2598,6 +3065,14 @@ sub _connectEvent {
         }
         if (defined $position && $position ne '') {
             main::INFOLOG && $log->is_info && $log->info("Binary reported seek to: $position");
+            # 101-07 (GH #247, D-11): a seek while the session is paused away from the pause position (Previous
+            # in the app: seek to 0:00) marks the pause as changed; the next resume restarts the stream.
+            # 101-08 RR2-WR-A1-1: or within CHANGED_UNPAUSE_CARRY_S of the LMS Play of the paused session
+            if (!$browseSeek && _pausedForChangeMark($client)) {
+                my $at = $client->pluginData('connectPausedAt');
+                my $pausePos = ref $at ? ($at->{pos} // 0) : (eval { Slim::Player::Source::songTime($client) } || 0);
+                _setChangedWhilePaused($client, 'seek') if abs($position - $pausePos) > SEEK_THRESHOLD;   # 101-07 seek mark
+            }
             $log->warn("[DIAG] seek_from_binary: mac=" . $client->id . " position=$position") if $prefs->get('diagnosticMode');
 
             if (!$browseSeek && $client->pluginData('pendingConnect')) {
@@ -2619,6 +3094,13 @@ sub _connectEvent {
                     main::INFOLOG && $log->is_info && $log->info(
                         "Stream mode seek: adjusted startOffset to " . $song->startOffset()
                     );
+                    # 101-07 (GH #236, D-15): the seek of a forwarded Previous is announced once more when the
+                    # offset is final; a later seek inside the window moves the one re-announce (killTimers).
+                    my $prevTs = $client->pluginData('connectPrevSentTs') || 0;
+                    if ($prevTs && Time::HiRes::time() - $prevTs <= PREV_SEEK_WINDOW_S) {   # 101-07 prev window
+                        Slim::Utils::Timers::killTimers($client, \&_posbarRenotify);
+                        Slim::Utils::Timers::setTimer($client, Time::HiRes::time() + POSBAR_RENOTIFY_S, \&_posbarRenotify);
+                    }
                 }
             }
         }
@@ -2658,8 +3140,10 @@ sub _connectEvent {
         # directly).
         my $hasLiveMetadata = $song && $song->pluginData('info');
         my $isDeadHistory = $currentUrl =~ m{spoton://connect-} ? _isDeadHistoryUrl($currentUrl) : 0;
+        # 101-04 (GH #250, D-06): the own live entry LMS re-created without `info` is the session, not history
+        my $ownLive = _isOwnLiveConnectEntry($client);
         my $actuallyInConnect = (($currentUrl =~ m{spoton://connect-})
-                             && ($hasLiveMetadata || !$isDeadHistory))
+                             && ($hasLiveMetadata || !$isDeadHistory || $ownLive))
                              || (($ctlMode->() // '') eq 'connect' && $evBe->state->{observedTrack}
                                  && $currentUrl =~ m{^spoton://(?:track|episode):});
 
@@ -2670,7 +3154,11 @@ sub _connectEvent {
             . " actuallyInConnect=" . ($actuallyInConnect ? 1 : 0)
             . " isPlaying=" . ($client->isPlaying ? 1 : 0)
             . " isPaused=" . ($client->isPaused ? 1 : 0)
+            . " ownLive=" . ($ownLive ? 1 : 0)
         ) if $diagMode;
+        main::INFOLOG && $ownLive && !$hasLiveMetadata && $isDeadHistory && $log->is_info && $log->info(
+            "resume on own live Connect entry without metadata - not dropped (" . $client->id . ")"
+        );
 
         # 92-06 (GH #230, review HIGH): after `stop paused-start` (or the never-started stop) LMS
         # is STOPPED while its playing song still is the player's own live `spoton://connect-`
@@ -2694,10 +3182,36 @@ sub _connectEvent {
             && $currentUrl =~ m{^spoton://(?:track|episode):}) ? 1 : 0;
         my $stoppedOnForeignEntry = ($perTrackConnect && !$client->isPlaying && !$client->isPaused
             && !_playsOwnPerTrackConnectEntry($client, $evBe)) ? 1 : 0;
+        # 101-07 (GH #247, D-11): the title or the position changed while the session was paused and LMS still
+        # holds the old stream PAUSED: the strm-u unpause would play the player's buffer of the old audio, so the
+        # resume restarts the stream through the re-entry below. Path B (stream gone) keeps the jumpToTime path.
+        # 101-08 A1-CR-02: or LMS is already playing that old stream because the Play came from LMS (its own
+        # unpause ran first, _onPause carried the mark).
+        my $lmsUnpauseTs = $client->pluginData('connectChangedLmsUnpauseTs') || 0;
+        my $lmsUnpaused  = ($lmsUnpauseTs && Time::HiRes::time() - $lmsUnpauseTs <= CHANGED_UNPAUSE_CARRY_S
+            && $client->isPlaying) ? 1 : 0;
+        # 101-08 RR6-WR-A1-2: a mark the reload pair of a relinked title withdrew (_withdrawChangedWhilePaused) is
+        # decided by this resume's position: within SEEK_THRESHOLD of the pause position it stays withdrawn (the
+        # plain unpause), otherwise (or without a position) it is set again and the stream restarts.
+        my $pausedAt = $client->pluginData('connectPausedAt');
+        if (ref $pausedAt && delete $pausedAt->{withdrawn}) {
+            _setChangedWhilePaused($client, 'resume position')
+                unless defined $position && $position =~ /^\d+(?:\.\d+)?$/
+                && abs($position - ($pausedAt->{pos} // 0)) <= SEEK_THRESHOLD;   # 101-08 withdrawn position
+        }
+        my $changedWhilePaused = (($client->pluginData('connectChangedWhilePaused') // 0)
+            && (($client->isPaused && !_pausedStreamGone($client)) || $lmsUnpaused)) ? 1 : 0;   # 101-07 restart gate
+        _clearChangedWhilePaused($client, 'resume');   # 101-07 resume clear
         $client->pluginData(connectPausedStart => 0);    # 97.3-02: a resume ends the paused-start episode
+        _clearGuardStop($client, 'resume');              # 101-04
 
-        if (!$actuallyInConnect || $stoppedOnOwnEntry || $stoppedOnForeignEntry) {
-            if ($stoppedOnOwnEntry) {
+        if (!$actuallyInConnect || $stoppedOnOwnEntry || $stoppedOnForeignEntry || $changedWhilePaused) {
+            if ($changedWhilePaused) {
+                main::INFOLOG && $log->is_info && $log->info(
+                    "unpause after a change during pause - restarting the stream (" . $client->id . ")"
+                );
+            }
+            elsif ($stoppedOnOwnEntry) {
                 main::INFOLOG && $log->is_info && $log->info(
                     "GH #230: resume on a stopped player standing on its own Connect entry - re-entering Connect via playlist play: " . $client->id
                 );
@@ -2710,7 +3224,7 @@ sub _connectEvent {
             # History replay: _onPause already skipped the daemon forward, so this
             # resume event is spurious — drop it and let getNextTrack do the translation.
             if ($currentUrl =~ m{spoton://connect-}
-                && !$hasLiveMetadata && _isDeadHistoryUrl($currentUrl)) {
+                && !$hasLiveMetadata && _isDeadHistoryUrl($currentUrl) && !_isOwnLiveConnectEntry($client)) {
                 main::INFOLOG && $log->is_info && $log->info(
                     "Dropping spurious resume for dead history URL - Browse pipeline handles playback"
                 );
@@ -2973,6 +3487,8 @@ sub _connectEvent {
         _holdCancel($client, 'start');    # 84-17 (H-c): a new session
         _settleCancel($client, 'start');  # 84.3-01
         $client->pluginData(connectPausedStart => 0);    # 97.3-02: a new session ends the paused-start episode
+        _clearGuardStop($client, 'start');               # 101-04
+        _clearChangedWhilePaused($client, 'start');      # 101-07
         my ($kind, $trackId, $kindKnown) = _requestItem($request);    # 79-68
         $kind ||= 'track';
         # 84-02 C4-c: Control's transfer-in passes the app position (seconds,
@@ -3046,7 +3562,7 @@ sub _connectEvent {
 
             # 88-06 (D-03): a pull-back waits for this start; no play was issued, so the
             # pending open continues on the live stream itself (issuedPlay 0).
-            _transferConfirmed($evBe, $client, 'start', 0);
+            _transferConfirmed($evBe, $client, 'start', 0, ($trackId ? _itemUri($kind, $trackId) : undef));
 
             return;
         }
@@ -3133,7 +3649,7 @@ sub _connectEvent {
 
         # 88-06 (D-03): the session came back while a pull-back is pending -- the
         # open waiting for it was superseded by the `playlist play` just issued.
-        _transferConfirmed($evBe, $client, 'start', 1);
+        _transferConfirmed($evBe, $client, 'start', 1, ($trackId ? _itemUri($kind, $trackId) : undef));
 
         # Fetch metadata for NowPlaying display via API::SpClient (D-08/D-13)
         if ($trackId) {
@@ -3185,7 +3701,10 @@ sub _connectEvent {
             $confirmsPullback = 1 if defined $last && $openUrl eq $last;
         }
         __PACKAGE__->bindConnectClaim($client, 'transfer-back') if $confirmsPullback;
-        _transferConfirmed($evBe, $client, 'change', 0);
+        {
+            my ($cKind, $cId) = _requestItem($request);   # 101-08 A1-CR-01: the confirming item
+            _transferConfirmed($evBe, $client, 'change', 0, ($cId ? _itemUri($cKind, $cId) : undef));
+        }
         # Guard (formerly grouped under "H6", 46-01): ignore Spirc change
         # events for players not in an active Connect session — a change for
         # a player back in Browse mode would overwrite Browse metadata
@@ -3229,6 +3748,32 @@ sub _connectEvent {
         main::INFOLOG && $log->is_info && $log->info(
             "Track change: $prevTrackId -> $newTrackId via=" . ((defined $via && $via ne '') ? $via : 'none')
         );
+
+        # 101-07 (GH #247, D-11): a change to another item while the session is paused (Previous in the app to
+        # the previous title) marks the pause as changed; the next resume restarts the stream.
+        # 101-08 RR2-WR-A1-1: or within CHANGED_UNPAUSE_CARRY_S of the LMS Play of the paused session
+        if ($newTrackId && _pausedForChangeMark($client)) {
+            my $at = $client->pluginData('connectPausedAt');
+            my $pauseUri = ref $at ? ($at->{track} // '') : '';
+            # 101-08 SM247-FIX: the change after the one that set the mark decides it (any change ends the wait)
+            my $relink = ref $at ? delete $at->{relink} : undef;   # 101-08 relink next change
+            my $marked = ($client->pluginData('connectChangedWhilePaused') // 0);
+            # 101-08 RR1-WR-A1-1: the id, not the URI (a paused episode's eventTrackUri is spotify:episode:<id>,
+            # librespot's change carries the bare id)
+            _setChangedWhilePaused($client, 'change') if _itemId($pauseUri) ne $newTrackId;   # 101-07 change mark
+            # 101-08 SM247-FIX: `another id` is not `another item` for a relinked title (the 101-09 pending seek, same
+            # class): the mark this change set waits CHANGE_MARK_RELINK_WAIT_S for the next change; if that one names
+            # the paused title, it was the paused title's loaded file and the mark is withdrawn. A seek in between, a
+            # mark set before, another title next or the end of the wait keep it (the restart as before).
+            if (ref $relink) {
+                _withdrawChangedWhilePaused($client, $relink->{loaded}, $newTrackId)
+                    if _itemId($pauseUri) eq $newTrackId   # 101-08 relink title
+                    && Time::HiRes::time() - $relink->{at} <= CHANGE_MARK_RELINK_WAIT_S;   # 101-08 relink window
+            }
+            elsif (ref $at && !$marked && ($client->pluginData('connectChangedWhilePaused') // 0)) {   # 101-08 relink fresh
+                $at->{relink} = { loaded => $newTrackId, at => Time::HiRes::time() };
+            }
+        }
 
         # 84-17 (L1 repair): decide the hold BEFORE anything touches the
         # playing song. Only a `live` change on the Soloist backend that
@@ -3457,6 +4002,15 @@ sub _connectEvent {
             # the session is over: its counter goes with it ('' - LMS ignores an undef write)
             $client->pluginData(connectSessionCounter => '');
             $client->pluginData(connectPausedStart => 0);    # 97.3-02
+            _clearGuardStop($client, 'session_end');         # 101-04
+            _clearChangedWhilePaused($client, 'session_end');   # 101-07
+            # 101-04 (D-09): the end of a session on another entry ends a seek remembered for the old one
+            {
+                my $pend = $client->pluginData('connectPendingSeek');
+                my $endSong = $client->playingSong();
+                my $endUrl = $endSong ? ($endSong->track->url || $endSong->streamUrl || '') : '';
+                _clearPendingSeek($client, 'session_change') if ref $pend eq 'HASH' && ($pend->{url} // '') ne $endUrl;
+            }
 
             _holdCancel($client, 'session_end');    # 84-17 (H-c)
             _settleCancel($client, 'session_end');  # 84.3-01
@@ -3553,7 +4107,9 @@ sub _connectEvent {
                     my $pausedStopReq = Slim::Control::Request->new($client->id, ['stop']);
                     $pausedStopReq->source(__PACKAGE__);
                     $pausedStopReq->execute();
+                    _setGuardStop($client, 'paused_start');   # 101-04 guard set paused-start
                     $client->pluginData(connectSessionPaused => 1);
+                    _notePausedAt($client);                    # 101-07 (D-11)
                 }
                 elsif ($ownEntry) {
                     # 92-08 (review WR-04): the player IS on its own live Connect stream but past INITIAL
@@ -3563,6 +4119,7 @@ sub _connectEvent {
                     # stuck rebuffer needs the LMS stop (LMS discards `pause 1` while BUFFERING); connectPauseTs
                     # goes first so the unmarked echo of that stop reaches no daemon.
                     $client->pluginData(connectSessionPaused => 1);
+                    _notePausedAt($client);                          # 101-07 (D-11)
                     $client->pluginData(connectPausedStart => 1);    # 97.3-02: the resume re-enters (per-track entry)
                     if (_stuckRebuffer($client)) {
                         main::INFOLOG && $log->is_info && $log->info(
@@ -3572,6 +4129,7 @@ sub _connectEvent {
                         my $rebufferStopReq = Slim::Control::Request->new($client->id, ['stop']);
                         $rebufferStopReq->source(__PACKAGE__);
                         $rebufferStopReq->execute();
+                        _setGuardStop($client, 'stuck_rebuffer');   # 101-04 guard set rebuffer
                     }
                     else {
                         main::INFOLOG && $log->is_info && $log->info(
@@ -3621,6 +4179,7 @@ sub _connectEvent {
             # a later Next in LMS then follows the paused session (/control/next, /control/play).
             if (__PACKAGE__->isSpotifyConnect($client)) {
                 $client->pluginData(connectSessionPaused => 1);
+                _notePausedAt($client);    # 101-07 (D-11)
                 # 92-06 (GH #230 R3 WR-02): LMS discarded nothing here, it was only not asked - the
                 # pause is followed up ONCE when the session's stream reaches PLAYING (_onNewSong).
                 $client->pluginData(connectFollowUpPause => 1);
@@ -3640,6 +4199,7 @@ sub _connectEvent {
         # a skip-while-paused sequence. Cleared on start/resume/unpause.
         if (__PACKAGE__->isSpotifyConnect($client)) {
             $client->pluginData(connectSessionPaused => 1);
+            _notePausedAt($client);    # 101-07 (D-11): position and item at the pause
         }
 
         if ($client->isPlaying && __PACKAGE__->isSpotifyConnect($client)) {
@@ -3662,6 +4222,7 @@ sub _connectEvent {
                 my $neverStopReq = Slim::Control::Request->new($client->id, ['stop']);
                 $neverStopReq->source(__PACKAGE__);
                 $neverStopReq->execute();
+                _setGuardStop($client, 'never_started');   # 101-04 guard set never-started
             }
             else {
                 my $pauseReq = Slim::Control::Request->new($client->id, ['pause', 1]);

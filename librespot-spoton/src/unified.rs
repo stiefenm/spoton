@@ -88,9 +88,40 @@ fn advance_connect_track_generation(
     event: &PlayerEvent,
     current_track: &mut Option<String>,
     track_gen: &AtomicU64,
+    skip_mark: &SkipMark,
 ) {
-    if let PlayerEvent::TrackChanged { audio_item } = event {
-        let new_id = audio_item.track_id.to_id();
+    if let Some(landing) = title_landing(event) {
+        advance_on_title_landing(landing, current_track, track_gen, skip_mark);
+    }
+}
+
+/// 101-08 A2-CR-02, RR1-WR-A2-2: an event that lands a title on the player: every
+/// TrackChanged (a Next onto the same id included, which leaves the track generation alone)
+/// and every Seeked (a Previous after 3 s is a seek to 0 on the same track).
+#[derive(Debug, PartialEq, Eq)]
+enum TitleLanding {
+    Changed(String),
+    Seeked,
+}
+
+fn title_landing(event: &PlayerEvent) -> Option<TitleLanding> {
+    match event {
+        PlayerEvent::TrackChanged { audio_item } => Some(TitleLanding::Changed(audio_item.track_id.to_id())),
+        PlayerEvent::Seeked { .. } => Some(TitleLanding::Seeked),
+        _ => None,
+    }
+}
+
+/// The production core of `advance_connect_track_generation`: every landing ends the PCM
+/// hold-back of a skip (A2-CR-02), a TrackChanged to a new id moves the track generation.
+fn advance_on_title_landing(
+    landing: TitleLanding,
+    current_track: &mut Option<String>,
+    track_gen: &AtomicU64,
+    skip_mark: &SkipMark,
+) {
+    skip_mark.note_landing();
+    if let TitleLanding::Changed(new_id) = landing {
         if current_track.as_deref() != Some(new_id.as_str()) {
             let prev = current_track.replace(new_id.clone());
             let gen = track_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -226,9 +257,45 @@ fn control_status(recovering: bool, spirc_active: bool, result_present: bool, cm
     }
 }
 
+/// 101-08 A2-WR-03: whether a /control command is held back (not dispatched to Spirc) while
+/// a pull-back of this device is pending.
+///
+/// Since the #1885 merge the fork's `next_command` leaves local commands queued while the
+/// transfer POST of `Spirc::transfer(None)` is pending, and the dealer's transfer request
+/// activates the device meanwhile. A pause/play/next/prev sent in that window (device not
+/// active yet, `spirc_active` false) was then run on the pulled-back session once the POST
+/// resolved, although LMS had been told 409. Before the merge Spirc dropped them as "ignored
+/// while Not Active". Holding them back restores that outcome: not dispatched, the same 409.
+/// The window is a fresh play arm (`TransferState::play_arm_fresh`, TRANSFER_PLAY_WINDOW).
+/// Volume is not a transport command and is dispatched as always.
+///
+/// 101-08 RR1-IN-A2-4: seek is not held either. Its answer was 204 (422 for a malformed body)
+/// and it ran on the pulled-back session, so status and outcome matched; held, it got 204 for
+/// a seek that never ran. A 409 instead would send Backend::Librespot down its eject path, a
+/// change on the Perl side. The Perl side does not send a seek in this window in the normal
+/// flow (the pending seek is applied after start/change, when Spirc is already active).
+/// A pause held in the window is still followed by `play after takeover`: unchanged pre-fix
+/// behaviour.
+///
+/// Not covered: the Shutdown of a Browse preemption in the same window is the fork's own
+/// deferral (Connect activates first, then the preemption ends it); it must still run.
+fn hold_for_pull_back(cmd: &str, spirc_active: bool, arm_fresh: bool) -> bool {
+    !spirc_active && arm_fresh && matches!(cmd, "pause" | "play" | "next" | "prev")
+}
+
 // -------------------------------------------------------------------------
 // /control/transfer status mapping and play-after-takeover - phase 88 D-03
 // -------------------------------------------------------------------------
+
+// 101-08 RR3-IN-A2-2, fork dependency (no code here): since the #1814 merge in the fork
+// (pinned at 5dca9534) the Transfer arm of Spirc replies first and sends its first state PUT
+// on the 200 ms `update_state` branch, after the reply. Until that PUT the cluster still
+// names the source device, and a cluster push in that window ends the new session in
+// upstream librespot. The fork survives it only through its stale-cluster guard
+// (`judge_cluster_update` in connect/src/spirc.rs, StaleIgnored for up to 3 s). The pull-back
+// below (`play after takeover` queued behind the transfer POST, #1885) and an app-initiated
+// transfer both rely on that guard: a fork rebase that drops or narrows it must re-check
+// both paths on the rig (no `device became inactive` within 3 s of the transfer).
 
 /// Minimum spacing between two accepted /control/transfer dispatches
 /// (T-88-12, proactive burst prevention).
@@ -288,12 +355,44 @@ struct TransferState {
     /// Phase 95 D-95-03 (CONN-03, GH #236): the time-limited mark a dispatched
     /// `/control/next` / `/control/prev` leaves for the `/stream` relay (never consumed).
     skip_mark: Arc<SkipMark>,
+    /// 101-05 D-10 (GH #247): the device is known deselected (the honest `stop inactive` was
+    /// forwarded) and no activation cleared it since (101-08 A2-WR-01: a pull-back arm does not
+    /// clear it; a fresh arm only lets the GET wait). Lives next to the play arm because both
+    /// the dispatchers and `dispatch_transfer` reach it through this shared state.
+    device_deselected: AtomicBool,
 }
 
 impl TransferState {
     /// Takes (and thereby consumes) the play arm.
     fn take_play_arm(&self) -> Option<Instant> {
         self.play_armed.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// 101-05 D-10: whether a pull-back play is armed, read without taking it. 101-08 A2-WR-01: an arm
+    /// counts only inside TRANSFER_PLAY_WINDOW (`play_after_takeover`), the window in which it would
+    /// still play; an arm left by a pull-back Spotify never handed over is stale and waives nothing.
+    fn play_arm_fresh(&self, now: Instant) -> bool {
+        play_after_takeover(*self.play_armed.lock().unwrap_or_else(|e| e.into_inner()), now)
+    }
+
+    /// D-03 / 101-05 D-10: arms the one-shot play of an accepted pull-back at `now` and applies
+    /// the arm to the deselected flag (`dispatch_transfer`'s bookkeeping after the send).
+    fn arm_play_at(&self, now: Instant) {
+        *self.play_armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        // 101-08 A2-WR-01: the arm leaves the flag alone (deselected_after keeps it). While the arm
+        // is fresh a GET waits for the takeover; once it expired without one, D-10 refuses again.
+        self.note_deselect(DeselectEvent::TransferArmed);
+    }
+
+    /// 101-05 D-10: applies one event to the deselected flag.
+    /// 101-08 A2-WR-01: an event that keeps the flag stores nothing, so its load-then-store can never
+    /// overwrite a concurrent change from another thread.
+    fn note_deselect(&self, event: DeselectEvent) {
+        let current = self.device_deselected.load(Ordering::Acquire);
+        let next = deselected_after(event, current);
+        if next != current {
+            self.device_deselected.store(next, Ordering::SeqCst);
+        }
     }
 }
 
@@ -333,7 +432,7 @@ fn dispatch_transfer(
     }
     let now = Instant::now();
     *state.last_dispatch.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-    *state.play_armed.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    state.arm_play_at(now);
     log::info!("[spoton/unified] /control/transfer: dispatched");
     StatusCode::NO_CONTENT
 }
@@ -1048,6 +1147,9 @@ const BURST_THRESHOLD_FRAMES: u64 = 20 * 4410;
 const BURST_PAGE_FRAMES: u64 = 10_240;
 /// 98440 frames = 2.232 s of lead the sink may build once per start().
 const BURST_CREDIT_FRAMES: u64 = BURST_THRESHOLD_FRAMES + BURST_PAGE_FRAMES;
+/// 101-08 A2-CR-01 (D-13): the most a mark generation may get back for dropped old-serial
+/// pages (the lead of a session start, never more).
+const SKIP_REFUND_CAP_FRAMES: u64 = BURST_CREDIT_FRAMES;
 /// A sink timeline younger than this is "fresh" (rule b). Covers the LMS reaction time
 /// between `Playing` and the GET; older timelines are mid-track and get no credit.
 const BURST_FRESH_WINDOW: Duration = Duration::from_secs(5);
@@ -1065,6 +1167,12 @@ struct BurstArm {
     skip: std::sync::Mutex<Option<(u64, u32)>>,
     // D-11 (GH #237): PCM bytes the relay sent since its start or the last track boundary.
     relay_bytes: AtomicU64,
+    // 101-08 A2-CR-01 (D-13): (mark generation, frames) of dropped charged old-serial pages
+    // the relay reported and the sink has not taken yet.
+    refund: std::sync::Mutex<Option<(u64, u64)>>,
+    // GH #236 (late skip): the sink granted the fresh-start credit to the arm of the current
+    // relay start; every new arm clears it. Read by the relay's late-skip hold.
+    fresh_granted: AtomicBool,
 }
 
 impl BurstArm {
@@ -1074,6 +1182,8 @@ impl BurstArm {
             at: std::sync::Mutex::new(None),
             skip: std::sync::Mutex::new(None),
             relay_bytes: AtomicU64::new(0),
+            refund: std::sync::Mutex::new(None),
+            fresh_granted: AtomicBool::new(false),
         }
     }
 
@@ -1083,6 +1193,7 @@ impl BurstArm {
     }
 
     fn arm_at(&self, when: Instant) {
+        self.fresh_granted.store(false, Ordering::Release);
         *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some(when);
         self.armed.store(true, Ordering::Release);
@@ -1095,6 +1206,7 @@ impl BurstArm {
     }
 
     fn arm_skip_at(&self, gen: u64, s0: u32, when: Instant) {
+        self.fresh_granted.store(false, Ordering::Release);
         *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, s0));
         *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some(when);
         self.armed.store(true, Ordering::Release);
@@ -1122,6 +1234,34 @@ impl BurstArm {
             let _ = self.take(Duration::ZERO);
         }
         true
+    }
+
+    /// 101-08 A2-CR-01 (D-13): relay side, the frames of dropped charged old-serial pages of
+    /// mark generation `gen`. The same generation adds up, a newer one replaces an untaken
+    /// older report, an older one is ignored.
+    fn add_skip_refund(&self, gen: u64, frames: u64) {
+        let mut r = self.refund.lock().unwrap_or_else(|e| e.into_inner());
+        *r = match *r {
+            Some((g, f)) if g == gen => Some((g, f.saturating_add(frames))),
+            Some((g, f)) if g > gen => Some((g, f)),
+            _ => Some((gen, frames)),
+        };
+    }
+
+    /// 101-08 A2-CR-01 (D-13): sink side, take the pending refund report.
+    fn take_skip_refund(&self) -> Option<(u64, u64)> {
+        self.refund.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// GH #236 (late skip): sink side, the current arm got the fresh-start credit.
+    fn note_fresh_credit(&self) {
+        self.fresh_granted.store(true, Ordering::Release);
+    }
+
+    /// GH #236 (late skip): relay side, whether the sink answered this relay start's arm with
+    /// the fresh-start credit (a session start or a resume, never a mid-track restart).
+    fn fresh_credit_granted(&self) -> bool {
+        self.fresh_granted.load(Ordering::Acquire)
     }
 
     /// D-11 (GH #237): the relay adds the PCM bytes it sent (reset at each relay start).
@@ -1179,6 +1319,15 @@ fn late_resync_proceeds(mark_after_window: Option<(u64, u32)>) -> bool {
     mark_after_window.is_none()
 }
 
+/// The `/stream` line of a late-skip hold that ended with pages in it (`SkipFilter::next_live`).
+/// `reason`: skip (a late mark, the pages are dropped), window, serial or fresh (forwarded).
+fn late_hold_line(relay_gen: u64, reason: &str, held_chunks: usize, after_ms: u128) -> String {
+    format!(
+        "[spoton/unified] /stream: late skip hold ended relay_gen={} reason={} held_chunks={} after_ms={}",
+        relay_gen, reason, held_chunks, after_ms
+    )
+}
+
 /// The `/stream` line of a late skip that armed the burst credit (D-11).
 fn late_skip_armed_line(relay_gen: u64, gen: u64, s0: u32, after_ms: u128) -> String {
     format!(
@@ -1227,13 +1376,91 @@ fn get_refused_line(arrived_mono_ms: u64) -> String {
     )
 }
 
+/// 101-05 D-10 (GH #247): the upper bound (in 100 ms steps) of the /stream wait for Spirc. A device
+/// known deselected (the honest `stop inactive` was forwarded) with no pull-back armed will not
+/// become active by waiting, so the GET is answered at once (0); with a pull-back armed inside
+/// TRANSFER_PLAY_WINDOW (101-08 A2-WR-01: an expired arm counts as none), or a device
+/// that was never deselected (startup, session rebuild), the 5 s wait is unchanged (50).
+fn stream_spirc_wait(deselected: bool, transfer_armed: bool) -> u32 {
+    if deselected && !transfer_armed {
+        0
+    } else {
+        50
+    }
+}
+
+/// 101-05 D-10 (GH #247): the GET answered 503 at once because the device is known deselected. Same
+/// form rules as `get_refused_line` (never `GET request received`); extract-run pins the literal.
+fn deselected_refused_line(arrived_mono_ms: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: device deselected - refused without Spirc wait arrived_mono_ms={}",
+        arrived_mono_ms
+    )
+}
+
+/// 101-05 D-10: what an event means for the "device known deselected" flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeselectEvent {
+    /// A SessionDisconnected that is forwarded to LMS as the honest end (`stop inactive`).
+    HonestEnd,
+    /// SessionConnected / Playing / TrackChanged: the device is the active target again.
+    Activated,
+    /// `dispatch_transfer` armed the play of a pull-back. 101-08 A2-WR-01: keeps the flag; the
+    /// fresh arm (TransferState::play_arm_fresh) is what lets a GET wait for the takeover.
+    TransferArmed,
+    Other,
+}
+
+/// 101-05 D-10: pure transition of the deselected flag.
+fn deselected_after(event: DeselectEvent, current: bool) -> bool {
+    match event {
+        DeselectEvent::HonestEnd => true,
+        DeselectEvent::Activated => false,
+        DeselectEvent::TransferArmed | DeselectEvent::Other => current,
+    }
+}
+
+/// 101-05 D-10: maps a dispatcher event. A SessionDisconnected held for an AP-drop recovery
+/// (`suppressed`) is not the honest end and leaves the flag alone.
+fn deselect_event(event: &PlayerEvent, suppressed: bool) -> DeselectEvent {
+    match event {
+        PlayerEvent::SessionDisconnected { .. } if !suppressed => DeselectEvent::HonestEnd,
+        PlayerEvent::SessionConnected { .. }
+        | PlayerEvent::Playing { .. }
+        | PlayerEvent::TrackChanged { .. } => DeselectEvent::Activated,
+        _ => DeselectEvent::Other,
+    }
+}
+
 /// D-11 (GH #237): the sink's track generation line with the monotonic ms and the bytes the
 /// relay sent for the old track (PCM; 0 in OGG mode, where the relay does not count).
-fn track_generation_line(old_gen: u64, new_gen: u64, mono_ms: u64, old_track_bytes: u64) -> String {
+/// 101-07 D-12 (GH #236): `old_track_bytes` counts forwarded bytes only; `dropped_bytes` at
+/// the end carries the PCM bytes the sink held back after a skip (prefix unchanged).
+fn track_generation_line(
+    old_gen: u64,
+    new_gen: u64,
+    mono_ms: u64,
+    old_track_bytes: u64,
+    dropped_bytes: u64,
+) -> String {
     format!(
-        "[spoton/unified] Connect track generation {} -> {} mono_ms={} old_track_bytes={}",
-        old_gen, new_gen, mono_ms, old_track_bytes
+        "[spoton/unified] Connect track generation {} -> {} mono_ms={} old_track_bytes={} dropped_bytes={}",
+        old_gen, new_gen, mono_ms, old_track_bytes, dropped_bytes
     )
+}
+
+/// 101-07 D-12 (GH #236): true when the PCM sink holds back a chunk because it is the old
+/// title: PCM, a skip mark is active and the track generation has not changed since the mark.
+/// OGG never (the relay's serial filter does that), no mark never, after the change never.
+/// Bounded by the mark itself (`SKIP_ARM_TTL`).
+fn pcm_drop_old_title(mark_active: bool, generation_changed: bool, is_pcm: bool) -> bool {
+    is_pcm && mark_active && !generation_changed
+}
+
+/// 101-07 D-12 (GH #236): the drop line, once per skip, with the held-back bytes and the mark
+/// generation.
+fn pcm_drop_line(bytes: u64, gen: u64) -> String {
+    format!("[spoton/unified] /stream: pcm old-title bytes dropped bytes={} gen={}", bytes, gen)
 }
 
 /// D-11 (GH #237): the effective settings at daemon start (what the daemon runs with after
@@ -1245,6 +1472,17 @@ fn start_settings_line(passthrough: bool, bitrate_kbps: u32, normalisation: bool
         bitrate_kbps,
         if normalisation { "on" } else { "off" },
         device_name
+    )
+}
+
+/// 101-08 A2-CR-01 (D-13): the INFO line of an applied refund for dropped old-serial pages.
+fn skip_refund_line(gen: u64, frames: u64, total: u64) -> String {
+    format!(
+        "[spoton/unified] skip refund: {} frames ({}ms) of dropped old-serial pages gen={} refund_total={}",
+        frames,
+        frames * 1000 / u64::from(SAMPLE_RATE),
+        gen,
+        total
     )
 }
 
@@ -1371,6 +1609,13 @@ struct UnifiedHttpStreamSink {
     burst: Arc<BurstArm>,
     // Frames of lead granted by the credit since the last start()/stop() (0 = none).
     credit_frames: u64,
+    // 101-08 A2-CR-01 (D-13): lead given back for old-serial pages the relay dropped after a
+    // skip on the same connection (Previous as a seek). Separate from credit_frames so rule (c)
+    // stays as it was; zeroed by start(), stop() and a skip credit.
+    refund_frames: u64,
+    // The mark generation whose refund budget is open and what it has used of it.
+    refund_gen: u64,
+    refund_gen_used: u64,
     // Rule (b) bound; a field only so tests can shrink it (production: BURST_FRESH_WINDOW).
     burst_fresh_window: Duration,
     // 95-10 (L5) rule (f): the last mark generation that bought a skip credit (0 = none).
@@ -1378,6 +1623,16 @@ struct UnifiedHttpStreamSink {
     skip_credit_gen: u64,
     // D-10: reload timing line state (see ReloadTiming).
     reload_timing: ReloadTiming,
+    // 101-07 D-12 (GH #236): the skip mark the /control handler arms (shared, read only here).
+    skip_mark: Arc<SkipMark>,
+    // Mark generation of the current drop episode (0 = none) and its held-back bytes.
+    pcm_drop_gen: u64,
+    pcm_drop_episode_bytes: u64,
+    // Held-back bytes since the last generation boundary (the generation line's dropped_bytes).
+    pcm_dropped_since_gen: u64,
+    // Drop lines written since the sink was opened and the last one (what the cells read).
+    pcm_drop_lines_logged: u64,
+    last_pcm_drop_line: Option<String>,
 }
 
 impl UnifiedHttpStreamSink {
@@ -1396,6 +1651,7 @@ impl UnifiedHttpStreamSink {
         ogg_headers_complete: Arc<AtomicBool>,
         overflow: Arc<AtomicBool>,
         burst: Arc<BurstArm>,
+        skip_mark: Arc<SkipMark>,
         passthrough: bool,
     ) -> Self {
         if format != AudioFormat::S16 {
@@ -1427,10 +1683,53 @@ impl UnifiedHttpStreamSink {
             drops_in_episode: 0,
             burst,
             credit_frames: 0,
+            refund_frames: 0,
+            refund_gen: 0,
+            refund_gen_used: 0,
             burst_fresh_window: BURST_FRESH_WINDOW,
             skip_credit_gen: 0,
             reload_timing: ReloadTiming::new(Instant::now()),
+            skip_mark,
+            pcm_drop_gen: 0,
+            pcm_drop_episode_bytes: 0,
+            pcm_dropped_since_gen: 0,
+            pcm_drop_lines_logged: 0,
+            last_pcm_drop_line: None,
         }
+    }
+
+    /// 101-07 D-12 (GH #236): whether this PCM chunk is held back (see `pcm_drop_old_title`).
+    /// 101-08 A2-CR-02: the hold-back ends at the first title landing after the mark's dispatch
+    /// (`SkipMark::hold_state`), not at a generation change the sink observes: a skip while
+    /// paused, a Previous as a seek and a same-id Next keep the wanted title.
+    fn pcm_drop_due(&mut self, now: Instant) -> bool {
+        let mark = self.skip_mark.hold_state(now);
+        let Some((gen, landed)) = mark else {
+            self.finish_pcm_drop();
+            return false;
+        };
+        if gen != self.pcm_drop_gen {
+            self.finish_pcm_drop();
+            self.pcm_drop_gen = gen;
+        }
+        // 101-08 RR1-IN-A2-5: a landing without a generation boundary (Previous as a seek,
+        // same-id Next) ends the drop episode here, not at the first write after the TTL.
+        if landed {
+            self.finish_pcm_drop();
+        }
+        pcm_drop_old_title(true, landed, !self.passthrough)
+    }
+
+    /// Ends the current drop episode: the drop line once, if anything was held back.
+    fn finish_pcm_drop(&mut self) {
+        if self.pcm_drop_episode_bytes == 0 {
+            return;
+        }
+        let line = pcm_drop_line(self.pcm_drop_episode_bytes, self.pcm_drop_gen);
+        log::info!("{line}");
+        self.pcm_drop_lines_logged += 1;
+        self.last_pcm_drop_line = Some(line);
+        self.pcm_drop_episode_bytes = 0;
     }
 
     /// Quick 261109-f4r (C): called right before the 1x pacing of an AUDIO write (an OGG chunk
@@ -1440,6 +1739,10 @@ impl UnifiedHttpStreamSink {
     /// of the last audio page of an OGG write (None for PCM), `timeline_frames` the timeline
     /// the write is paced on; both serve the skip arm of 95-10 (L5) only.
     fn maybe_grant_credit(&mut self, audio_serial: Option<u32>, timeline_frames: u128) {
+        // 101-08 A2-CR-01 (D-13): a refund report of the relay first, whatever follows.
+        if let Some((gen, frames)) = self.burst.take_skip_refund() {
+            self.apply_skip_refund(gen, frames);
+        }
         // 95-10 (L5) rule (d): audio of the pre-skip serial leaves a skip arm pending.
         if self.burst.held_for(audio_serial, SKIP_ARM_TTL) {
             return;
@@ -1466,12 +1769,39 @@ impl UnifiedHttpStreamSink {
             return;
         }
         self.credit_frames = BURST_CREDIT_FRAMES;
+        // GH #236 (late skip): this relay start is a session start or a resume, not held.
+        self.burst.note_fresh_credit();
         log::info!(
             "[spoton/unified] fresh relay start on a fresh sink timeline ({}ms old): burst credit {} frames ({}ms)",
             age.as_millis(),
             BURST_CREDIT_FRAMES,
             BURST_CREDIT_FRAMES * 1000 / u64::from(SAMPLE_RATE)
         );
+    }
+
+    /// 101-08 A2-CR-01 (D-13): applies a relay refund report. A generation gets the skip credit
+    /// or the refund, never both (a report of a generation that bought the skip credit is
+    /// dropped; `grant_skip_credit` zeroes the refund); an older generation than the open budget
+    /// is dropped; per generation at most SKIP_REFUND_CAP_FRAMES.
+    fn apply_skip_refund(&mut self, gen: u64, frames: u64) {
+        if gen <= self.skip_credit_gen || gen < self.refund_gen {
+            log::debug!(
+                "[spoton/unified] skip refund dropped: gen={} skip_credit_gen={} refund_gen={}",
+                gen, self.skip_credit_gen, self.refund_gen
+            );
+            return;
+        }
+        if gen > self.refund_gen {
+            self.refund_gen = gen;
+            self.refund_gen_used = 0;
+        }
+        let add = frames.min(SKIP_REFUND_CAP_FRAMES.saturating_sub(self.refund_gen_used));
+        if add == 0 {
+            return;
+        }
+        self.refund_gen_used += add;
+        self.refund_frames = self.refund_frames.saturating_add(add);
+        log::info!("{}", skip_refund_line(gen, add, self.refund_frames));
     }
 
     /// 95-10 (L5) rules (e) and (f): the credit of a skip-driven relay start, at the first audio
@@ -1497,6 +1827,8 @@ impl UnifiedHttpStreamSink {
             .saturating_add(u128::from(BURST_CREDIT_FRAMES))
             .saturating_sub(elapsed_frames);
         self.credit_frames = u64::try_from(credit).unwrap_or(u64::MAX);
+        // 101-08 A2-CR-01 (D-13): the re-base above already holds the whole lead.
+        self.refund_frames = 0;
         log::info!("{}", skip_credit_line(gen, serial));
     }
 
@@ -1563,6 +1895,7 @@ impl UnifiedHttpStreamSink {
         ogg_headers_complete: Arc<AtomicBool>,
         overflow: Arc<AtomicBool>,
         burst: Arc<BurstArm>,
+        skip_mark: Arc<SkipMark>,
         passthrough: bool,
     ) -> Box<dyn Sink> {
         Box::new(Self::new(
@@ -1577,6 +1910,7 @@ impl UnifiedHttpStreamSink {
             ogg_headers_complete,
             overflow,
             burst,
+            skip_mark,
             passthrough,
         ))
     }
@@ -1608,6 +1942,47 @@ fn drain_all(rx: &mut mpsc::Receiver<Bytes>) -> u64 {
     n
 }
 
+/// GH #247 (rig sm247, 101-09 run 3): what the relay's seek flush does with the chunks queued
+/// on the Connect channel. Returns how many it dropped.
+///
+/// The flush generation moves after the Seeked event's `seek` notify went out, so the relay
+/// cannot tell chunks written before the seek from chunks written after it: for a seek to an
+/// already downloaded position the queue by then holds the seek chunk and the first pages of
+/// the new position.
+/// - OGG passthrough: nothing is dropped. The seek travels in-band (the EOS page of the old
+///   serial, then the identification and setup pages of the new one). Dropping the queue took
+///   the new serial's headers away (the player decoded nothing from then on) or left a hole
+///   right behind the seek. Nothing piles up here either: the sink paces at 1x and the relay
+///   forwards within a poll, so the drain never saved more than a page of the old position.
+/// - PCM: the queue is dropped, as before (there is no stream structure to break).
+fn seek_flush_drain(rx: &mut mpsc::Receiver<Bytes>, passthrough: bool) -> u64 {
+    if passthrough {
+        return 0;
+    }
+    drain_all(rx)
+}
+
+/// 101-08 RR10-WR-A2-1: the `/stream` line of a seek flush (tools/uat/extract-run.pl prints it in
+/// its own section). On a GET-first sm247 run `dropped_chunks=0` tells "fixed path exercised"
+/// from "seek-first again".
+fn seek_flush_line(relay_gen: u64, flush_gen: u64, dropped: u64) -> String {
+    format!(
+        "[spoton/unified] /stream: seek flush relay_gen={} flush_gen={} dropped_chunks={}",
+        relay_gen, flush_gen, dropped
+    )
+}
+
+/// The level of the seek flush line: INFO when chunks were dropped (a PCM relay lost audio, like
+/// the other removers: overflow, skip filter, late hold, PCM drop), DEBUG when nothing was (OGG).
+/// The rig runs with diagnosticMode 1 (`spoton=debug`), so both reach its helper log.
+fn seek_flush_level(dropped: u64) -> log::Level {
+    if dropped > 0 {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    }
+}
+
 /// One complete OGG page found inside a chunk (no CRC check, like the sink).
 struct OggPageInfo {
     range: std::ops::Range<usize>,
@@ -1615,6 +1990,20 @@ struct OggPageInfo {
     serial: u32,
     /// Header type bit 0x02: the first page of a logical stream.
     bos: bool,
+    /// Header type bit 0x04: the last page of a logical stream.
+    eos: bool,
+}
+
+/// 101-08 A2-CR-01 (D-13): true for the seek pseudo-page of librespot's passthrough decoder:
+/// the page at `page` carries the end-of-stream bit and a later complete page of another serial
+/// follows in the same chunk (the decoder writes one EOS packet with the next page's granule,
+/// then the new serial's headers). Its audio is never charged nor refunded. A natural EOS page
+/// (alone in its chunk) is not one.
+fn ogg_is_seek_eos_page(chunk: &[u8], page: std::ops::Range<usize>, serial: u32) -> bool {
+    chunk.get(page.start + 5).is_some_and(|f| f & 0x04 != 0)
+        && chunk
+            .get(page.end..)
+            .is_some_and(|rest| ogg_pages(rest).iter().any(|p| p.serial != serial))
 }
 
 /// Walks the complete OGG pages of a chunk; stops at the first malformed or
@@ -1627,6 +2016,7 @@ fn ogg_pages(chunk: &[u8]) -> Vec<OggPageInfo> {
             break;
         }
         let bos = chunk[pos + 5] & 0x02 != 0;
+        let eos = chunk[pos + 5] & 0x04 != 0;
         let granule = i64::from_le_bytes(chunk[pos + 6..pos + 14].try_into().expect("8 bytes"));
         let serial = u32::from_le_bytes(chunk[pos + 14..pos + 18].try_into().expect("4 bytes"));
         let n_segments = chunk[pos + 26] as usize;
@@ -1641,7 +2031,7 @@ fn ogg_pages(chunk: &[u8]) -> Vec<OggPageInfo> {
         if end > chunk.len() {
             break;
         }
-        pages.push(OggPageInfo { range: pos..end, granule, serial, bos });
+        pages.push(OggPageInfo { range: pos..end, granule, serial, bos, eos });
         pos = end;
     }
     pages
@@ -2092,6 +2482,8 @@ struct SkipMarkState {
     gen: u64,
     at: Option<Instant>,
     s0: u32,
+    // 101-08 A2-CR-02: the landing counter as the /control handler read it before the dispatch.
+    landing: u64,
 }
 
 /// The skip mark: (generation, instant, serial before the skip). Armed by the `/control`
@@ -2099,19 +2491,16 @@ struct SkipMarkState {
 #[derive(Default)]
 struct SkipMark {
     state: std::sync::Mutex<SkipMarkState>,
+    // 101-08 A2-CR-02: titles landed on the player (every TrackChanged, same id too, and every
+    // Seeked); the PCM hold-back ends at the first landing after the mark's dispatch.
+    landing: AtomicU64,
+    // 101-08 RR8-WR-A2-1 (GH #236): the highest mark generation whose skip credit a relay
+    // armed (a relay start that read it, or the late arm in `SkipFilter::poll`). A later
+    // relay start that reads a generation at or below it is not the skip's own start.
+    claimed: AtomicU64,
 }
 
 impl SkipMark {
-    /// Arms the mark (generation + 1, `now`, the serial before the skip) and returns the new
-    /// generation. A second arm inside the TTL replaces the first and raises the generation.
-    fn arm(&self, serial_before: u32, now: Instant) -> u64 {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.gen += 1;
-        st.at = Some(now);
-        st.s0 = serial_before;
-        st.gen
-    }
-
     /// (generation, serial before the skip) while the mark is younger than `SKIP_ARM_TTL`.
     /// Never clears anything: a reader (an M15 takeover relay included) does not consume it.
     fn active(&self, now: Instant) -> Option<(u64, u32)> {
@@ -2121,12 +2510,74 @@ impl SkipMark {
             _ => None,
         }
     }
+
+    /// 101-08 RR8-WR-A2-1: a relay arms the skip credit of mark generation `gen` (0 claims
+    /// nothing). Returns the highest generation claimed before; generations only grow, so a
+    /// value at or above `gen` means an earlier relay already took this mark.
+    fn claim(&self, gen: u64) -> u64 {
+        self.claimed.fetch_max(gen, Ordering::AcqRel)
+    }
+
+    /// 101-08 A2-CR-02: a title landed (TrackChanged of any id, Seeked).
+    fn note_landing(&self) {
+        self.landing.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 101-08 A2-CR-02: the landing counter.
+    fn landing(&self) -> u64 {
+        self.landing.load(Ordering::Acquire)
+    }
+
+    /// 101-08 A2-CR-02: `arm` with the landing counter the /control handler read before the
+    /// dispatch, so a title that lands between the dispatch and the arm ends the hold-back.
+    fn arm_from(&self, serial_before: u32, now: Instant, landing_before: u64) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.gen += 1;
+        st.at = Some(now);
+        st.s0 = serial_before;
+        st.landing = landing_before;
+        st.gen
+    }
+
+    /// 101-07 D-12 (GH #236), 101-08 A2-CR-02: (generation, whether a title landed since the
+    /// dispatch) while the mark is younger than `SKIP_ARM_TTL`; the PCM sink's old-title
+    /// hold-back reads it (never clears).
+    fn hold_state(&self, now: Instant) -> Option<(u64, bool)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.at {
+            Some(at) if now.saturating_duration_since(at) < SKIP_ARM_TTL => {
+                Some((st.gen, self.landing.load(Ordering::Acquire) != st.landing))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// True when a `/control` outcome must arm the skip mark: next or prev dispatched to a live
 /// Spirc (204). Never seek, play, pause, volume, a 409 or a 503 (Pitfall 4, T-95-13).
 fn skip_arm_due(cmd: &str, status: u16) -> bool {
     matches!(cmd, "next" | "prev") && status == StatusCode::NO_CONTENT.as_u16()
+}
+
+/// 101-08 RR1-WR-A2-2 (A2-CR-02): the skip-mark wiring of a `/control` command. The landing
+/// counter is read BEFORE `dispatch` runs, and a next/prev the dispatch answers 204
+/// (`skip_arm_due`) arms the mark with that counter (`SkipMark::arm_from`), so a title that
+/// lands between the dispatch and the arm still ends the PCM hold-back. Returns the dispatch's
+/// status and value and the new mark generation (None when nothing was armed).
+fn dispatch_with_skip_mark<T>(
+    mark: &SkipMark,
+    cmd: &str,
+    serial_before: u32,
+    dispatch: impl FnOnce() -> (StatusCode, T),
+) -> (StatusCode, T, Option<u64>) {
+    let landing_before = mark.landing();
+    let (status, value) = dispatch();
+    let gen = if skip_arm_due(cmd, status.as_u16()) {
+        Some(mark.arm_from(serial_before, Instant::now(), landing_before))
+    } else {
+        None
+    };
+    (status, value, gen)
 }
 
 /// What a new `/stream` relay start does about the skip mark.
@@ -2201,6 +2652,20 @@ struct SkipFilter {
     relay_started: Option<Instant>,
     /// D-11: the sink's burst arm, for the retroactive skip credit.
     burst: Option<Arc<BurstArm>>,
+    /// 101-08 A2-CR-01 (D-13): (serial, granule) of the last audio page this relay forwarded
+    /// or dropped; None when unknown (new relay, after a drain or a header replay).
+    prev: Option<(u32, i64)>,
+    /// 101-08 RR1-WR-A2-1 (D-13): frames of the charged old-serial pages dropped in this arm
+    /// and not reported yet. Reported to the sink only when the new serial disarms the filter;
+    /// a TTL disarm discards it (the old serial flows again, a refund would un-pace it; RR2-IN-A2-3:
+    /// also when the new serial only arrives after the TTL, see `poll`). Both disarms leave it
+    /// 0, so a later loop arm starts from 0.
+    pending_refund: u64,
+    /// GH #236 (late skip): until when a relay that started without a mark holds the start
+    /// serial's live audio back (None = no hold, or it is over). See `next_live`.
+    hold_until: Option<Instant>,
+    /// The chunks held back, in order.
+    held: std::collections::VecDeque<Bytes>,
 }
 
 impl SkipFilter {
@@ -2212,6 +2677,9 @@ impl SkipFilter {
 
     /// The filter of a new relay, from the relay-start decision.
     fn at_start(mark: Arc<SkipMark>, start: &RelayStartSkip, relay_gen: u64, now: Instant) -> SkipFilter {
+        // 101-08 RR8-WR-A2-1: this start claims the mark it read; `claimed_before` tells the
+        // skip's own start (first under the mark) from a later one inside the same TTL.
+        let claimed_before = mark.claim(start.gen);
         SkipFilter {
             mark: Some(mark),
             drop_serial: start.drop_serial,
@@ -2224,7 +2692,75 @@ impl SkipFilter {
             relay_gen,
             relay_started: Some(now),
             burst: None,
+            prev: None,
+            pending_refund: 0,
+            // A start without a mark holds (a skip may still arrive). A start that armed the
+            // drop, or is the first under the mark it read (POST first, what follows is the
+            // skip's burst), has decided already. RR8-WR-A2-1: a later start under a mark an
+            // earlier relay claimed (skip, a second later a GET-first skip) holds too. A start
+            // without a mark has gen 0, and `claimed_before >= 0` always holds.
+            // 101-08 RR9-WR-A2-1 (accepted, pinned by
+            // `gh236_late_hold_post_first_skip_after_a_young_relay_is_held_once`): the claim
+            // cannot tell the skip's own relay from the previous one. A POST-first skip whose
+            // previous relay started at most `LATE_SKIP_WINDOW` earlier (that relay late-arms
+            // and claims the POST's mark in `poll`) and whose GET comes after the new title is
+            // on the sink is therefore held once, for at most `LATE_SKIP_WINDOW` (250 ms): its
+            // new serial's pages wait and are released in order at the window end, nothing is
+            // dropped and no wrong audio is served. Its skip credit is not lost: the start
+            // re-arms the credit the old relay left pending, the hold only delays the pages.
+            hold_until: (start.drop_serial.is_none() && claimed_before >= start.gen)
+                .then_some(now + LATE_SKIP_WINDOW),
+            held: std::collections::VecDeque::new(),
         }
+    }
+
+    /// GH #236 (late skip): the next live chunk of an OGG relay. In the GET-first order the
+    /// relay starts without the mark, and a page of the old serial that falls due before the
+    /// POST arrives used to be forwarded at once: the player played it as the first sound of
+    /// the new connection, and the late mark could not take it back. So a relay that started
+    /// without a mark holds chunks that are wholly pages of the serial it started on
+    /// (`start_serial`, the cursor's `last_serial`) back while a skip may still arrive, that
+    /// is for `LATE_SKIP_WINDOW` from its start (inclusive, as `late_skip_arms`). The hold
+    /// ends, for good, at the first of:
+    /// - the late mark armed the filter (`poll`): the held chunks go through `filter_chunk`
+    ///   like live ones and are dropped there (D-13 accounting unchanged);
+    /// - the sink granted this start the fresh-start credit: a session start or a resume, no
+    ///   skip to wait for and no latency to add;
+    /// - the window passed: the held chunks are forwarded, in order;
+    /// - a chunk that is not wholly of the start serial: forwarded behind the held ones.
+    ///
+    /// Mid-track the sink runs at 1x, so what is released at the window's end reaches the
+    /// player long before its start threshold fills.
+    fn next_live(&mut self, rx: &mut mpsc::Receiver<Bytes>, now: Instant, start_serial: u32) -> Option<Bytes> {
+        if let Some(until) = self.hold_until {
+            let mut tail = None;
+            let reason = if self.drop_serial.is_some() {
+                "skip"
+            } else if self.burst.as_ref().is_some_and(|b| b.fresh_credit_granted()) {
+                "fresh"
+            } else if now > until {
+                "window"
+            } else {
+                let chunk = rx.try_recv().ok()?;
+                let pages = ogg_pages(&chunk);
+                if !pages.is_empty() && pages.iter().all(|p| p.serial == start_serial) {
+                    self.held.push_back(chunk);
+                    return None;
+                }
+                tail = Some(chunk);
+                "serial"
+            };
+            self.hold_until = None;
+            if !self.held.is_empty() {
+                let after_ms = self
+                    .relay_started
+                    .map(|t| now.saturating_duration_since(t).as_millis())
+                    .unwrap_or(0);
+                log::info!("{}", late_hold_line(self.relay_gen, reason, self.held.len(), after_ms));
+            }
+            self.held.extend(tail);
+        }
+        self.held.pop_front().or_else(|| rx.try_recv().ok())
     }
 
     /// Polls the shared mark before a relay pass. Not armed: a mark generation newer than
@@ -2243,6 +2779,14 @@ impl SkipFilter {
         match (self.drop_serial, active) {
             (Some(expired), None) => {
                 self.drop_serial = None;
+                // 101-08 RR1-WR-A2-1, RR2-IN-A2-3: nothing goes back to the sink. Mostly the skip
+                // changed nothing (the old serial flows again, a refund would un-pace it). The
+                // arm is also reached when the new serial's first chunk comes after the TTL (a
+                // load that outlasts it); then the dropped span of a skip that did change the
+                // title is discarded too. Accepted: after a gap of SKIP_ARM_TTL the sink's lead
+                // (at most BURST_CREDIT_FRAMES, 2.232 s) has run out and the stall gives back more
+                // than the dropped page; each such press needs its own gap, so nothing adds up.
+                self.pending_refund = 0;
                 log::info!(
                     "{}",
                     skip_filter_disarmed_line(
@@ -2274,6 +2818,10 @@ impl SkipFilter {
                     if let (Some(started), Some(burst)) = (self.relay_started, self.burst.as_ref()) {
                         if late_skip_arms(started, now, new_serial_served) {
                             burst.arm_skip(gen, s0);
+                            // 101-08 RR8-WR-A2-1: this relay took the mark's credit.
+                            if let Some(m) = self.mark.as_ref() {
+                                m.claim(gen);
+                            }
                             log::info!(
                                 "{}",
                                 late_skip_armed_line(
@@ -2299,12 +2847,32 @@ impl SkipFilter {
     /// cut, and bytes that belong to no complete page are never forwarded while armed
     /// (T-95-14). A filter that is not armed returns the chunk byte-identical.
     fn filter_chunk(&mut self, chunk: Bytes, now: Instant) -> Option<Bytes> {
+        let pages = ogg_pages(&chunk);
         let s0 = match self.drop_serial {
             Some(s0) => s0,
-            None => return Some(chunk),
+            None => {
+                self.note_forwarded(&pages);
+                return Some(chunk);
+            }
         };
-        let pages = ogg_pages(&chunk);
-        match pages.iter().position(|p| p.serial != s0) {
+        let cut = pages.iter().position(|p| p.serial != s0);
+        let dropped = &pages[..cut.unwrap_or(pages.len())];
+        // 101-08 A2-CR-01 (D-13): the dropped charged audio of s0 (the seek pseudo-page is
+        // charged nowhere) goes back to the sink as an exact granule span. RR1-WR-A2-1: added
+        // up here and reported at the disarm below, never while the filter still drops (the
+        // sink would apply it to the next old-serial write, which is dropped again).
+        for p in dropped {
+            if p.granule <= 0 || (p.eos && ogg_is_seek_eos_page(&chunk, p.range.clone(), p.serial)) {
+                continue;
+            }
+            if let Some((ps, pg)) = self.prev {
+                if ps == p.serial && p.granule > pg {
+                    self.pending_refund = self.pending_refund.saturating_add((p.granule - pg) as u64);
+                }
+            }
+            self.prev = Some((p.serial, p.granule));
+        }
+        match cut {
             None => {
                 self.dropped += pages.len() as u64;
                 None
@@ -2312,6 +2880,13 @@ impl SkipFilter {
             Some(idx) => {
                 self.dropped += idx as u64;
                 self.drop_serial = None;
+                let refund = std::mem::take(&mut self.pending_refund);
+                if refund > 0 {
+                    if let Some(b) = self.burst.as_ref() {
+                        b.add_skip_refund(self.gen, refund);
+                    }
+                }
+                self.note_forwarded(&pages[idx..]);
                 log::info!(
                     "{}",
                     skip_filter_disarmed_line(
@@ -2326,6 +2901,13 @@ impl SkipFilter {
                 );
                 Some(chunk.slice(pages[idx].range.start..))
             }
+        }
+    }
+
+    /// 101-08 A2-CR-01 (D-13): the last forwarded audio page is the predecessor of a later drop.
+    fn note_forwarded(&mut self, pages: &[OggPageInfo]) {
+        if let Some(p) = pages.iter().rev().find(|p| p.granule > 0) {
+            self.prev = Some((p.serial, p.granule));
         }
     }
 }
@@ -2401,6 +2983,7 @@ fn relay_step_at(
                 });
                 if let Some(snapshot) = snapshot {
                     cursor.last_serial = expired;
+                    cursor.skip.prev = None;
                     return RelayStep::Replay(snapshot);
                 }
             }
@@ -2408,6 +2991,8 @@ fn relay_step_at(
     }
     if overflow.swap(false, Ordering::AcqRel) {
         let n = drain_all(rx);
+        // 101-08 A2-CR-01 (D-13): the drained pages break the chain of known predecessors.
+        cursor.skip.prev = None;
         // W-2: if the stream moved to a new logical stream (serial) while this
         // connection was not reading, its header pages were dropped or drained with
         // the backlog. Replay them before any live page of that serial; never when
@@ -2441,8 +3026,14 @@ fn relay_step_at(
         }
         return RelayStep::Idle;
     }
-    match rx.try_recv() {
-        Ok(chunk) => {
+    // GH #236 (late skip): an OGG relay takes its live chunks through the late-skip hold.
+    let next = if cursor.passthrough {
+        cursor.skip.next_live(rx, now, cursor.last_serial)
+    } else {
+        rx.try_recv().ok()
+    };
+    match next {
+        Some(chunk) => {
             if cursor.passthrough {
                 let chunk = match cursor.skip.filter_chunk(chunk, now) {
                     Some(c) => c,
@@ -2455,7 +3046,7 @@ fn relay_step_at(
             }
             RelayStep::Chunk(chunk)
         }
-        Err(_) => RelayStep::Idle,
+        None => RelayStep::Idle,
     }
 }
 
@@ -2470,6 +3061,8 @@ impl Sink for UnifiedHttpStreamSink {
         self.ogg_track_base_frames = 0;
         self.ogg_timeline_frames = 0;
         self.credit_frames = 0; // quick 261109-f4r (C): the credit is once per start()
+        self.refund_frames = 0; // 101-08 A2-CR-01: and a refund with it
+        let _ = self.burst.take_skip_refund();
         // Quick 261110-r38 (W1): a resume continues the same logical stream and the
         // decoder does not resend its headers, so a /stream connection opened after the
         // resume needs the pages already buffered: the buffer and its serial are kept.
@@ -2493,6 +3086,8 @@ impl Sink for UnifiedHttpStreamSink {
         self.ogg_track_base_frames = 0;
         self.ogg_timeline_frames = 0;
         self.credit_frames = 0;
+        self.refund_frames = 0;
+        let _ = self.burst.take_skip_refund();
         Ok(())
     }
 
@@ -2501,6 +3096,9 @@ impl Sink for UnifiedHttpStreamSink {
         if current_track_gen != self.last_track_gen {
             // D-11 (GH #237): mono_ms and the PCM bytes the relay sent for the old track
             // (0 in OGG mode, where the relay does not count).
+            // 101-07 D-12 (GH #236): the boundary ends a drop episode (its line comes first).
+            self.finish_pcm_drop();
+            let dropped = std::mem::take(&mut self.pcm_dropped_since_gen);
             log::info!(
                 "{}",
                 track_generation_line(
@@ -2508,6 +3106,7 @@ impl Sink for UnifiedHttpStreamSink {
                     current_track_gen,
                     diag_mono_ms(),
                     self.burst.take_relay_bytes(),
+                    dropped,
                 )
             );
             self.last_track_gen = current_track_gen;
@@ -2540,7 +3139,8 @@ impl Sink for UnifiedHttpStreamSink {
                 let frames_in_packet = (samples.len() / NUM_CHANNELS as usize) as u64;
                 self.frames_consumed = self.frames_consumed.saturating_add(frames_in_packet);
                 self.maybe_grant_credit(None, u128::from(self.frames_consumed));
-                let expected_ns: u128 = u128::from(self.frames_consumed.saturating_sub(self.credit_frames))
+                let lead = self.credit_frames.saturating_add(self.refund_frames);
+                let expected_ns: u128 = u128::from(self.frames_consumed.saturating_sub(lead))
                     * 1_000_000_000u128
                     / u128::from(SAMPLE_RATE);
                 let elapsed_ns: u128 = self.began_at.elapsed().as_nanos();
@@ -2551,8 +3151,16 @@ impl Sink for UnifiedHttpStreamSink {
                     std::thread::sleep(Duration::from_nanos(park_ns));
                 }
 
-                let chunk = Bytes::copy_from_slice(bytes);
-                self.push_live(chunk)?;
+                // 101-07 D-12 (GH #236): paced as before, but the old title's PCM after a
+                // skip is not handed to the relay.
+                if self.pcm_drop_due(Instant::now()) {
+                    let n = bytes.len() as u64;
+                    self.pcm_drop_episode_bytes = self.pcm_drop_episode_bytes.saturating_add(n);
+                    self.pcm_dropped_since_gen = self.pcm_dropped_since_gen.saturating_add(n);
+                } else {
+                    let chunk = Bytes::copy_from_slice(bytes);
+                    self.push_live(chunk)?;
+                }
                 if let Some(line) = self.reload_timing.finish(Instant::now()) {
                     log::debug!("{line}");
                 }
@@ -2658,7 +3266,9 @@ impl Sink for UnifiedHttpStreamSink {
                     }
 
                     // Granule tracking — build continuous timeline across tracks.
-                    if granule > 0 {
+                    // 101-08 A2-CR-01 (D-13): the seek pseudo-page is not charged; the new
+                    // serial's base stays the timeline before it.
+                    if granule > 0 && !ogg_is_seek_eos_page(&chunk, pos..pos + page_size, serial) {
                         if self.granule_offset < 0 {
                             self.granule_offset = granule;
                         }
@@ -2679,8 +3289,9 @@ impl Sink for UnifiedHttpStreamSink {
                 if let Some(timeline_frames) = last_timeline_frames {
                     self.ogg_timeline_frames = timeline_frames;
                     self.maybe_grant_credit(last_audio_serial, timeline_frames);
+                    let lead = self.credit_frames.saturating_add(self.refund_frames);
                     let expected_ns: u128 = timeline_frames
-                        .saturating_sub(u128::from(self.credit_frames))
+                        .saturating_sub(u128::from(lead))
                         * 1_000_000_000u128
                         / u128::from(SAMPLE_RATE);
                     let elapsed_ns: u128 = self.began_at.elapsed().as_nanos();
@@ -2913,9 +3524,31 @@ async fn unified_http_server(
                             // 96.4-09 IN-03: the arrival of the request, before the Spirc wait (GH #236 compares it with /control/next).
                             let diag_arrived_mono_ms = diag_mono_ms();
 
+                            // 101-05 D-10 (GH #247): a device known deselected with no pull-back
+                            // armed is not made active by waiting; answer at once so LMS goes to the
+                            // transfer without the 5 s. The arm is read, never taken here; an arm
+                            // older than TRANSFER_PLAY_WINDOW counts as none (101-08 A2-WR-01).
+                            let max_wait = stream_spirc_wait(
+                                transfer_state.device_deselected.load(Ordering::Acquire),
+                                transfer_state.play_arm_fresh(Instant::now()),
+                            );
+                            if max_wait == 0 && !spirc_active.load(Ordering::Acquire) {
+                                log::debug!("{}", deselected_refused_line(diag_arrived_mono_ms));
+                                let body = Full::new(Bytes::new())
+                                    .map_err(|e| match e {})
+                                    .boxed();
+                                let resp = Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .header("Retry-After", "2")
+                                    .header("Content-Length", "0")
+                                    .body(body)
+                                    .expect("static 503 device-deselected builder");
+                                return Ok(resp);
+                            }
+
                             // Wait up to 5s for Spirc to become active (Pitfall 2 / T-05-06).
                             let mut waited = 0u32;
-                            while !spirc_active.load(Ordering::Acquire) && waited < 50 {
+                            while !spirc_active.load(Ordering::Acquire) && waited < max_wait {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 waited += 1;
                             }
@@ -3215,7 +3848,7 @@ async fn unified_http_server(
                                         break;
                                     }
 
-                                    // Seek-flush drain: poll before each read.
+                                    // Seek flush: poll before each read (`seek_flush_drain`).
                                     let flush_pending = {
                                         let rx = flush_rx_clone.lock().unwrap_or_else(|e| e.into_inner());
                                         let changed = rx.has_changed().unwrap_or(false);
@@ -3230,11 +3863,14 @@ async fn unified_http_server(
                                             val
                                         };
                                         if new_gen > last_seen_gen {
-                                            let mut count: u64 = 0;
-                                            let mut rx = pcm_rx_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                            while rx.try_recv().is_ok() { count += 1; }
+                                            let dropped = {
+                                                let mut rx = pcm_rx_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                                seek_flush_drain(&mut rx, relay_cursor.passthrough)
+                                            };
                                             last_seen_gen = new_gen;
-                                            let _ = count;
+                                            // The old drain wrote no line (GH #247: nothing in the
+                                            // log said why queued pages were gone).
+                                            log::log!(seek_flush_level(dropped), "{}", seek_flush_line(my_relay_gen, new_gen, dropped));
                                         }
                                     }
 
@@ -3716,93 +4352,118 @@ async fn unified_http_server(
                                 .as_ref()
                                 .map(|s| s.load(Ordering::Acquire))
                                 .unwrap_or(0);
-
-                            let spirc_guard = match spirc_handle.lock() {
-                                Ok(g) => g,
-                                Err(_) => return Ok(Response::builder()
-                                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                                    .body(BoxBody::new(Full::new(Bytes::from("Spirc mutex poisoned")).map_err(|e| match e {})))
-                                    .unwrap()),
-                            };
-                            // GH #207: while recovering nothing is dispatched (the old Spirc is
-                            // being woken, the new one is not up): control_status answers 503.
-                            let recovering = recovery_shared.is_recovering();
-                            let result = if recovering {
-                                None
-                            } else if let Some(spirc) = spirc_guard.as_ref() {
-                                match cmd {
-                                    "pause" => spirc.pause().ok(),
-                                    "play" => spirc.play().ok(),
-                                    "next" => spirc.next().ok(),
-                                    "prev" => spirc.prev().ok(),
-                                    "volume" => {
-                                        // T-29-02 (mitigate): parse volume as u64, clamp 0..=100,
-                                        // convert to 0..=65535 range.
-                                        if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                                            if let Some(vol) = json_val.get("volume").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
-                                                let vol_clamped = vol.min(100) as u32;
-                                                let vol_u16 = (vol_clamped * 65535 / 100) as u16;
-                                                spirc.set_volume(vol_u16).ok()
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
+                            // 101-08 A2-CR-02, RR1-WR-A2-2: the landing counter is read before the dispatch and a
+                            // dispatched next/prev arms the mark with it (dispatch_with_skip_mark).
+                            let (status, outcome, armed_gen) = dispatch_with_skip_mark(
+                                &transfer_state.skip_mark,
+                                cmd,
+                                diag_sink_serial,
+                                || {
+                                    let spirc_guard = match spirc_handle.lock() {
+                                        Ok(g) => g,
+                                        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, None),
+                                    };
+                                    // GH #207: while recovering nothing is dispatched (the old Spirc is
+                                    // being woken, the new one is not up): control_status answers 503.
+                                    let recovering = recovery_shared.is_recovering();
+                                    // 101-08 A2-WR-03: held back while a pull-back is pending.
+                                    let held = hold_for_pull_back(
+                                        cmd,
+                                        spirc_active.load(Ordering::Acquire),
+                                        transfer_state.play_arm_fresh(Instant::now()),
+                                    );
+                                    if held && !recovering {
+                                        log::info!("[spoton/unified] /control/{cmd}: held back - pull-back pending, not dispatched");
                                     }
-                                    "seek" => {
-                                        // T-29-03 (mitigate): parse position_ms as u64, reject if >u32::MAX.
-                                        if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                                            if let Some(pos) = json_val.get("position_ms").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
-                                                if let Ok(pos_u32) = u32::try_from(pos) {
-                                                    spirc.set_position_ms(pos_u32).ok()
+                                    let result = if recovering || held {
+                                        None
+                                    } else if let Some(spirc) = spirc_guard.as_ref() {
+                                        match cmd {
+                                            "pause" => spirc.pause().ok(),
+                                            "play" => spirc.play().ok(),
+                                            "next" => spirc.next().ok(),
+                                            "prev" => spirc.prev().ok(),
+                                            "volume" => {
+                                                // T-29-02 (mitigate): parse volume as u64, clamp 0..=100,
+                                                // convert to 0..=65535 range.
+                                                if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                                                    if let Some(vol) = json_val.get("volume").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
+                                                        let vol_clamped = vol.min(100) as u32;
+                                                        let vol_u16 = (vol_clamped * 65535 / 100) as u16;
+                                                        spirc.set_volume(vol_u16).ok()
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 }
-                                            } else {
-                                                None
                                             }
-                                        } else {
-                                            None
+                                            "seek" => {
+                                                // T-29-03 (mitigate): parse position_ms as u64, reject if >u32::MAX.
+                                                if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                                                    if let Some(pos) = json_val.get("position_ms").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
+                                                        if let Ok(pos_u32) = u32::try_from(pos) {
+                                                            spirc.set_position_ms(pos_u32).ok()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
                                         }
-                                    }
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            drop(spirc_guard);
+                                    } else {
+                                        None
+                                    };
+                                    drop(spirc_guard);
 
-                            // GH #159: a transport command that Spirc drops because the
-                            // device is not the active Connect target must NOT look like
-                            // success to the Perl side. Note the fork's Spirc handle only
-                            // returns Err when the command CHANNEL is closed — the
-                            // "SpircCommand::X will be ignored while Not Active" drop
-                            // happens asynchronously inside the Spirc task AFTER a
-                            // successful send, so `result.is_some()` alone cannot detect
-                            // it. The spirc_active flag (cleared on SessionDisconnected,
-                            // which the fork emits from handle_disconnect() whenever the
-                            // device stops being the active target) is the authoritative
-                            // signal. The command is still dispatched above regardless:
-                            // Spirc safely ignores it while Not Active, and if the flag
-                            // is momentarily stale the dispatch keeps behavior identical
-                            // to before.
-                            let active = spirc_active.load(Ordering::Acquire);
-                            let status = control_status(recovering, active, result.is_some(), cmd);
-                            if let Some(line) = skip_received_line(
-                                cmd,
-                                diag_skip_mono_ms,
-                                diag_sink_serial,
-                                result.is_some(),
-                                status.as_u16(),
-                            ) {
-                                log::info!("{}", line);
-                            }
+                                    // GH #159: a transport command that Spirc drops because the
+                                    // device is not the active Connect target must NOT look like
+                                    // success to the Perl side. Note the fork's Spirc handle only
+                                    // returns Err when the command CHANNEL is closed — the
+                                    // "SpircCommand::X will be ignored while Not Active" drop
+                                    // happens asynchronously inside the Spirc task AFTER a
+                                    // successful send, so `result.is_some()` alone cannot detect
+                                    // it. The spirc_active flag (cleared on SessionDisconnected,
+                                    // which the fork emits from handle_disconnect() whenever the
+                                    // device stops being the active target) is the authoritative
+                                    // signal. Outside a pending pull-back the command is still
+                                    // dispatched above regardless: Spirc ignores it while Not
+                                    // Active, and if the flag is momentarily stale the dispatch
+                                    // keeps behavior identical to before. 101-08 A2-WR-03: since
+                                    // #1885 Spirc does NOT ignore it while its transfer POST is
+                                    // pending - it defers it to the pulled-back session - so in
+                                    // that window (inactive, fresh pull-back arm) the transport
+                                    // commands are held back above and answer the same status
+                                    // without the dispatch (hold_for_pull_back).
+                                    let active = !held && spirc_active.load(Ordering::Acquire);
+                                    let status = control_status(recovering, active, result.is_some() || held, cmd);
+                                    if let Some(line) = skip_received_line(
+                                        cmd,
+                                        diag_skip_mono_ms,
+                                        diag_sink_serial,
+                                        result.is_some(),
+                                        status.as_u16(),
+                                    ) {
+                                        log::info!("{}", line);
+                                    }
+                                    (status, Some((active, result.is_some())))
+                                },
+                            );
+                            let Some((active, dispatched)) = outcome else {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(BoxBody::new(Full::new(Bytes::from("Spirc mutex poisoned")).map_err(|e| match e {})))
+                                    .unwrap());
+                            };
                             // Phase 95 D-95-03 (CONN-03): a next/prev that reached a live Spirc
                             // (204) leaves the time-limited skip mark for the /stream relay. The
                             // serial is the one read BEFORE the dispatch, i.e. the pre-skip one.
-                            if skip_arm_due(cmd, status.as_u16()) {
-                                let gen = transfer_state.skip_mark.arm(diag_sink_serial, Instant::now());
+                            if let Some(gen) = armed_gen {
                                 log::info!("{}", skip_mark_armed_line(cmd, gen, diag_sink_serial));
                             }
                             if status == StatusCode::CONFLICT {
@@ -3810,7 +4471,7 @@ async fn unified_http_server(
                                     "[spoton/unified] /control/{cmd}: 409 — device is not \
                                      the active Connect target (GH #159, spirc_active={}, \
                                      dispatched={})",
-                                    active, result.is_some()
+                                    active, dispatched
                                 );
                             }
 
@@ -4059,6 +4720,8 @@ pub async fn run_unified(
         let ogg_complete_for_sink = Arc::clone(&ogg_headers_complete);
         let overflow_for_sink = Arc::clone(&connect_overflow);
         let burst_for_sink = Arc::clone(&connect_burst);
+        // 101-07 D-12 (GH #236): the sink reads the /control skip mark for the PCM hold-back.
+        let skip_mark_for_sink = Arc::clone(&transfer_state.skip_mark);
         let session_for_player = {
             let s = session_shared.lock().await;
             s.clone()
@@ -4080,6 +4743,7 @@ pub async fn run_unified(
                     ogg_complete_for_sink,
                     overflow_for_sink,
                     burst_for_sink,
+                    Arc::clone(&skip_mark_for_sink),
                     passthrough,
                 )
             },
@@ -4096,9 +4760,10 @@ pub async fn run_unified(
         lms_for_reconnect = Some(lms_reconnect);
 
         // Clone LMS for event dispatcher respawn on reconnect (R-WR-07).
-        // lms.clone() drops flush_tx (watch::Sender is not Clone), which is fine:
-        // seek-flush signals go through UnifiedHttpStreamSink's own flush_tx,
-        // and the Seeked event still sends "seek" via notify() (unaffected by flush_tx).
+        // lms.clone() drops flush_tx (watch::Sender is not Clone): a dispatcher respawned
+        // after a session reconnect sends no seek flush at all (101-08 RR10-IN-A2-2: only the
+        // first dispatcher's LMS carries flush_tx; the sink holds a clone but never sends).
+        // The Seeked event still sends "seek" via notify() (unaffected by flush_tx).
         let lms_for_dispatcher = lms.clone();
 
         // GH #128: clone for the /stream relay-start position resync. Shares
@@ -4176,7 +4841,7 @@ pub async fn run_unified(
                             continue;
                         }
                     };
-                    advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_lms);
+                    advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_lms, &transfer_lms.skip_mark);
 
                     // GH #207: is this event part of an AP-drop recovery?
                     let kind = event_kind(&event);
@@ -4211,6 +4876,10 @@ pub async fn run_unified(
                             rs_lms.active_snapshot.store(false, Ordering::SeqCst);
                         }
                     }
+
+                    // 101-05 D-10 (GH #247): a forwarded honest end marks the device known
+                    // deselected; an activation clears it. A held (suppressed) end does not count.
+                    transfer_lms.note_deselect(deselect_event(&event, suppressed));
 
                     // GH #207 / D-08: the session end and the pause it causes stay away
                     // from LMS while the helper rebuilds the session.
@@ -4294,10 +4963,11 @@ pub async fn run_unified(
             let mode_state_w = Arc::clone(&mode_state);
             let browse_cancel_w = Arc::clone(&browse_cancel);
             let track_gen_w = Arc::clone(&connect_track_gen);
+            let skip_mark_w = Arc::clone(&transfer_state.skip_mark);
             event_dispatcher_handle = Some(tokio::spawn(async move {
                 let mut current_sink_track: Option<String> = None;
                 while let Some(event) = event_chan.recv().await {
-                    advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_w);
+                    advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_w, &skip_mark_w);
 
                     // GH #159: mirror the LMS-configured dispatcher — clear
                     // spirc_active when the device stops being the active
@@ -4722,7 +5392,7 @@ pub async fn run_unified(
                                                         continue;
                                                     }
                                                 };
-                                                advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_d);
+                                                advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_d, &transfer_d.skip_mark);
 
                                                 let kind = event_kind(&event);
                                                 let session_invalid = !replayed
@@ -4747,6 +5417,8 @@ pub async fn run_unified(
                                                         rs_d.active_snapshot.store(false, Ordering::SeqCst);
                                                     }
                                                 }
+                                                // 101-05 D-10: same deselected flag as the initial dispatcher.
+                                                transfer_d.note_deselect(deselect_event(&event, suppressed));
                                                 // GH #207 / D-08: hold the session end during a recovery.
                                                 if suppressed {
                                                     rs_d.hold(&event);
@@ -4812,10 +5484,11 @@ pub async fn run_unified(
                                         let mode_state_d = Arc::clone(&mode_state);
                                         let browse_cancel_d = Arc::clone(&browse_cancel);
                                         let track_gen_d = Arc::clone(&connect_track_gen);
+                                        let skip_mark_d = Arc::clone(&transfer_state.skip_mark);
                                         event_dispatcher_handle = Some(tokio::spawn(async move {
                                             let mut current_sink_track: Option<String> = None;
                                             while let Some(event) = event_chan.recv().await {
-                                                advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_d);
+                                                advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_d, &skip_mark_d);
 
                                                 // GH #159: device no longer the active Connect target.
                                                 if matches!(event, PlayerEvent::SessionDisconnected { .. }) {
@@ -5194,6 +5867,18 @@ fn health_json(
         "audio_key_denials": audio_key_denials,
     })
     .to_string()
+}
+
+// 101-08 RR1-IN-A2-6: `SkipMark::arm` is used by tests only (the /control handler arms through
+// `arm_from` in dispatch_with_skip_mark), so it lives here, after the production part that the
+// source-text wiring tests read (everything before the first cfg(test) attribute).
+#[cfg(test)]
+impl SkipMark {
+    /// Arms the mark (generation + 1, `now`, the serial before the skip) and returns the new
+    /// generation. A second arm inside the TTL replaces the first and raises the generation.
+    fn arm(&self, serial_before: u32, now: Instant) -> u64 {
+        self.arm_from(serial_before, now, self.landing())
+    }
 }
 
 #[cfg(test)]
@@ -5702,6 +6387,13 @@ mod sink_test_support {
         p
     }
 
+    /// `ogg_page` with the header type byte set to `flags` (0x04 = end of stream).
+    pub fn ogg_page_flagged(granule: i64, serial: u32, body_len: usize, flags: u8) -> Vec<u8> {
+        let mut p = ogg_page(granule, serial, body_len);
+        p[5] = flags;
+        p
+    }
+
     pub struct Rig {
         pub sink: UnifiedHttpStreamSink,
         pub rx: mpsc::Receiver<Bytes>,
@@ -5710,6 +6402,8 @@ mod sink_test_support {
         pub header_serial: Arc<AtomicU32>,
         pub headers_complete: Arc<AtomicBool>,
         pub burst: Arc<BurstArm>,
+        pub track_gen: Arc<AtomicU64>,
+        pub skip_mark: Arc<SkipMark>,
     }
 
     pub fn rig(capacity: usize, latency_ms: u64, passthrough: bool) -> Rig {
@@ -5720,21 +6414,24 @@ mod sink_test_support {
         let header_serial = Arc::new(AtomicU32::new(0));
         let headers_complete = Arc::new(AtomicBool::new(false));
         let burst = Arc::new(BurstArm::new());
+        let track_gen = Arc::new(AtomicU64::new(0));
+        let skip_mark = Arc::new(SkipMark::default());
         let sink = UnifiedHttpStreamSink::new(
             None,
             AudioFormat::S16,
             pcm_tx,
             flush_tx,
-            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&track_gen),
             latency_ms,
             Arc::clone(&header_buf),
             Arc::clone(&header_serial),
             Arc::clone(&headers_complete),
             Arc::clone(&overflow),
             Arc::clone(&burst),
+            Arc::clone(&skip_mark),
             passthrough,
         );
-        Rig { sink, rx, overflow, header_buf, header_serial, headers_complete, burst }
+        Rig { sink, rx, overflow, header_buf, header_serial, headers_complete, burst, track_gen, skip_mark }
     }
 
     pub fn write_raw(sink: &mut UnifiedHttpStreamSink, page: Vec<u8>) {
@@ -6383,6 +7080,830 @@ mod sink_burst_credit_tests {
             "[spoton/unified] /stream: relay start resync cancelled (late skip) relay_gen=7 gen=3"
         );
     }
+
+    // ---- GH #236, rig 101-09 run 2 (late 160 ms): the old page that falls due before the mark ----
+    //
+    // In the GET-first order the relay has no mark yet. An old-serial page the sink pushes
+    // between the GET and the POST was forwarded at once (k=2 of the run: the page 83 ms after
+    // the GET, the skip 138 ms after it) and the player played it as the first sound of the new
+    // connection (OLD_AFTER_STOP). A relay that starts without a mark holds the start serial's
+    // live audio back for LATE_SKIP_WINDOW, unless the sink granted the start its fresh credit.
+
+    /// The cursor of a GET-first relay start as the /stream handler builds it: the start
+    /// serial's headers were replayed (`last_serial`), no mark, the sink's arm.
+    fn late_cursor(mark: &Arc<SkipMark>, burst: &Arc<BurstArm>, t0: Instant) -> RelayCursor {
+        RelayCursor { last_serial: SERIAL, ..d13_cursor(mark, burst, t0) }
+    }
+
+    fn first_granule(step: &RelayStep) -> Option<(u32, i64)> {
+        match step {
+            RelayStep::Chunk(b) => ogg_pages(b).first().map(|p| (p.serial, p.granule)),
+            _ => None,
+        }
+    }
+
+    /// RED before the fix: the real order of the failing skip through the real sink and relay.
+    /// The old page that falls due before the mark must not be served; the late mark drops it,
+    /// the new serial keeps its credit and the D-13 report is the one of the live path.
+    #[test]
+    fn gh236_late_skip_old_page_before_the_mark_is_not_served() {
+        let mut r = mid_track_rig();
+        while r.rx.try_recv().is_ok() {} // served by the relay before this one
+        let mark = Arc::new(SkipMark::default());
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        relay_start_arm(&r.burst, None, true); // GET first: plain arm
+        let mut cur = late_cursor(&mark, &r.burst, t0);
+        drive(&mut r, 13..=13); // the old serial's next page falls due inside the window
+        let at_page = t0 + Duration::from_millis(83);
+        assert!(
+            matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at_page), RelayStep::Idle),
+            "an old-serial page 83 ms after a GET-first relay start was served before the skip could arrive"
+        );
+        let at = t0 + Duration::from_millis(138);
+        let gen = mark.arm(SERIAL, at); // the POST
+        assert!(matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Idle));
+        assert_eq!(cur.skip.drop_serial, Some(SERIAL), "the late mark arms the filter");
+        assert_eq!(cur.skip.dropped, 1, "the held page goes through the filter's drop");
+        drive(&mut r, 14..=14); // the in-flight page
+        assert!(matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Idle));
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        drive_serial(&mut r, S1, 1..=12);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(300), "the late skip lost its credit: {took:?}");
+        let (mut old, mut new) = (0, 0);
+        while let RelayStep::Chunk(b) = relay_step_at(&mut r.rx, &overflow, &mut cur, at) {
+            for p in ogg_pages(&b) {
+                if p.serial == SERIAL { old += 1 } else { new += 1 }
+            }
+        }
+        assert_eq!((old, new), (0, 13), "only the new serial reaches the player");
+        assert_eq!(
+            r.burst.take_skip_refund(),
+            Some((gen, STEP as u64)),
+            "the held page is the predecessor of the in-flight page, as on the live path"
+        );
+    }
+
+    /// RED before the fix: without a skip nothing is lost. The pages are still held at the
+    /// window (inclusive, as `late_skip_arms`) and forwarded in order one millisecond after it.
+    #[test]
+    fn gh236_late_hold_releases_in_order_after_the_window() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        relay_start_arm(&burst, None, true);
+        let mut cur = late_cursor(&mark, &burst, t0);
+        tx.try_send(Bytes::from(ogg_page(13 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(
+            relay_step_at(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(83)),
+            RelayStep::Idle
+        ));
+        tx.try_send(Bytes::from(ogg_page(14 * STEP, SERIAL, 30))).unwrap();
+        assert!(
+            matches!(relay_step_at(&mut rx, &overflow, &mut cur, t0 + LATE_SKIP_WINDOW), RelayStep::Idle),
+            "still held at the window itself"
+        );
+        let after = t0 + LATE_SKIP_WINDOW + Duration::from_millis(1);
+        let a = relay_step_at(&mut rx, &overflow, &mut cur, after);
+        let b = relay_step_at(&mut rx, &overflow, &mut cur, after);
+        assert_eq!(first_granule(&a), Some((SERIAL, 13 * STEP)), "first held page first");
+        assert_eq!(first_granule(&b), Some((SERIAL, 14 * STEP)), "then the second");
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, after), RelayStep::Idle));
+        assert_eq!(cur.skip.dropped, 0, "nothing was dropped");
+        // the hold is over for this relay: a later page of the same serial passes at once
+        tx.try_send(Bytes::from(ogg_page(15 * STEP, SERIAL, 30))).unwrap();
+        let c = relay_step_at(&mut rx, &overflow, &mut cur, after);
+        assert_eq!(first_granule(&c), Some((SERIAL, 15 * STEP)));
+    }
+
+    /// Guard (green before and after): a session start or a resume is not held. The first
+    /// write after the arm gets the fresh credit, and that page goes out at once.
+    #[test]
+    fn gh236_late_hold_not_on_a_fresh_start() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30)); // headers
+        drive(&mut r, 1..=1);
+        while r.rx.try_recv().is_ok() {} // header replay and kept backlog of the start
+        let mark = Arc::new(SkipMark::default());
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        relay_start_arm(&r.burst, None, true);
+        let mut cur = late_cursor(&mark, &r.burst, t0);
+        drive(&mut r, 2..=2);
+        let s = relay_step_at(&mut r.rx, &overflow, &mut cur, t0 + Duration::from_millis(10));
+        assert_eq!(
+            first_granule(&s),
+            Some((SERIAL, 2 * STEP)),
+            "the first page of a fresh start was held back (start latency)"
+        );
+    }
+
+    /// RED before the fix: a page that was in flight when the relay started (pushed before
+    /// the sink saw the arm) waits only until the sink answers the arm with the fresh credit,
+    /// not for the window; the order is kept.
+    #[test]
+    fn gh236_late_hold_ends_when_the_fresh_credit_is_granted() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        drive(&mut r, 1..=1);
+        while r.rx.try_recv().is_ok() {}
+        drive(&mut r, 2..=2); // in flight: in the channel, the arm below not seen by the sink
+        let mark = Arc::new(SkipMark::default());
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        relay_start_arm(&r.burst, None, true);
+        let mut cur = late_cursor(&mark, &r.burst, t0);
+        let at = t0 + Duration::from_millis(5);
+        assert!(
+            matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Idle),
+            "the sink has not answered the arm yet: a skip may still arrive"
+        );
+        drive(&mut r, 3..=3); // takes the arm: fresh credit
+        let a = relay_step_at(&mut r.rx, &overflow, &mut cur, at);
+        let b = relay_step_at(&mut r.rx, &overflow, &mut cur, at);
+        assert_eq!(first_granule(&a), Some((SERIAL, 2 * STEP)), "released at the grant, inside the window");
+        assert_eq!(first_granule(&b), Some((SERIAL, 3 * STEP)));
+    }
+
+    /// RED before the fix: the first chunk of another serial ends the hold; what was held goes
+    /// out before it, in order, and the hold does not come back.
+    #[test]
+    fn gh236_late_hold_ends_at_another_serial_in_order() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        relay_start_arm(&burst, None, true);
+        let mut cur = late_cursor(&mark, &burst, t0);
+        tx.try_send(Bytes::from(ogg_page(13 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(
+            relay_step_at(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(20)),
+            RelayStep::Idle
+        ));
+        tx.try_send(Bytes::from(ogg_page(0, S1, 30))).unwrap();
+        let at = t0 + Duration::from_millis(40);
+        let a = relay_step_at(&mut rx, &overflow, &mut cur, at);
+        let b = relay_step_at(&mut rx, &overflow, &mut cur, at);
+        assert_eq!(first_granule(&a), Some((SERIAL, 13 * STEP)));
+        assert_eq!(first_granule(&b), Some((S1, 0)));
+        assert_eq!(cur.last_serial, S1);
+        tx.try_send(Bytes::from(ogg_page(STEP, S1, 30))).unwrap();
+        let c = relay_step_at(&mut rx, &overflow, &mut cur, at);
+        assert_eq!(first_granule(&c), Some((S1, STEP)), "no hold for the serial that ended it");
+    }
+
+    /// Guard (green before and after): only chunks that are wholly pages of the start serial
+    /// are held. A chunk that spans the old serial and the next one, and bytes without a
+    /// complete page, pass byte-identical at once.
+    #[test]
+    fn gh236_late_hold_only_for_chunks_wholly_of_the_start_serial() {
+        let mut mixed = ogg_page(13 * STEP, SERIAL, 30);
+        mixed.extend(ogg_page(0, S1, 30));
+        for chunk in [mixed, b"no complete ogg page".to_vec()] {
+            let mark = Arc::new(SkipMark::default());
+            let burst = Arc::new(BurstArm::new());
+            let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+            let overflow = AtomicBool::new(false);
+            let t0 = Instant::now();
+            relay_start_arm(&burst, None, true);
+            let mut cur = late_cursor(&mark, &burst, t0);
+            tx.try_send(Bytes::from(chunk.clone())).unwrap();
+            match relay_step_at(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(20)) {
+                RelayStep::Chunk(b) => assert_eq!(&b[..], &chunk[..]),
+                _ => panic!("a chunk that is not wholly of the start serial was held"),
+            }
+        }
+    }
+
+    /// Guard (green before and after): a start that read the mark (POST first, the sink
+    /// already on the new serial) holds nothing: that audio is the skip's burst.
+    /// 101-08 RR8-WR-A2-1: also when the mark of an earlier skip inside the TTL was claimed
+    /// already (skip 1 POST first, skip 2 POST first 1.5 s later): the start is the first one
+    /// under skip 2's mark, its new serial is not held and keeps the skip credit.
+    #[test]
+    fn gh236_late_hold_not_for_a_start_inside_the_mark() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let gen = mark.arm(SERIAL, t0);
+        let start = relay_start_skip(mark.active(t0), S1);
+        assert_eq!(start, RelayStartSkip { drop_serial: None, gen, resync: false });
+        relay_start_arm(&burst, mark.active(t0), true);
+        let mut cur = RelayCursor {
+            passthrough: true,
+            last_serial: S1,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(&mark), &start, 1, t0).with_burst(Arc::clone(&burst)),
+        };
+        tx.try_send(Bytes::from(ogg_page(STEP, S1, 30))).unwrap();
+        let s = relay_step_at(&mut rx, &overflow, &mut cur, t0 + Duration::from_millis(10));
+        assert_eq!(first_granule(&s), Some((S1, STEP)), "the new serial of a skip-driven start was held back");
+
+        // RR8-WR-A2-1: the second of two POST-first skips inside one TTL.
+        let mut r = mid_track_rig();
+        while r.rx.try_recv().is_ok() {}
+        let mark = Arc::new(SkipMark::default());
+        let t1 = Instant::now();
+        let g1 = skip1_post_first(&mut r, &mark, &overflow, t1);
+        let t2 = t1 + Duration::from_millis(1500);
+        let g2 = mark.arm(S1, t2); // POST 2 first
+        assert!(g2 > g1);
+        write_raw(&mut r.sink, ogg_page(0, S2, 30)); // the sink is on S2 before the GET
+        while r.rx.try_recv().is_ok() {} // the header snapshot of the start
+        let start = relay_start_skip(mark.active(t2), S2);
+        assert_eq!(start, RelayStartSkip { drop_serial: None, gen: g2, resync: false });
+        relay_start_arm(&r.burst, mark.active(t2), true);
+        let mut cur = RelayCursor {
+            passthrough: true,
+            last_serial: S2,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(&mark), &start, 3, t2).with_burst(Arc::clone(&r.burst)),
+        };
+        let t = Instant::now();
+        drive_serial(&mut r, S2, 1..=12);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(300), "skip 2 (POST first) lost its credit: {took:?}");
+        let s = relay_step_at(&mut r.rx, &overflow, &mut cur, t2 + Duration::from_millis(10));
+        assert_eq!(
+            first_granule(&s),
+            Some((S2, STEP)),
+            "the new serial of the second POST-first skip inside the TTL was held back"
+        );
+    }
+
+    /// Skip 1 of the two-skip cells, POST first (SERIAL -> S1): the mark is armed before the
+    /// GET, the relay start reads it while the sink is still on SERIAL and arms the drop; the
+    /// sink writes the in-flight page, then S1 with the skip credit. Leaves the sink on S1.
+    fn skip1_post_first(r: &mut Rig, mark: &Arc<SkipMark>, overflow: &AtomicBool, t1: Instant) -> u64 {
+        let g1 = mark.arm(SERIAL, t1);
+        let start = relay_start_skip(mark.active(t1), SERIAL);
+        assert_eq!(start, RelayStartSkip { drop_serial: Some(SERIAL), gen: g1, resync: false });
+        relay_start_arm(&r.burst, mark.active(t1), true);
+        let mut r1 = RelayCursor {
+            passthrough: true,
+            last_serial: 0,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(mark), &start, 1, t1).with_burst(Arc::clone(&r.burst)),
+        };
+        drive(r, 13..=13); // the in-flight page
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        drive_serial(r, S1, 1..=12);
+        let at = t1 + Duration::from_millis(10);
+        let mut s1_pages = 0;
+        for _ in 0..32 {
+            if let RelayStep::Chunk(b) = relay_step_at(&mut r.rx, overflow, &mut r1, at) {
+                s1_pages += ogg_pages(&b).iter().filter(|p| p.serial == S1).count();
+            }
+        }
+        assert_eq!(s1_pages, 13, "skip 1: the relay serves S1 (headers + 12 pages)");
+        g1
+    }
+
+    /// Skip 1 of the two-skip cells, GET first (SERIAL -> S1): the relay starts without a mark
+    /// and holds the old page, the late mark arms the filter and the skip credit (`poll`).
+    fn skip1_get_first(r: &mut Rig, mark: &Arc<SkipMark>, overflow: &AtomicBool, t1: Instant) -> u64 {
+        relay_start_arm(&r.burst, None, true);
+        let mut r1 = late_cursor(mark, &r.burst, t1);
+        drive(r, 13..=13);
+        assert!(matches!(
+            relay_step_at(&mut r.rx, overflow, &mut r1, t1 + Duration::from_millis(83)),
+            RelayStep::Idle
+        ));
+        let at = t1 + Duration::from_millis(138);
+        let g1 = mark.arm(SERIAL, at);
+        assert!(matches!(relay_step_at(&mut r.rx, overflow, &mut r1, at), RelayStep::Idle));
+        assert_eq!(r1.skip.drop_serial, Some(SERIAL), "skip 1: the late mark arms the filter");
+        drive(r, 14..=14);
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        drive_serial(r, S1, 1..=12);
+        let mut s1_pages = 0;
+        for _ in 0..32 {
+            if let RelayStep::Chunk(b) = relay_step_at(&mut r.rx, overflow, &mut r1, at) {
+                s1_pages += ogg_pages(&b).iter().filter(|p| p.serial == S1).count();
+            }
+        }
+        assert_eq!(s1_pages, 13, "skip 1: the relay serves S1 (headers + 12 pages)");
+        g1
+    }
+
+    /// Skip 2 of the two-skip cells, GET first, 1.5 s after skip 1 (inside its mark's TTL):
+    /// the relay start reads skip 1's mark (g1, SERIAL) against the S1 snapshot, so no drop.
+    /// The S1 page that falls due before POST 2 must not be served; POST 2 (S1 -> S2) drops it,
+    /// and S2 keeps skip 2's credit.
+    fn skip2_get_first_inside_the_ttl(r: &mut Rig, mark: &Arc<SkipMark>, overflow: &AtomicBool, g1: u64, t2: Instant) {
+        let start = relay_start_skip(mark.active(t2), S1);
+        assert_eq!(start, RelayStartSkip { drop_serial: None, gen: g1, resync: false });
+        relay_start_arm(&r.burst, mark.active(t2), true);
+        let mut cur = RelayCursor {
+            passthrough: true,
+            last_serial: S1,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(mark), &start, 2, t2).with_burst(Arc::clone(&r.burst)),
+        };
+        drive_serial(r, S1, 13..=13); // S1's next page falls due inside the window
+        assert!(
+            matches!(relay_step_at(&mut r.rx, overflow, &mut cur, t2 + Duration::from_millis(83)), RelayStep::Idle),
+            "an S1 page 83 ms after a GET-first start inside skip 1's mark was served before skip 2 could arrive"
+        );
+        let at = t2 + Duration::from_millis(138);
+        let g2 = mark.arm(S1, at); // POST 2
+        assert!(matches!(relay_step_at(&mut r.rx, overflow, &mut cur, at), RelayStep::Idle));
+        assert_eq!(cur.skip.drop_serial, Some(S1), "skip 2's late mark arms the filter");
+        assert_eq!(cur.skip.dropped, 1, "the held S1 page goes through the filter's drop");
+        drive_serial(r, S1, 14..=14); // the in-flight page
+        assert!(matches!(relay_step_at(&mut r.rx, overflow, &mut cur, at), RelayStep::Idle));
+        let t = Instant::now();
+        write_raw(&mut r.sink, ogg_page(0, S2, 30));
+        drive_serial(r, S2, 1..=12);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(300), "skip 2 lost its credit: {took:?}");
+        let (mut old, mut new) = (0, 0);
+        while let RelayStep::Chunk(b) = relay_step_at(&mut r.rx, overflow, &mut cur, at) {
+            for p in ogg_pages(&b) {
+                if p.serial == S2 { new += 1 } else { old += 1 }
+            }
+        }
+        assert_eq!((old, new), (0, 13), "only S2 reaches the player after skip 2");
+        assert!(g2 > g1);
+    }
+
+    /// 101-08 RR8-WR-A2-1, RED before the fix: skip 1 POST first, skip 2 GET first 1.5 s later.
+    /// Skip 2's start reads skip 1's mark, which skip 1's own start had already claimed; it
+    /// is a later start under a handled mark and must hold like a start without a mark.
+    #[test]
+    fn gh236_late_hold_second_skip_after_a_post_first_skip() {
+        let mut r = mid_track_rig();
+        while r.rx.try_recv().is_ok() {}
+        let mark = Arc::new(SkipMark::default());
+        let overflow = AtomicBool::new(false);
+        let t1 = Instant::now();
+        let g1 = skip1_post_first(&mut r, &mark, &overflow, t1);
+        skip2_get_first_inside_the_ttl(&mut r, &mark, &overflow, g1, t1 + Duration::from_millis(1500));
+    }
+
+    /// 101-08 RR8-WR-A2-1, RED before the fix: skip 1 GET first (its late mark claimed by the
+    /// relay's `poll`), skip 2 GET first 1.5 s later: held as well.
+    #[test]
+    fn gh236_late_hold_second_skip_after_a_get_first_skip() {
+        let mut r = mid_track_rig();
+        while r.rx.try_recv().is_ok() {}
+        let mark = Arc::new(SkipMark::default());
+        let overflow = AtomicBool::new(false);
+        let t1 = Instant::now();
+        let g1 = skip1_get_first(&mut r, &mark, &overflow, t1);
+        skip2_get_first_inside_the_ttl(&mut r, &mark, &overflow, g1, t1 + Duration::from_millis(1500));
+    }
+
+    /// The POST-first cells of 101-08 RR9 (SERIAL -> S1): an old relay R1 started on SERIAL
+    /// `age` before the POST (a restart, or the GET of an earlier skip) and polls the POST's
+    /// mark before the skip's own GET; the new title is on the sink before that GET, so the
+    /// skip's start reads (g, SERIAL) against the S1 snapshot. Returns the skip's cursor, its
+    /// start time, and the sink with S1's 12 credit pages written.
+    fn post_first_skip_after_a_relay_of_age(age: Duration) -> (Rig, AtomicBool, RelayCursor, Instant) {
+        let mut r = mid_track_rig();
+        while r.rx.try_recv().is_ok() {}
+        let mark = Arc::new(SkipMark::default());
+        let overflow = AtomicBool::new(false);
+        let t_r1 = Instant::now();
+        relay_start_arm(&r.burst, None, true); // R1's GET: plain arm
+        let mut r1 = late_cursor(&mark, &r.burst, t_r1);
+        let t_post = t_r1 + age;
+        let g = mark.arm(SERIAL, t_post); // the POST
+        assert!(matches!(relay_step_at(&mut r.rx, &overflow, &mut r1, t_post), RelayStep::Idle));
+        assert_eq!(r1.skip.drop_serial, Some(SERIAL), "R1 arms the drop for the POST's mark");
+        write_raw(&mut r.sink, ogg_page(0, S1, 30)); // the new title is on the sink before the GET
+        while r.rx.try_recv().is_ok() {} // the header snapshot of the start
+        let t2 = t_post + Duration::from_millis(40);
+        let start = relay_start_skip(mark.active(t2), S1);
+        assert_eq!(start, RelayStartSkip { drop_serial: None, gen: g, resync: false });
+        relay_start_arm(&r.burst, mark.active(t2), true);
+        let cur = RelayCursor {
+            passthrough: true,
+            last_serial: S1,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(&mark), &start, 2, t2).with_burst(Arc::clone(&r.burst)),
+        };
+        let t = Instant::now();
+        drive_serial(&mut r, S1, 1..=12);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(300), "the POST-first skip lost its credit: {took:?}");
+        (r, overflow, cur, t2)
+    }
+
+    /// 101-08 RR9-WR-A2-1, accepted behaviour (pinned, not a defect fix): the previous relay
+    /// started 150 ms before the POST, so its `poll` late-arms and claims the POST's mark, and
+    /// the skip's own start reads a claimed mark: it is held once, for at most
+    /// `LATE_SKIP_WINDOW`. Nothing of S1 is served up to the window, all 12 pages are released
+    /// in order one millisecond after it, nothing is dropped (no wrong audio).
+    #[test]
+    fn gh236_late_hold_post_first_skip_after_a_young_relay_is_held_once() {
+        let (mut r, overflow, mut cur, t2) = post_first_skip_after_a_relay_of_age(Duration::from_millis(150));
+        assert!(cur.skip.hold_until.is_some(), "the start under the mark R1 claimed holds");
+        for at in [t2 + Duration::from_millis(10), t2 + LATE_SKIP_WINDOW] {
+            for _ in 0..32 {
+                assert!(
+                    matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Idle),
+                    "an S1 page was served inside the hold"
+                );
+            }
+        }
+        let after = t2 + LATE_SKIP_WINDOW + Duration::from_millis(1);
+        let mut served = Vec::new();
+        while let RelayStep::Chunk(b) = relay_step_at(&mut r.rx, &overflow, &mut cur, after) {
+            served.extend(ogg_pages(&b).iter().map(|p| (p.serial, p.granule)));
+        }
+        let want: Vec<(u32, i64)> = (1..=12).map(|k| (S1, STEP * k)).collect();
+        assert_eq!(served, want, "the held S1 pages are released in order at the window end");
+        assert_eq!(cur.skip.dropped, 0, "nothing was dropped");
+    }
+
+    /// 101-08 RR9-IN-A2-2: the loop arm outside the window does not claim. The previous relay
+    /// started 1 s before the POST, so its `poll` loop-arms without the credit and without a
+    /// claim; the skip's own start is the first under the mark and its new serial is served at
+    /// once (+10 ms), not held. RED under LH-CLAIMLOOP (claim at every loop arm).
+    #[test]
+    fn gh236_late_hold_post_first_skip_after_an_old_relay_not_held() {
+        let (mut r, overflow, mut cur, t2) = post_first_skip_after_a_relay_of_age(Duration::from_millis(1000));
+        let s = relay_step_at(&mut r.rx, &overflow, &mut cur, t2 + Duration::from_millis(10));
+        assert_eq!(
+            first_granule(&s),
+            Some((S1, STEP)),
+            "the new serial of a POST-first skip after a relay older than the window was held back"
+        );
+        assert!(cur.skip.hold_until.is_none(), "no hold for the first start under the mark");
+    }
+
+    #[test]
+    fn gh236_late_hold_line_form() {
+        assert_eq!(
+            late_hold_line(7, "skip", 1, 138),
+            "[spoton/unified] /stream: late skip hold ended relay_gen=7 reason=skip held_chunks=1 after_ms=138"
+        );
+    }
+
+    // ---- 101-08 A2-CR-01 (D-13): Previous while PLAYING on OGG passthrough ----
+    //
+    // A Previous at 3 s or later is a seek to 0 on the same decoder: no sink stop/start, no
+    // new GET. The in-flight page of the old serial is charged on the timeline and dropped by
+    // the relay's old-serial filter; the decoder's seek writes one EOS-flagged pseudo-page
+    // carrying the next page's granule, followed in the same chunk by the new serial's headers.
+    // Both used to be charged and never delivered (about two page times of lead per press).
+
+    const D13_S: u32 = 0x6000;
+
+    fn d13_cursor(mark: &Arc<SkipMark>, burst: &Arc<BurstArm>, t0: Instant) -> RelayCursor {
+        let start = relay_start_skip(None, SERIAL);
+        RelayCursor {
+            passthrough: true,
+            last_serial: 0,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(mark), &start, 1, t0).with_burst(Arc::clone(burst)),
+        }
+    }
+
+    fn seek_chunk(eos_granule: i64, old: u32, new: u32) -> Vec<u8> {
+        let mut c = ogg_page_flagged(eos_granule, old, 30, 0x04);
+        c.extend(ogg_page(0, new, 30));
+        c
+    }
+
+    /// RED before the fix: the seek pseudo-page must not move the timeline (no base jump, no park).
+    #[test]
+    fn d13_seek_eos_page_is_not_charged() {
+        let mut r = mid_track_rig();
+        let before = r.sink.ogg_timeline_frames;
+        let t = Instant::now();
+        write_raw(&mut r.sink, seek_chunk(12 * STEP + 44100, SERIAL, S1));
+        let took = t.elapsed();
+        assert_eq!(
+            r.sink.ogg_track_base_frames, before,
+            "the new serial's base must be the timeline before the seek chunk"
+        );
+        assert!(took < Duration::from_millis(300), "the seek chunk parked {took:?}");
+    }
+
+    /// RED before the fix: the relay reports the granule span of the dropped in-flight page.
+    #[test]
+    fn d13_filter_reports_the_dropped_page_span() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let t0 = Instant::now();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mut cur = d13_cursor(&mark, &burst, t0);
+        let at = t0 + Duration::from_secs(1);
+        tx.try_send(Bytes::from(ogg_page(12 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        let gen = mark.arm(SERIAL, at);
+        tx.try_send(Bytes::from(ogg_page(13 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Idle));
+        // 101-08 RR1-WR-A2-1: reported only when the new serial disarms the filter.
+        assert_eq!(burst.take_skip_refund(), None, "no report while the filter still drops");
+        tx.try_send(Bytes::from(ogg_page(0, S1, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        assert_eq!(burst.take_skip_refund(), Some((gen, STEP as u64)));
+    }
+
+    /// 101-08 RR1-WR-A2-1, RED before the fix: while the filter still drops the old serial the
+    /// sink gets no refund, so N old-serial pages through the real sink and relay still take
+    /// about N page times (a skip that changes nothing burns no extra old-title audio). The
+    /// span goes back to the sink once the new serial disarms the filter.
+    #[test]
+    fn d13_old_serial_stays_paced_until_the_new_serial() {
+        const N: i64 = 5;
+        let mut r = mid_track_rig();
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::clone(&r.burst);
+        let t0 = Instant::now();
+        let overflow = AtomicBool::new(false);
+        let mut cur = d13_cursor(&mark, &burst, t0);
+        let at = t0 + Duration::from_secs(1);
+        while let RelayStep::Chunk(_) = relay_step_at(&mut r.rx, &overflow, &mut cur, at) {}
+        let _gen = mark.arm(SERIAL, at);
+        let t = Instant::now();
+        for k in 13..13 + N {
+            write_raw(&mut r.sink, ogg_page(k * STEP, SERIAL, 30));
+            assert!(matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Idle));
+        }
+        let took = t.elapsed();
+        assert_eq!(r.sink.refund_frames, 0, "no refund while the old serial is still dropped");
+        let page_ms = STEP as u128 * 1000 / u128::from(SAMPLE_RATE);
+        assert!(
+            took.as_millis() >= (N as u128 - 2) * page_ms,
+            "{N} dropped old-serial pages took {} ms, about {} expected",
+            took.as_millis(),
+            N as u128 * page_ms
+        );
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        assert!(matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        write_raw(&mut r.sink, ogg_page(STEP, S1, 30));
+        assert_eq!(r.sink.refund_frames, N as u64 * STEP as u64, "the whole span at the new serial");
+    }
+
+    /// 101-08 RR1-WR-A2-1: a filter that runs out of its TTL (the skip changed nothing) reports
+    /// nothing; the dropped span is discarded.
+    #[test]
+    fn d13_expired_filter_reports_no_refund() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let t0 = Instant::now();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mut cur = d13_cursor(&mark, &burst, t0);
+        let at = t0 + Duration::from_secs(1);
+        tx.try_send(Bytes::from(ogg_page(12 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        let _gen = mark.arm(SERIAL, at);
+        tx.try_send(Bytes::from(ogg_page(13 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Idle));
+        let late = at + SKIP_ARM_TTL;
+        tx.try_send(Bytes::from(ogg_page(14 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, late), RelayStep::Chunk(_)));
+        assert_eq!(cur.skip.drop_serial, None, "disarmed at the TTL");
+        assert_eq!(burst.take_skip_refund(), None, "an expired filter reports nothing");
+        // and the discarded span does not ride along with the next skip's report
+        let gen2 = mark.arm(SERIAL, late);
+        tx.try_send(Bytes::from(ogg_page(15 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, late), RelayStep::Idle));
+        tx.try_send(Bytes::from(ogg_page(0, S1, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, late), RelayStep::Chunk(_)));
+        assert_eq!(burst.take_skip_refund(), Some((gen2, STEP as u64)), "page 15 after 14 only");
+    }
+
+    /// RED before the fix: a refund report is applied at the next audio write.
+    #[test]
+    fn d13_refund_is_applied_at_the_next_audio_write() {
+        let mut r = mid_track_rig();
+        r.burst.add_skip_refund(1, STEP as u64);
+        drive(&mut r, 13..=13);
+        assert_eq!(r.sink.refund_frames, STEP as u64);
+    }
+
+    /// RED before the fix: the refunds of one generation stop at the cap.
+    #[test]
+    fn d13_refund_capped_per_generation() {
+        let mut r = mid_track_rig();
+        r.burst.add_skip_refund(1, BURST_CREDIT_FRAMES);
+        drive(&mut r, 13..=13);
+        r.burst.add_skip_refund(1, BURST_CREDIT_FRAMES);
+        drive(&mut r, 14..=14);
+        assert_eq!(r.sink.refund_frames, BURST_CREDIT_FRAMES);
+    }
+
+    /// Frames of audio the player got: per serial the granule span of the forwarded audio pages.
+    fn d13_delivered(chunk: &Bytes, last: &mut std::collections::HashMap<u32, i64>) -> i128 {
+        let mut n = 0i128;
+        for p in ogg_pages(chunk) {
+            if p.granule > 0 {
+                let g0 = last.insert(p.serial, p.granule).unwrap_or(0);
+                n += i128::from(p.granule - g0);
+            }
+        }
+        n
+    }
+
+    fn d13_lead(r: &Rig, delivered: i128) -> i128 {
+        let paced = r.sink.ogg_timeline_frames as i128
+            - i128::from(r.sink.credit_frames)
+            - i128::from(r.sink.refund_frames);
+        delivered - paced
+    }
+
+    /// RED before the fix: five Previous presses while PLAYING leave the player's lead where it
+    /// was (delivered - (timeline - credit - refund) unchanged); today it drops by 10 pages.
+    #[test]
+    fn d13_five_previous_presses_keep_the_lead() {
+        let mut r = mid_track_rig();
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::clone(&r.burst);
+        let t0 = Instant::now();
+        let overflow = AtomicBool::new(false);
+        let mut cur = d13_cursor(&mark, &burst, t0);
+        let mut last = std::collections::HashMap::new();
+        let mut delivered = 0i128;
+        let mut at = t0 + Duration::from_secs(1);
+        while let RelayStep::Chunk(c) = relay_step_at(&mut r.rx, &overflow, &mut cur, at) {
+            delivered += d13_delivered(&c, &mut last);
+        }
+        let lead0 = d13_lead(&r, delivered);
+        let mut serial = SERIAL;
+        let mut g = 12 * STEP;
+        for press in 0..5u32 {
+            at += Duration::from_millis(500);
+            let _gen = mark.arm(serial, at);
+            write_raw(&mut r.sink, ogg_page(g + STEP, serial, 30)); // in-flight page
+            assert!(matches!(relay_step_at(&mut r.rx, &overflow, &mut cur, at), RelayStep::Idle));
+            let next = D13_S + press;
+            write_raw(&mut r.sink, seek_chunk(g + 2 * STEP, serial, next));
+            write_raw(&mut r.sink, ogg_page(STEP, next, 30));
+            write_raw(&mut r.sink, ogg_page(2 * STEP, next, 30));
+            while let RelayStep::Chunk(c) = relay_step_at(&mut r.rx, &overflow, &mut cur, at) {
+                delivered += d13_delivered(&c, &mut last);
+            }
+            serial = next;
+            g = 2 * STEP;
+        }
+        // 101-08 RR1-WR-A2-1: a press's refund is reported at its disarm, after the sink wrote
+        // the new serial's pages; the sink applies it at its next audio write.
+        write_raw(&mut r.sink, ogg_page(g + STEP, serial, 30));
+        while let RelayStep::Chunk(c) = relay_step_at(&mut r.rx, &overflow, &mut cur, at) {
+            delivered += d13_delivered(&c, &mut last);
+        }
+        let lead5 = d13_lead(&r, delivered);
+        assert_eq!(
+            lead5 - lead0,
+            0,
+            "lead after five presses moved by {} frames ({} pages)",
+            lead5 - lead0,
+            (lead5 - lead0) / i128::from(STEP)
+        );
+    }
+
+    /// Guard: a natural EOS page alone in its chunk stays charged.
+    #[test]
+    fn d13_natural_eos_page_is_charged() {
+        let mut r = mid_track_rig();
+        write_raw(&mut r.sink, ogg_page_flagged(13 * STEP, SERIAL, 30, 0x04));
+        assert_eq!(r.sink.ogg_timeline_frames, 12 * STEP as u128);
+    }
+
+    /// Guard: the seek pseudo-page is never refunded.
+    #[test]
+    fn d13_seek_pseudo_page_is_not_refunded() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let t0 = Instant::now();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mut cur = d13_cursor(&mark, &burst, t0);
+        let at = t0 + Duration::from_secs(1);
+        tx.try_send(Bytes::from(ogg_page(12 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        let _gen = mark.arm(SERIAL, at);
+        tx.try_send(Bytes::from(seek_chunk(13 * STEP, SERIAL, S1))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        assert_eq!(burst.take_skip_refund(), None);
+    }
+
+    /// Guard: a generation that got the skip credit gets no refund, in either order.
+    #[test]
+    fn d13_skip_credit_generation_gets_no_refund() {
+        let mut r = mid_track_rig();
+        let tl = r.sink.ogg_timeline_frames;
+        r.sink.grant_skip_credit(1, S1, tl);
+        r.burst.add_skip_refund(1, STEP as u64);
+        drive(&mut r, 13..=13);
+        assert_eq!(r.sink.refund_frames, 0, "credit first, refund second");
+        let mut r = mid_track_rig();
+        r.burst.add_skip_refund(1, STEP as u64);
+        drive(&mut r, 13..=13);
+        let tl = r.sink.ogg_timeline_frames;
+        r.sink.grant_skip_credit(1, S1, tl);
+        assert_eq!(r.sink.refund_frames, 0, "refund first, credit second");
+    }
+
+    /// Guard: start() and stop() void an applied and a pending refund.
+    #[test]
+    fn d13_start_stop_void_the_refund() {
+        let mut r = mid_track_rig();
+        r.burst.add_skip_refund(1, STEP as u64);
+        drive(&mut r, 13..=13);
+        r.sink.stop().unwrap();
+        assert_eq!(r.sink.refund_frames, 0, "stop() keeps an applied refund");
+        r.burst.add_skip_refund(2, STEP as u64);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(14 * STEP, SERIAL, 30));
+        assert_eq!(r.sink.refund_frames, 0, "start() keeps a pending refund");
+        assert_eq!(r.burst.take_skip_refund(), None);
+    }
+
+    /// 101-08 RR1-IN-A2-3 (spec b): a late report of an older generation than the open
+    /// refund budget is dropped at the sink.
+    #[test]
+    fn d13_sink_drops_a_late_older_generation_report() {
+        let mut r = mid_track_rig();
+        r.burst.add_skip_refund(2, STEP as u64);
+        drive(&mut r, 13..=13);
+        r.burst.add_skip_refund(1, STEP as u64);
+        drive(&mut r, 14..=14);
+        assert_eq!(r.sink.refund_frames, STEP as u64, "generation 1 after generation 2 adds nothing");
+    }
+
+    /// 101-08 RR1-IN-A2-3 (spec b): at the relay side a late report of an older generation does
+    /// not replace a newer untaken one.
+    #[test]
+    fn d13_older_generation_report_does_not_replace_a_newer_one() {
+        let burst = BurstArm::new();
+        burst.add_skip_refund(2, STEP as u64);
+        burst.add_skip_refund(1, 3 * STEP as u64);
+        assert_eq!(burst.take_skip_refund(), Some((2, STEP as u64)));
+    }
+
+    /// 101-08 RR1-IN-A2-3 (spec d): an overflow drain between the forwarded and the dropped page
+    /// breaks the predecessor chain; the drained pages are never refunded, the chain restarts.
+    #[test]
+    fn d13_overflow_drain_breaks_the_predecessor_chain() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let t0 = Instant::now();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let mut cur = d13_cursor(&mark, &burst, t0);
+        let at = t0 + Duration::from_secs(1);
+        tx.try_send(Bytes::from(ogg_page(12 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        for k in 13..=15 {
+            tx.try_send(Bytes::from(ogg_page(k * STEP, SERIAL, 30))).unwrap();
+        }
+        overflow.store(true, Ordering::Release);
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Idle), "drained");
+        let gen = mark.arm(SERIAL, at);
+        for k in 16..=17 {
+            tx.try_send(Bytes::from(ogg_page(k * STEP, SERIAL, 30))).unwrap();
+            assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Idle));
+        }
+        tx.try_send(Bytes::from(ogg_page(0, S1, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, at), RelayStep::Chunk(_)));
+        assert_eq!(burst.take_skip_refund(), Some((gen, STEP as u64)), "page 17 only, after page 16");
+    }
+
+    /// Guard: a relay with no forwarded page of the dropped serial reports no refund.
+    /// 101-08 RR2-WR-A2-1: the new-serial page disarms the filter before the check (nothing is
+    /// reported while it is armed), so a start-armed filter that treated its first dropped page
+    /// as having a predecessor would report that page's span here.
+    #[test]
+    fn d13_no_predecessor_no_refund() {
+        let mark = Arc::new(SkipMark::default());
+        let burst = Arc::new(BurstArm::new());
+        let t0 = Instant::now();
+        let gen = mark.arm(SERIAL, t0);
+        let start = relay_start_skip(mark.active(t0), SERIAL);
+        let mut cur = RelayCursor {
+            passthrough: true,
+            last_serial: 0,
+            headers: None,
+            skip: SkipFilter::at_start(Arc::clone(&mark), &start, 1, t0).with_burst(Arc::clone(&burst)),
+        };
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        tx.try_send(Bytes::from(ogg_page(13 * STEP, SERIAL, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, t0), RelayStep::Idle));
+        tx.try_send(Bytes::from(ogg_page(0, S1, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, t0), RelayStep::Chunk(_)));
+        assert!(cur.skip.drop_serial.is_none(), "the new serial disarmed the filter");
+        assert_eq!(gen, 1);
+        assert_eq!(burst.take_skip_refund(), None, "no predecessor of the first dropped page, no refund");
+    }
+
 }
 
 // -------------------------------------------------------------------------
@@ -7304,6 +8825,30 @@ mod recovery_tests {
         match e {
             PlayerEvent::SessionDisconnected { connection_id, .. } => Some(connection_id.clone()),
             _ => None,
+        }
+    }
+
+    // --- event_kind (101-08 RR4-WR-A2-1) --------------------------------
+
+    /// The gate tests below pass `EventKind` literals; this cell feeds real player events
+    /// through the mapper the dispatcher loops call, so a lost arm (TrackChanged falling into
+    /// `Other` would end `suppress_takeover_announce`, every arm lost all three recovery gates)
+    /// fails here.
+    #[test]
+    fn event_kind_maps_real_events_to_the_five_kinds_and_other() {
+        use crate::connect::test_events::track_changed_event;
+        let id = || librespot_core::SpotifyUri::from_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC").expect("valid track uri");
+        let cases = [
+            (disconnected("c"), EventKind::SessionDisconnected),
+            (PlayerEvent::Paused { play_request_id: 1, track_id: id(), position_ms: 5_000 }, EventKind::Paused),
+            (PlayerEvent::Stopped { play_request_id: 1, track_id: id() }, EventKind::Stopped),
+            (PlayerEvent::Playing { play_request_id: 1, track_id: id(), position_ms: 5_000 }, EventKind::Playing),
+            (track_changed_event("4uLU6hMCjMI75M1A2tKUQC"), EventKind::TrackChanged),
+            (PlayerEvent::VolumeChanged { volume: 32768 }, EventKind::Other),
+            (PlayerEvent::SessionConnected { connection_id: "c".into(), user_name: "u".into() }, EventKind::Other),
+        ];
+        for (event, want) in &cases {
+            assert_eq!(event_kind(event), *want, "{event:?}");
         }
     }
 
@@ -8535,6 +10080,10 @@ mod skip95_tests {
                 relay_gen: 1,
                 relay_started: None,
                 burst: None,
+                prev: None,
+                pending_refund: 0,
+                hold_until: None,
+                held: std::collections::VecDeque::new(),
             },
         }
     }
@@ -8802,6 +10351,39 @@ mod skip95_tests {
         assert_eq!((pages[2].serial, pages[2].granule), (S0, 13230));
         assert_eq!(cur.last_serial, S0);
         assert_eq!(cur.skip.drop_serial, None);
+    }
+
+    /// 101-08 RR1-IN-A2-3 (spec d): the WR-02 header replay breaks the predecessor chain. A page
+    /// dropped before the TTL is no predecessor of a page dropped by the next skip.
+    #[test]
+    fn skip95_d13_header_replay_breaks_the_predecessor_chain() {
+        const STEP: i64 = 8820;
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, header_chunk(S0));
+        write_raw(&mut r.sink, ogg_page(STEP, S0, 30)); // the first audio page completes the headers
+        while r.rx.try_recv().is_ok() {}
+        let (tx, mut rx) = mpsc::channel::<Bytes>(16);
+        let overflow = AtomicBool::new(false);
+        let burst = Arc::new(BurstArm::new());
+        let t0 = Instant::now();
+        let mark = Arc::new(SkipMark::default());
+        let gen1 = mark.arm(S0, t0);
+        let mut cur = armed_cursor(&mark, S0, gen1, t0);
+        cur.headers = Some(headers_of(&r));
+        cur.skip.burst = Some(Arc::clone(&burst));
+        tx.try_send(Bytes::from(ogg_page(5 * STEP, S0, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, t0), RelayStep::Idle));
+        let late = t0 + SKIP_ARM_TTL;
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, late), RelayStep::Replay(_)));
+        let gen2 = mark.arm(S0, late);
+        for k in 9..=10 {
+            tx.try_send(Bytes::from(ogg_page(k * STEP, S0, 30))).unwrap();
+            assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, late), RelayStep::Idle));
+        }
+        tx.try_send(Bytes::from(ogg_page(0, S1, 30))).unwrap();
+        assert!(matches!(relay_step_at(&mut rx, &overflow, &mut cur, late), RelayStep::Chunk(_)));
+        assert_eq!(burst.take_skip_refund(), Some((gen2, STEP as u64)), "page 10 only, after page 9");
     }
 
     /// WR-02 guard: a filter armed at the loop (this connection already served S0, so it has
@@ -9149,12 +10731,12 @@ mod gh237_diag_tests {
 
     #[test]
     fn gh237_generation_line_form() {
-        let line = track_generation_line(1, 2, 500, 65536);
+        let line = track_generation_line(1, 2, 500, 65536, 0);
         assert!(line.starts_with("[spoton/unified] Connect track generation 1 -> 2"));
-        assert!(line.ends_with("mono_ms=500 old_track_bytes=65536"), "got {line}");
+        assert!(line.ends_with("mono_ms=500 old_track_bytes=65536 dropped_bytes=0"), "got {line}");
         // u64, not u32: a count above u32::MAX is printed unchanged.
         let big = u64::from(u32::MAX) + 7;
-        assert!(track_generation_line(1, 2, 500, big).ends_with(&format!("old_track_bytes={big}")));
+        assert!(track_generation_line(1, 2, 500, big, 0).contains(&format!("old_track_bytes={big} ")));
     }
 
     #[test]
@@ -9169,6 +10751,75 @@ mod gh237_diag_tests {
         );
     }
 
+    // 101-05 D-10 (GH #247): no Spirc wait for a device known deselected.
+
+    #[test]
+    fn gh247_stream_spirc_wait_deselected_unarmed() {
+        assert_eq!(stream_spirc_wait(true, false), 0, "deselected and no pull-back armed: answer at once");
+    }
+
+    #[test]
+    fn gh247_stream_spirc_wait_deselected_armed() {
+        assert_eq!(stream_spirc_wait(true, true), 50, "an armed pull-back keeps the 5 s wait");
+    }
+
+    #[test]
+    fn gh247_stream_spirc_wait_selected() {
+        // never deselected (startup, rebuild): the wait is unchanged
+        assert_eq!(stream_spirc_wait(false, false), 50);
+        assert_eq!(stream_spirc_wait(false, true), 50);
+    }
+
+    #[test]
+    fn gh247_deselected_refused_line_form() {
+        let line = deselected_refused_line(1234);
+        assert_eq!(
+            line,
+            "[spoton/unified] /stream: device deselected - refused without Spirc wait arrived_mono_ms=1234"
+        );
+        assert!(!line.starts_with("GET request received"));
+        assert!(!line.contains("GET request received"), "not a stream-opening line");
+        assert!(!line.contains('\u{2014}') && !line.contains('\u{2013}'), "only the plain hyphen");
+    }
+
+    #[test]
+    fn gh247_deselected_flag_transitions() {
+        // set by the forwarded honest end
+        assert!(deselected_after(DeselectEvent::HonestEnd, false));
+        assert!(deselected_after(DeselectEvent::HonestEnd, true));
+        // cleared by SessionConnected (and the other activation events)
+        assert!(!deselected_after(DeselectEvent::Activated, true));
+        assert!(!deselected_after(DeselectEvent::Activated, false));
+        // 101-08 A2-WR-01: the arm keeps the flag; only a fresh arm waives the refusal
+        assert!(deselected_after(DeselectEvent::TransferArmed, true), "a pull-back arm keeps the device known deselected");
+        assert!(!deselected_after(DeselectEvent::TransferArmed, false));
+        // anything else keeps the current value
+        assert!(deselected_after(DeselectEvent::Other, true));
+        assert!(!deselected_after(DeselectEvent::Other, false));
+    }
+
+    #[test]
+    fn gh247_deselected_event_mapping() {
+        let end = PlayerEvent::SessionDisconnected { connection_id: "c".into(), user_name: "u".into() };
+        let conn = PlayerEvent::SessionConnected { connection_id: "c".into(), user_name: "u".into() };
+        // the honest end only when it is forwarded (not held for a recovery)
+        assert_eq!(deselect_event(&end, false), DeselectEvent::HonestEnd);
+        assert_eq!(deselect_event(&end, true), DeselectEvent::Other);
+        assert_eq!(deselect_event(&conn, false), DeselectEvent::Activated);
+        // 101-08 RR4-IN-A2-2: the Playing and TrackChanged arms are the backstop if a
+        // SessionConnected is ever missed; any other event keeps the flag
+        let id = librespot_core::SpotifyUri::from_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC").expect("valid track uri");
+        let playing = PlayerEvent::Playing { play_request_id: 1, track_id: id.clone(), position_ms: 0 };
+        let paused = PlayerEvent::Paused { play_request_id: 1, track_id: id, position_ms: 0 };
+        let changed = crate::connect::test_events::track_changed_event("4uLU6hMCjMI75M1A2tKUQC");
+        assert_eq!(deselect_event(&playing, false), DeselectEvent::Activated);
+        assert_eq!(deselect_event(&changed, false), DeselectEvent::Activated);
+        assert_eq!(deselect_event(&paused, false), DeselectEvent::Other);
+    }
+
+    // 101-08 A2-WR-02: the source-text pin of the early 503 is replaced by gh247_stream_wait_tests,
+    // which drive the real /stream handler.
+
     /// The relay adds, the sink takes and zeroes: the next boundary counts from there.
     #[test]
     fn gh237_relay_bytes_counter_is_taken_at_the_boundary() {
@@ -9178,5 +10829,952 @@ mod gh237_diag_tests {
         b.add_relay_bytes(50);
         assert_eq!(b.take_relay_bytes(), 150);
         assert_eq!(b.take_relay_bytes(), 0, "taken once");
+    }
+}
+
+// ---- 101-07 D-12 (GH #236): PCM Next carries no old-title bytes ----
+//
+// A PCM skip leaves no serial to filter on (the relay's OGG skip filter keys on the pre-skip
+// serial). The sink therefore holds back its own PCM chunks while the skip mark is active and
+// the track generation has not changed since the mark: those chunks are the old title. Pacing
+// stays as it is; only the hand-over to the relay is skipped. The generation line counts the
+// forwarded bytes only and carries the held-back count in `dropped_bytes=` at its end.
+#[cfg(test)]
+mod pcm_old_title_drop_tests {
+    use super::sink_test_support::*;
+    use super::*;
+
+    fn pcm_packet(r: &mut Rig) {
+        let mut conv = Converter::new(None);
+        let samples = vec![0.0f64; 2205 * NUM_CHANNELS as usize];
+        r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+    }
+
+    fn forwarded(r: &mut Rig) -> usize {
+        let mut n = 0;
+        while let Ok(c) = r.rx.try_recv() {
+            n += c.len();
+        }
+        n
+    }
+
+    #[test]
+    fn gh236_pcm_drop_old_title_only_pcm_with_mark_before_change() {
+        assert!(pcm_drop_old_title(true, false, true), "PCM, mark active, old generation: drop");
+        assert!(!pcm_drop_old_title(true, false, false), "OGG never");
+        assert!(!pcm_drop_old_title(false, false, true), "no mark never");
+        assert!(!pcm_drop_old_title(true, true, true), "after the generation change never");
+        assert!(!pcm_drop_old_title(false, true, false));
+    }
+
+    #[test]
+    fn gh236_pcm_drop_line_form() {
+        assert_eq!(
+            pcm_drop_line(17640, 3),
+            "[spoton/unified] /stream: pcm old-title bytes dropped bytes=17640 gen=3"
+        );
+    }
+
+    #[test]
+    fn gh236_pcm_generation_line_counts_forwarded() {
+        let line = track_generation_line(1, 2, 500, 0, 4096);
+        assert!(line.starts_with("[spoton/unified] Connect track generation 1 -> 2 "), "prefix unchanged: {line}");
+        assert!(line.ends_with("mono_ms=500 old_track_bytes=0 dropped_bytes=4096"), "got {line}");
+    }
+
+    /// What a TrackChanged to a new id does in production (`advance_on_title_landing`): the
+    /// track generation moves and a title lands.
+    fn track_changed(r: &Rig) {
+        r.track_gen.fetch_add(1, Ordering::AcqRel);
+        r.skip_mark.note_landing();
+    }
+
+    /// 101-08 A2-CR-02, RED before the fix: Next while paused, Play 0.3 to 3 s later. The paused
+    /// load stops the sink, TrackChanged moves the generation, Play's start() copies it, and the
+    /// first write must still forward the new title.
+    #[test]
+    fn gh236_pcm_skip_while_paused_then_play_keeps_the_new_title() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        r.sink.stop().unwrap();
+        r.skip_mark.arm(0, Instant::now());
+        track_changed(&r);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "the new title after Play is never held back");
+    }
+
+    /// 101-08 A2-CR-02, RED before the fix: Previous after 3 s is a seek to 0 on the same track
+    /// (Seeked only, no TrackChanged); the restarted title must not be held back for the TTL.
+    #[test]
+    fn gh236_pcm_prev_seek_keeps_the_restarted_title() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        r.skip_mark.arm(0, Instant::now());
+        let seeked = PlayerEvent::Seeked {
+            play_request_id: 1,
+            track_id: librespot_core::SpotifyUri::from_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC").unwrap(),
+            position_ms: 0,
+        };
+        advance_connect_track_generation(&seeked, &mut Some("4uLU6hMCjMI75M1A2tKUQC".to_string()), &r.track_gen, &r.skip_mark);
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "the restarted title is never held back");
+    }
+
+    /// 101-08 A2-CR-02, RED before the fix: Next onto the same track id is a TrackChanged that
+    /// does not move the track generation; the new title must not be held back.
+    #[test]
+    fn gh236_pcm_same_id_next_keeps_the_new_title() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        r.skip_mark.arm(0, Instant::now());
+        r.skip_mark.note_landing(); // a TrackChanged of the same id: no generation move
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "the same-id title is never held back");
+    }
+
+    /// 101-08 A2-CR-02, RED before the fix: the /control handler reads the landing counter
+    /// before the dispatch; a title that lands between the dispatch and the arm counts.
+    #[test]
+    fn gh236_pcm_landing_before_the_arm_counts() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        let before = r.skip_mark.landing();
+        r.skip_mark.note_landing(); // the dispatched skip landed before the arm
+        r.skip_mark.arm_from(0, Instant::now(), before);
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "a landing between dispatch and arm keeps the new title");
+    }
+
+    fn uri(id: &str) -> librespot_core::SpotifyUri {
+        librespot_core::SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
+    }
+
+    // 101-08 RR3-WR-A2-1: the real TrackChanged of RR2-WR-A2-2 is shared with connect.rs.
+    use crate::connect::test_events::track_changed_event;
+
+    /// 101-08 RR1-WR-A2-2, RR2-WR-A2-2: the production wiring of the landing counter. A real
+    /// Seeked and two real TrackChanged of the same id, all through
+    /// `advance_connect_track_generation` (the TrackChanged arm of `title_landing` included):
+    /// three landings, one generation move.
+    #[test]
+    fn gh236_pcm_landings_through_the_track_generation_wiring() {
+        let mark = SkipMark::default();
+        let track_gen = AtomicU64::new(0);
+        let mut current = Some("4uLU6hMCjMI75M1A2tKUQC".to_string());
+        let seeked = PlayerEvent::Seeked {
+            play_request_id: 1,
+            track_id: uri("4uLU6hMCjMI75M1A2tKUQC"),
+            position_ms: 0,
+        };
+        advance_connect_track_generation(&seeked, &mut current, &track_gen, &mark);
+        for _ in 0..2 {
+            let next = track_changed_event("7ouMYWpwJ422jRcDASZB7P");
+            advance_connect_track_generation(&next, &mut current, &track_gen, &mark);
+        }
+        assert_eq!(mark.landing(), 3, "a Seeked and two TrackChanged each land a title");
+        assert_eq!(track_gen.load(Ordering::Acquire), 1, "only the id change moves the generation");
+        assert_eq!(current.as_deref(), Some("7ouMYWpwJ422jRcDASZB7P"));
+    }
+
+    /// 101-08 RR1-WR-A2-2, RR2-WR-A2-2: which real events land a title (TrackChanged with its id
+    /// and Seeked yes, Playing and Paused no).
+    #[test]
+    fn gh236_pcm_title_landing_of_real_events() {
+        assert_eq!(
+            title_landing(&track_changed_event("7ouMYWpwJ422jRcDASZB7P")),
+            Some(TitleLanding::Changed("7ouMYWpwJ422jRcDASZB7P".to_string()))
+        );
+        let id = uri("4uLU6hMCjMI75M1A2tKUQC");
+        let seeked = PlayerEvent::Seeked { play_request_id: 1, track_id: id.clone(), position_ms: 0 };
+        let playing = PlayerEvent::Playing { play_request_id: 1, track_id: id.clone(), position_ms: 0 };
+        let paused = PlayerEvent::Paused { play_request_id: 1, track_id: id, position_ms: 0 };
+        assert_eq!(title_landing(&seeked), Some(TitleLanding::Seeked));
+        assert_eq!(title_landing(&playing), None);
+        assert_eq!(title_landing(&paused), None);
+        let mark = SkipMark::default();
+        let track_gen = AtomicU64::new(0);
+        advance_connect_track_generation(&playing, &mut None, &track_gen, &mark);
+        assert_eq!(mark.landing(), 0, "a Playing lands nothing");
+    }
+
+    /// 101-08 RR1-WR-A2-2: the /control wiring (`dispatch_with_skip_mark`, which the handler
+    /// calls). The counter is read before the dispatch, so the TrackChanged of the dispatched
+    /// Next that lands before the arm ends the hold-back at once.
+    #[test]
+    fn gh236_pcm_control_dispatch_reads_the_landing_first() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        let mark = Arc::clone(&r.skip_mark);
+        let (status, (), gen) = dispatch_with_skip_mark(&mark, "next", 0, || {
+            mark.note_landing(); // the dispatched Next lands before the arm
+            (StatusCode::NO_CONTENT, ())
+        });
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(gen, Some(1), "a dispatched next arms the mark");
+        assert_eq!(mark.hold_state(Instant::now()), Some((1, true)), "the landing counts");
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "a landing during the dispatch keeps the new title");
+    }
+
+    /// 101-08 RR1-WR-A2-2 guard: a 409 arms nothing.
+    #[test]
+    fn gh236_pcm_control_dispatch_409_arms_nothing() {
+        let mark = SkipMark::default();
+        let (status, (), gen) = dispatch_with_skip_mark(&mark, "next", 0x5555, || (StatusCode::CONFLICT, ()));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(gen, None);
+        assert_eq!(mark.hold_state(Instant::now()), None);
+    }
+
+    /// Guard: with no landing since the arm the old title stays held back.
+    #[test]
+    fn gh236_pcm_no_landing_holds_back() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        let before = r.skip_mark.landing();
+        r.skip_mark.arm_from(0, Instant::now(), before);
+        pcm_packet(&mut r);
+        assert_eq!(forwarded(&mut r), 0, "no landing yet: held back");
+    }
+
+    #[test]
+    fn gh236_pcm_sink_holds_back_old_title_until_generation_changes() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "no mark: forwarded");
+        r.skip_mark.arm(0, Instant::now());
+        pcm_packet(&mut r);
+        pcm_packet(&mut r);
+        assert_eq!(forwarded(&mut r), 0, "mark active, old generation: held back");
+        track_changed(&r);
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "new generation: forwarded");
+    }
+
+    #[test]
+    fn gh236_pcm_drop_line_once_per_skip_with_the_held_back_bytes() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        let gen = r.skip_mark.arm(0, Instant::now());
+        pcm_packet(&mut r);
+        pcm_packet(&mut r);
+        track_changed(&r);
+        pcm_packet(&mut r);
+        let bytes = 2 * 2205 * NUM_CHANNELS as u64 * 2;
+        assert_eq!(r.sink.last_pcm_drop_line, Some(pcm_drop_line(bytes, gen)), "the line of this skip");
+        assert_eq!(r.sink.pcm_drop_lines_logged, 1, "one line per skip");
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.pcm_drop_lines_logged, 1, "no second line for the same skip");
+    }
+
+    /// 101-08 RR1-IN-A2-5, RED before the fix: a landing with no generation boundary (Previous
+    /// as a seek, same-id Next) closes the drop episode at once: its line comes at the landing,
+    /// not at the first write after the TTL.
+    #[test]
+    fn gh236_pcm_landing_closes_the_drop_episode() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        let gen = r.skip_mark.arm(0, Instant::now());
+        pcm_packet(&mut r);
+        r.skip_mark.note_landing();
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "the landed title is forwarded");
+        let bytes = 2205 * NUM_CHANNELS as u64 * 2;
+        assert_eq!(r.sink.pcm_drop_lines_logged, 1, "the drop line at the landing");
+        assert_eq!(r.sink.last_pcm_drop_line, Some(pcm_drop_line(bytes, gen)));
+        assert_eq!(r.sink.pcm_drop_episode_bytes, 0, "the episode is closed");
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.pcm_drop_lines_logged, 1, "one line per skip");
+    }
+
+    #[test]
+    fn gh236_pcm_skip_while_paused_keeps_the_new_title() {
+        // Next while paused: the generation moves before the sink writes again, so the first
+        // write after the mark is already the new title.
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let _ = forwarded(&mut r);
+        r.skip_mark.arm(0, Instant::now());
+        track_changed(&r);
+        pcm_packet(&mut r);
+        assert!(forwarded(&mut r) > 0, "the new title is never held back");
+    }
+
+    #[test]
+    fn gh236_pcm_ogg_sink_never_drops() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        r.skip_mark.arm(0x5555, Instant::now());
+        write_raw(&mut r.sink, ogg_page(8820, 0x5555, 30));
+        assert!(forwarded(&mut r) > 0, "OGG is the relay filter's job, the sink forwards");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 101-08 A2-WR-02 (GH #247, D-10): the /stream Spirc wait, driven on the real server.
+//
+// The helper's HTTP server as run_unified starts it with --enable-connect, Spirc never
+// active, no Spirc handle. The cells read the answer and its time: a device known
+// deselected with no pull-back armed is refused at once (503 + Retry-After), an armed
+// pull-back or a device that was never deselected waits the 5 s for Spirc first.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod gh247_stream_wait_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The early answer must come well inside this; the 5 s wait well outside it.
+    const AT_ONCE: Duration = Duration::from_millis(500);
+    /// Lower bound of the 50 x 100 ms Spirc wait as observed from the client.
+    const FULL_WAIT_MIN: Duration = Duration::from_millis(4500);
+
+    struct Helper {
+        addr: std::net::SocketAddr,
+        _pcm_tx: mpsc::Sender<Bytes>,
+        _flush_tx: watch::Sender<u64>,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    /// The Connect arm of run_unified: enable_connect, PCM and flush channels present,
+    /// spirc_active false and no Spirc handle (the device is not the active target).
+    async fn start_connect_helper(transfer_state: Arc<TransferState>) -> Helper {
+        let session = Session::new(SessionConfig::default(), None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind helper");
+        let addr = listener.local_addr().expect("helper addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(4);
+        let (flush_tx, flush_rx) = watch::channel(0u64);
+        tokio::spawn(unified_http_server(
+            listener,
+            Arc::new(tokio::sync::Mutex::new(session)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(tokio::sync::Mutex::new(ActiveMode::Idle)),
+            Arc::new(tokio::sync::Notify::new()),
+            true,
+            Some(Arc::new(std::sync::Mutex::new(pcm_rx))),
+            Some(Arc::new(std::sync::Mutex::new(flush_rx))),
+            shutdown_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(std::sync::Mutex::new(Instant::now())),
+            Arc::new(std::sync::Mutex::new(Instant::now())),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Bitrate::Bitrate320,
+            false,
+            None,
+            transfer_state,
+            Arc::new(RecoveryShared::new(false)),
+        ));
+        Helper { addr, _pcm_tx: pcm_tx, _flush_tx: flush_tx, _shutdown: shutdown_tx }
+    }
+
+    /// One GET /stream; returns the header block and the time it took to arrive.
+    async fn get_stream(addr: std::net::SocketAddr) -> (String, Duration) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect helper");
+        let t0 = Instant::now();
+        let req = format!("GET /stream HTTP/1.0\r\nAccept: */*\r\nConnection: close\r\nHost: {addr}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.expect("send request");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut chunk))
+                .await
+                .expect("an answer within 15 s")
+                .expect("read answer");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_string();
+        let took = t0.elapsed();
+        eprintln!("GH247-WAIT status={:?} took_ms={}", head.lines().next().unwrap_or(""), took.as_millis());
+        (head, took)
+    }
+
+    fn deselected_state() -> Arc<TransferState> {
+        let st = TransferState::default();
+        st.note_deselect(DeselectEvent::HonestEnd);
+        Arc::new(st)
+    }
+
+    fn assert_503_retry(head: &str) {
+        assert!(head.lines().next().unwrap_or("").contains(" 503 "), "answer is 503: {head:?}");
+        assert!(head.to_ascii_lowercase().contains("retry-after: 2"), "503 carries Retry-After: 2: {head:?}");
+    }
+
+    #[tokio::test]
+    async fn gh247_deselected_unarmed_is_refused_at_once() {
+        let h = start_connect_helper(deselected_state()).await;
+        let (head, took) = get_stream(h.addr).await;
+        assert_503_retry(&head);
+        assert!(took < AT_ONCE, "deselected, no pull-back armed: refused at once, took {} ms", took.as_millis());
+    }
+
+    #[tokio::test]
+    async fn gh247_deselected_with_fresh_arm_waits_for_spirc() {
+        let st = deselected_state();
+        st.arm_play_at(Instant::now());
+        let h = start_connect_helper(st).await;
+        let (head, took) = get_stream(h.addr).await;
+        assert_503_retry(&head);
+        assert!(took >= FULL_WAIT_MIN, "an armed pull-back waits the 5 s for the takeover, took {} ms", took.as_millis());
+    }
+
+    /// 101-08 A2-WR-01: `/control/transfer` answered 204 but Spotify handed nothing over. Once the
+    /// arm is older than TRANSFER_PLAY_WINDOW it no longer waives the refusal: the device is still
+    /// known deselected, so the GET is refused at once again.
+    #[tokio::test]
+    async fn gh247_expired_arm_after_failed_pull_back_is_refused_at_once() {
+        let st = deselected_state();
+        let armed_at = Instant::now()
+            .checked_sub(TRANSFER_PLAY_WINDOW + Duration::from_secs(1))
+            .expect("monotonic clock older than the window");
+        st.arm_play_at(armed_at);
+        let h = start_connect_helper(st).await;
+        let (head, took) = get_stream(h.addr).await;
+        assert_503_retry(&head);
+        assert!(took < AT_ONCE, "an expired arm after a failed pull-back: refused at once, took {} ms", took.as_millis());
+    }
+
+    /// 101-08 A2-WR-03: after #1885 Spirc keeps local commands queued while its transfer POST is
+    /// pending and runs them on the pulled-back session. While this device is not active and a
+    /// pull-back arm is fresh, the transport commands are held back (not dispatched).
+    #[test]
+    fn gh247_transport_held_while_pull_back_pending() {
+        for cmd in ["pause", "play", "next", "prev"] {
+            assert!(hold_for_pull_back(cmd, false, true), "{cmd}: inactive with a fresh arm is held back");
+        }
+    }
+
+    /// 101-08 RR1-IN-A2-4, RED before the fix: a seek in the pull-back window keeps its pre-fix
+    /// path (dispatched, 204 or 422 for a malformed body). Held, it answered 204 for a seek
+    /// that never ran; a 409 instead would take Backend::Librespot's eject path.
+    #[test]
+    fn gh247_seek_not_held_while_pull_back_pending() {
+        assert!(!hold_for_pull_back("seek", false, true), "seek is dispatched as before");
+        assert_eq!(control_status(false, false, false, "seek"), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// 101-08 A2-WR-03: everything outside that window is dispatched as before.
+    #[test]
+    fn gh247_dispatch_unchanged_outside_the_pull_back() {
+        for cmd in ["pause", "play", "next", "prev", "seek", "volume"] {
+            assert!(!hold_for_pull_back(cmd, true, true), "{cmd}: an active device dispatches");
+            assert!(!hold_for_pull_back(cmd, true, false), "{cmd}: an active device dispatches");
+            assert!(!hold_for_pull_back(cmd, false, false), "{cmd}: no fresh arm, dispatched as before");
+        }
+        assert!(!hold_for_pull_back("volume", false, true), "volume is not a transport command");
+    }
+
+    #[tokio::test]
+    async fn gh247_never_deselected_waits_for_spirc() {
+        let h = start_connect_helper(Arc::new(TransferState::default())).await;
+        let (head, took) = get_stream(h.addr).await;
+        assert_503_retry(&head);
+        assert!(took >= FULL_WAIT_MIN, "a device never deselected keeps the 5 s wait, took {} ms", took.as_millis());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 101-08 RR8-IN-A2-5 (GH #236): the late-skip hold driven through the real /stream handler.
+//
+// The helper's HTTP server as run_unified starts it with --enable-connect and OGG
+// passthrough, Spirc active, the sink's header buffer and burst arm wired in. The cells pin
+// what the hand-built cursors of sink_burst_credit_tests cannot: the handler's
+// `relay_start_arm` before the first pass, `SkipFilter::at_start(.., relay_started_at)` with
+// `.with_burst(..)`, and the relay loop's 1 ms re-poll that releases a held page by the timer.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod gh236_late_hold_server_tests {
+    use super::sink_test_support::*;
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SERIAL: u32 = 0x7100;
+    const STEP: i64 = 8820; // 200 ms
+
+    pub(super) struct Server {
+        pub(super) addr: std::net::SocketAddr,
+        /// The sender of the seek-flush generation (the Seeked arm of the LMS notifier holds it
+        /// in the daemon).
+        pub(super) flush_tx: watch::Sender<u64>,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    async fn start_ogg_server(
+        pcm_rx: mpsc::Receiver<Bytes>,
+        header_buf: Arc<std::sync::Mutex<Vec<Bytes>>>,
+        header_serial: Arc<AtomicU32>,
+        headers_complete: Arc<AtomicBool>,
+        overflow: Arc<AtomicBool>,
+        burst: Arc<BurstArm>,
+    ) -> Server {
+        start_stream_server(true, pcm_rx, header_buf, header_serial, headers_complete, overflow, burst).await
+    }
+
+    /// `start_ogg_server` with the transport as a parameter (`passthrough` false = PCM).
+    pub(super) async fn start_stream_server(
+        passthrough: bool,
+        pcm_rx: mpsc::Receiver<Bytes>,
+        header_buf: Arc<std::sync::Mutex<Vec<Bytes>>>,
+        header_serial: Arc<AtomicU32>,
+        headers_complete: Arc<AtomicBool>,
+        overflow: Arc<AtomicBool>,
+        burst: Arc<BurstArm>,
+    ) -> Server {
+        let session = Session::new(SessionConfig::default(), None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind helper");
+        let addr = listener.local_addr().expect("helper addr");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (flush_tx, flush_rx) = watch::channel(0u64);
+        tokio::spawn(unified_http_server(
+            listener,
+            Arc::new(tokio::sync::Mutex::new(session)),
+            Arc::new(AtomicBool::new(true)), // Spirc active: no wait
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(tokio::sync::Mutex::new(ActiveMode::Connect)),
+            Arc::new(tokio::sync::Notify::new()),
+            true,
+            Some(Arc::new(std::sync::Mutex::new(pcm_rx))),
+            Some(Arc::new(std::sync::Mutex::new(flush_rx))),
+            shutdown_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(std::sync::Mutex::new(Instant::now())),
+            Arc::new(std::sync::Mutex::new(Instant::now())),
+            passthrough,
+            Some(header_buf),
+            Some(header_serial),
+            Some(headers_complete),
+            Some(overflow),
+            Some(burst),
+            Bitrate::Bitrate320,
+            false,
+            None,
+            Arc::new(TransferState::default()),
+            Arc::new(RecoveryShared::new(false)),
+        ));
+        Server { addr, flush_tx, _shutdown: shutdown_tx }
+    }
+
+    /// One GET /stream as squeezelite sends it. Returns the socket, the body bytes read with the
+    /// header block, and the instant the request was sent (the relay starts after it).
+    pub(super) async fn open_stream(addr: std::net::SocketAddr) -> (tokio::net::TcpStream, Vec<u8>, Instant) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect helper");
+        let t_get = Instant::now();
+        let req = format!("GET /stream HTTP/1.0\r\nAccept: */*\r\nConnection: close\r\nHost: {addr}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.expect("send request");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
+                .await
+                .expect("a header block within 10 s")
+                .expect("read answer");
+            assert!(n > 0, "the helper closed before its header block");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..p]).to_string();
+                assert!(head.lines().next().unwrap_or("").contains(" 200 "), "the relay answers 200: {head:?}");
+                return (s, buf[p + 4..].to_vec(), t_get);
+            }
+        }
+    }
+
+    /// Reads the body until it holds a page of `serial` with `granule`; the instant it arrived,
+    /// or None when it did not within `limit`.
+    pub(super) async fn wait_for_page(
+        s: &mut tokio::net::TcpStream,
+        body: &mut Vec<u8>,
+        serial: u32,
+        granule: i64,
+        limit: Duration,
+    ) -> Option<Instant> {
+        let deadline = Instant::now() + limit;
+        let mut chunk = [0u8; 4096];
+        loop {
+            if ogg_pages(body).iter().any(|p| p.serial == serial && p.granule == granule) {
+                return Some(Instant::now());
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            match tokio::time::timeout(left, s.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => body.extend_from_slice(&chunk[..n]),
+                _ => return None,
+            }
+        }
+    }
+
+    /// A GET-first relay start mid-track (no mark, no fresh credit: nothing answers the arm):
+    /// one page of the start serial pushed right after the answer is held for LATE_SKIP_WINDOW
+    /// from the relay start and then released by the timer, with no further chunk behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gh236_late_hold_through_the_stream_handler_releases_after_the_window() {
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(16);
+        // two header pages (identification, comment + setup): the handler's header wait needs both
+        let header_buf = Arc::new(std::sync::Mutex::new(vec![
+            Bytes::from(ogg_page(0, SERIAL, 30)),
+            Bytes::from(ogg_page(0, SERIAL, 31)),
+        ]));
+        let burst = Arc::new(BurstArm::new());
+        let srv = start_ogg_server(
+            pcm_rx,
+            header_buf,
+            Arc::new(AtomicU32::new(SERIAL)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&burst),
+        )
+        .await;
+        let (mut s, mut body, t_get) = open_stream(srv.addr).await;
+        assert!(burst.armed.load(Ordering::Acquire), "the relay start armed the sink before its first pass");
+        pcm_tx.try_send(Bytes::from(ogg_page(13 * STEP, SERIAL, 30))).expect("push the page");
+        let t_push = Instant::now();
+        let got = wait_for_page(&mut s, &mut body, SERIAL, 13 * STEP, Duration::from_secs(3))
+            .await
+            .expect("the held page never left the relay (nothing was pushed behind it)");
+        assert!(
+            got.duration_since(t_get) >= LATE_SKIP_WINDOW,
+            "a start-serial page left a GET-first relay start {:?} after the GET, inside the window",
+            got.duration_since(t_get)
+        );
+        assert!(
+            got.duration_since(t_push) < Duration::from_millis(1500),
+            "the held page waited {:?} after its push (released by the timer?)",
+            got.duration_since(t_push)
+        );
+        let pages = ogg_pages(&body);
+        assert_eq!(pages.first().map(|p| (p.serial, p.granule)), Some((SERIAL, 0)), "the header replay comes first");
+        assert_eq!(pages.len(), 3, "the two replayed header pages and the held page, nothing else");
+        drop(pcm_tx);
+    }
+
+    /// A session start through the handler: the real sink answers the relay start's arm with
+    /// the fresh credit at its next audio write, so that page is not held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gh236_late_hold_through_the_stream_handler_not_on_a_session_start() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30)); // headers
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 31));
+        write_raw(&mut r.sink, ogg_page(STEP, SERIAL, 30));
+        while r.rx.try_recv().is_ok() {} // served before this GET
+        let Rig { mut sink, rx, overflow, header_buf, header_serial, headers_complete, burst, .. } = r;
+        let srv = start_ogg_server(rx, header_buf, header_serial, headers_complete, overflow, Arc::clone(&burst)).await;
+        let (mut s, mut body, _t_get) = open_stream(srv.addr).await;
+        let t_write = Instant::now();
+        write_raw(&mut sink, ogg_page(2 * STEP, SERIAL, 30));
+        assert!(burst.fresh_credit_granted(), "the sink answered the relay start's arm with the fresh credit");
+        let got = wait_for_page(&mut s, &mut body, SERIAL, 2 * STEP, Duration::from_secs(3))
+            .await
+            .expect("the first page of a session start never arrived");
+        assert!(
+            got.duration_since(t_write) < Duration::from_millis(150),
+            "a session start was held: its first page came {:?} after the write",
+            got.duration_since(t_write)
+        );
+        drop(sink);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GH #247 (rig sm247, 101-09 run 3; debug sm247-stall-after-seek-r3): the seek flush of a
+// running relay, through the real /stream handler with the real flush sender.
+//
+// The Seeked arm of the LMS notifier bumps the flush generation after its `seek` notify went
+// out. When the seek target is already downloaded, the player thread has by then written the
+// seek chunk (the EOS page of the old serial, the identification and setup pages of the new
+// one) and the first pages of the new serial. A relay that polled after the signal dropped
+// all of it: the player then got audio pages of the new serial without their headers and
+// decoded nothing (squeezelite: `no frame decoded` until the stream was closed).
+//
+// Current-thread runtime on purpose: the relay runs only while the test awaits, so "written
+// and flushed before the relay's next poll" is exact, not a matter of timing.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod gh247_seek_flush_tests {
+    use super::gh236_late_hold_server_tests::{open_stream, start_stream_server, wait_for_page};
+    use super::sink_test_support::*;
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    const A: u32 = 0x7200;
+    const B: u32 = A + 1;
+    const STEP: i64 = 8820; // 200 ms
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    /// The seek chunk of librespot's passthrough decoder: one EOS page of the old serial, then
+    /// the identification page and the comment + setup page of the new one, in ONE chunk.
+    fn seek_chunk(eos_granule: i64, old: u32, new: u32) -> Vec<u8> {
+        let mut c = ogg_page_flagged(eos_granule, old, 30, 0x04);
+        c.extend(ogg_page_flagged(0, new, 30, 0x02));
+        c.extend(ogg_page(0, new, 31));
+        c
+    }
+
+    fn page_list(body: &[u8]) -> Vec<(u32, i64)> {
+        ogg_pages(body).iter().map(|p| (p.serial, p.granule)).collect()
+    }
+
+    /// A playing sink on serial A (headers and one audio page written) behind the real
+    /// handler, and a GET that found it so: the client has the header replay and the kept page.
+    async fn relay_on_a_playing_sink() -> (
+        UnifiedHttpStreamSink,
+        super::gh236_late_hold_server_tests::Server,
+        tokio::net::TcpStream,
+        Vec<u8>,
+    ) {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page_flagged(0, A, 30, 0x02)); // identification
+        write_raw(&mut r.sink, ogg_page(0, A, 31)); // comment + setup
+        write_raw(&mut r.sink, ogg_page(STEP, A, 30)); // queued when the GET arrives
+        let Rig { mut sink, rx, overflow, header_buf, header_serial, headers_complete, burst, .. } = r;
+        let srv = start_stream_server(true, rx, header_buf, header_serial, headers_complete, overflow, burst).await;
+        let (mut s, mut body, _t_get) = open_stream(srv.addr).await;
+        // a live page comes through: the relay loop runs and has read the flush generation
+        write_raw(&mut sink, ogg_page(2 * STEP, A, 30));
+        wait_for_page(&mut s, &mut body, A, 2 * STEP, LIMIT)
+            .await
+            .expect("the relay loop forwards a live page");
+        (sink, srv, s, body)
+    }
+
+    /// RED before the fix, the order of the rig's sm247 failure: the GET came first, then the
+    /// remembered seek. The player thread writes, in one go, the page whose pacing sleep the
+    /// seek waited for, the seek chunk and the first pages of the new serial; the flush signal
+    /// follows before the relay polls again. The client must still get the new serial's
+    /// headers before its audio, and every page.
+    #[tokio::test]
+    async fn gh247_seek_flush_keeps_the_seek_chunk_of_a_running_ogg_relay() {
+        let (mut sink, srv, mut s, mut body) = relay_on_a_playing_sink().await;
+        write_raw(&mut sink, ogg_page(3 * STEP, A, 30));
+        write_raw(&mut sink, seek_chunk(4 * STEP, A, B));
+        write_raw(&mut sink, ogg_page(STEP, B, 30));
+        write_raw(&mut sink, ogg_page(2 * STEP, B, 30));
+        srv.flush_tx.send(1).expect("the relay holds the flush receiver");
+        tokio::time::sleep(Duration::from_millis(50)).await; // the relay's passes over the queue
+        write_raw(&mut sink, ogg_page(3 * STEP, B, 30)); // the sink's next paced page
+        wait_for_page(&mut s, &mut body, B, 3 * STEP, LIMIT)
+            .await
+            .expect("the relay kept forwarding after the seek");
+        assert_eq!(
+            page_list(&body),
+            vec![
+                (A, 0),
+                (A, 0),
+                (A, STEP),
+                (A, 2 * STEP),
+                (A, 3 * STEP),
+                (A, 4 * STEP), // the seek chunk: EOS of A,
+                (B, 0),        // identification of B,
+                (B, 0),        // comment + setup of B
+                (B, STEP),
+                (B, 2 * STEP),
+                (B, 3 * STEP),
+            ],
+            "the client must get the seek chunk (the new serial's headers) and every page behind it, in order"
+        );
+        let pages = ogg_pages(&body);
+        let first_b_audio = pages.iter().position(|p| p.serial == B && p.granule > 0).expect("audio of B");
+        assert!(
+            pages[..first_b_audio].iter().any(|p| p.serial == B && p.bos),
+            "audio of the new serial reached the client before its identification page"
+        );
+        drop(sink);
+    }
+
+    /// RED before the fix, the other side of the same race: the relay forwarded the seek chunk
+    /// first, the flush signal then found pages of the NEW position queued and dropped them
+    /// (a hole right after the seek, up to the fresh-start burst).
+    #[tokio::test]
+    async fn gh247_seek_flush_drops_no_page_of_the_new_position() {
+        let (mut sink, srv, mut s, mut body) = relay_on_a_playing_sink().await;
+        write_raw(&mut sink, seek_chunk(3 * STEP, A, B));
+        write_raw(&mut sink, ogg_page(STEP, B, 30));
+        wait_for_page(&mut s, &mut body, B, STEP, LIMIT)
+            .await
+            .expect("the seek chunk and the first page of the new serial came through");
+        write_raw(&mut sink, ogg_page(2 * STEP, B, 30));
+        write_raw(&mut sink, ogg_page(3 * STEP, B, 30));
+        srv.flush_tx.send(1).expect("the relay holds the flush receiver");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        write_raw(&mut sink, ogg_page(4 * STEP, B, 30));
+        wait_for_page(&mut s, &mut body, B, 4 * STEP, LIMIT)
+            .await
+            .expect("the relay kept forwarding after the seek");
+        assert_eq!(
+            page_list(&body),
+            vec![
+                (A, 0),
+                (A, 0),
+                (A, STEP),
+                (A, 2 * STEP),
+                (A, 3 * STEP),
+                (B, 0),
+                (B, 0),
+                (B, STEP),
+                (B, 2 * STEP),
+                (B, 3 * STEP),
+                (B, 4 * STEP),
+            ],
+            "pages of the new position were dropped behind the seek chunk"
+        );
+        drop(sink);
+    }
+
+    /// Reads the body until it holds `n` bytes; false when it did not within `limit`.
+    async fn read_body_to(s: &mut tokio::net::TcpStream, body: &mut Vec<u8>, n: usize, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut chunk = [0u8; 4096];
+        while body.len() < n {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            match tokio::time::timeout(left, s.read(&mut chunk)).await {
+                Ok(Ok(k)) if k > 0 => body.extend_from_slice(&chunk[..k]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The fix is for OGG relays only. A PCM relay keeps its seek flush through the handler:
+    /// what is queued when the signal arrives is dropped, what comes after it is served.
+    #[tokio::test]
+    async fn gh247_seek_flush_still_drains_a_pcm_relay() {
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(16);
+        let srv = start_stream_server(
+            false,
+            pcm_rx,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(BurstArm::new()),
+        )
+        .await;
+        let (mut s, mut body, _t_get) = open_stream(srv.addr).await;
+        pcm_tx.try_send(Bytes::from(vec![1u8; 64])).expect("push");
+        assert!(read_body_to(&mut s, &mut body, 64, LIMIT).await, "the relay loop forwards live PCM");
+        pcm_tx.try_send(Bytes::from(vec![2u8; 64])).expect("push"); // queued when the flush arrives
+        pcm_tx.try_send(Bytes::from(vec![3u8; 64])).expect("push");
+        srv.flush_tx.send(1).expect("the relay holds the flush receiver");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pcm_tx.try_send(Bytes::from(vec![4u8; 64])).expect("push");
+        assert!(read_body_to(&mut s, &mut body, 128, LIMIT).await, "the relay kept forwarding after the flush");
+        let mut want = vec![1u8; 64];
+        want.extend(vec![4u8; 64]);
+        assert_eq!(body, want, "a PCM relay drops what was queued when the seek flush arrived");
+    }
+
+    fn queue_of(chunks: &[&[u8]]) -> (mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel::<Bytes>(16);
+        for c in chunks {
+            tx.try_send(Bytes::copy_from_slice(c)).expect("push");
+        }
+        (tx, rx)
+    }
+
+    /// The decision itself: an OGG queue is left alone, in order.
+    #[test]
+    fn gh247_seek_flush_drain_leaves_an_ogg_queue_alone() {
+        let old = ogg_page(3 * STEP, A, 30);
+        let seek = seek_chunk(4 * STEP, A, B);
+        let new = ogg_page(STEP, B, 30);
+        let (_tx, mut rx) = queue_of(&[&old, &seek, &new]);
+        assert_eq!(seek_flush_drain(&mut rx, true), 0, "an OGG relay drops nothing at a seek flush");
+        for want in [&old, &seek, &new] {
+            assert_eq!(rx.try_recv().ok().as_deref(), Some(&want[..]), "the queue is untouched and in order");
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The decision itself: a PCM queue is dropped whole, and counted.
+    #[test]
+    fn gh247_seek_flush_drain_empties_a_pcm_queue() {
+        let (_tx, mut rx) = queue_of(&[&[1u8; 8], &[2u8; 8], &[3u8; 8]]);
+        assert_eq!(seek_flush_drain(&mut rx, false), 3, "a PCM relay drops the queue");
+        assert!(rx.try_recv().is_err(), "nothing is left");
+    }
+
+    // ---- 101-08 RR10-WR-A2-1: the line of the seek flush ----
+    //
+    // The flush line is the only rig-observable of the GH #247 fix (a GET-first sm247 run writes
+    // `dropped_chunks=0` and plays on); tools/uat/extract-run.pl prints it in its own section by
+    // `/stream: seek flush `. A flush that dropped chunks (PCM) removes audio and is an INFO line
+    // like the other removers (overflow, skip filter, late hold, PCM drop); one that dropped
+    // nothing (OGG) stays DEBUG: the rig runs with diagnosticMode 1 (`spoton=debug`,
+    // Plugins/SpotOn/Unified/Daemon.pm), so the line reaches the rig's helper log either way.
+
+    /// The flush line, byte for byte.
+    #[test]
+    fn gh247_seek_flush_line_form() {
+        assert_eq!(
+            seek_flush_line(2, 3, 0),
+            "[spoton/unified] /stream: seek flush relay_gen=2 flush_gen=3 dropped_chunks=0"
+        );
+        assert_eq!(
+            seek_flush_line(7, 12, 41),
+            "[spoton/unified] /stream: seek flush relay_gen=7 flush_gen=12 dropped_chunks=41"
+        );
+    }
+
+    /// INFO only for a flush that dropped something.
+    #[test]
+    fn gh247_seek_flush_level_info_only_for_a_drop() {
+        assert_eq!(seek_flush_level(0), log::Level::Debug, "a flush that dropped nothing (OGG)");
+        assert_eq!(seek_flush_level(1), log::Level::Info, "a flush that dropped one chunk (PCM)");
+        assert_eq!(seek_flush_level(256), log::Level::Info, "a flush that dropped a full queue (PCM)");
+    }
+
+    /// Wiring guard: the relay loop writes the flush through both fns, once, and no inline copy
+    /// of the format is left in the production part.
+    #[test]
+    fn gh247_seek_flush_line_is_wired() {
+        let src = include_str!("unified.rs");
+        let production = src.split("#[cfg(test)]").next().expect("production part");
+        assert_eq!(
+            production
+                .matches("log::log!(seek_flush_level(dropped), \"{}\", seek_flush_line(my_relay_gen, new_gen, dropped));")
+                .count(),
+            1,
+            "the relay loop logs the flush through seek_flush_level and seek_flush_line"
+        );
+        assert_eq!(
+            production.matches("/stream: seek flush relay_gen=").count(),
+            1,
+            "the format lives in seek_flush_line only"
+        );
     }
 }

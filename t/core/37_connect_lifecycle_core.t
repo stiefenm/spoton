@@ -689,7 +689,8 @@ $INC{'Plugins/SpotOn/Soloist/Control.pm'}       = __FILE__;
 }
 
 my %role_src;
-for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _clearPausedSeekMark)) {
+# 101-04 (GH #247): _onPause and _onSeek call the pending-seek and guard-stop writers in their connectClaimGate chain
+for my $name (qw(_onPause _onLmsStop _bufferedSetVolume _onSeek _forwardLibrespotSeek _onPlaylistJump _accountKeyOf _perAccount _claimGroupPeers _clearPausedSeekMark _clearGuardStop _clearPendingSeek _setPendingSeek)) {
     ($role_src{$name}) = $connect =~ /(sub \Q$name\E \{.*?\n\})\n/s;
 }
 my $role_compiled = !grep { !defined } values %role_src;
@@ -709,6 +710,8 @@ $role_compiled &&= eval(
     . "sub _holdJumpLanded { return undef; }\n"
     . "sub _holdAdvancedPlaying { return 0; }\n"    # 90.2 review R2 CR-01 (_onLmsStop)
     . "sub _isDeadHistoryUrl { return 0; }\n"
+    # 101-04 (GH #247, D-09): _onSeek reads the stored last play URL when the claim is not held
+    . "sub lastConnectPlayUrl { return undef; }\n"
     . "sub _seekPositionFromRequest { return \$_[1]->getParam('_newvalue'); }\n"
     # a leftover direct HTTP send (the pre-84-07 route) counts as a POST
     . "sub _sendControlCommand { \$Slim::Networking::SimpleAsyncHTTP::NEW++; return; }\n"
