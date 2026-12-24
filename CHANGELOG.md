@@ -5,6 +5,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.1-beta.3] - 2026-12-24
+
+**Installing this beta.** This is the third beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta3 as an update over 4.2.1beta2. Restart LMS after the update. The changes are in the Spotify menus and apply to both backends, librespot and Soloist.
+
+### Fixed
+- **Library > Playlists: a click on a playlist opens that playlist, also on later pages of the list.** Before, a playlist could open or play a different one when a Spotify mix (Daily Mix, Discover Weekly, Release Radar) sat earlier in the library: these mixes are hidden from the list but were still counted.
+- **Add to playlist: the track goes to the playlist that was picked.** Before, it could go to another playlist, for the same reason, or when a playlist was created or removed in the Spotify app while the list was open. A pick that no longer matches the list on the screen adds nothing and shows "Could not add to playlist": open the list again and pick once more. This happens when the list has been open for more than 30 minutes, or when it was opened a second time for the same track after the playlists changed.
+- **Podcast episode lists: a click on an episode plays that episode.** Before, the episode above it could play, or the follow entry could open, when the list had been open for more than two minutes.
+
+### Changed
+- **The librespot helper stays version 4.2.1.** It is the same helper as in 4.2.1-beta.2.
+
+### Known issues
+- The known issues of 4.2.1-beta.2 below still apply.
+
 ## [4.2.1-beta.2] - 2026-12-24
 
 **Installing this beta.** This is the second beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta2 as an update over 4.2.1beta1. Restart LMS after the update. All changes are for librespot with Spotify Connect; Soloist is unchanged.

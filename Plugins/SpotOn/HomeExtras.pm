@@ -45,6 +45,13 @@ sub initPlugin {
     # wrapper strips `query` from what it memoizes and derives the relay again for every request from the
     # row's root args (_controlAddRelay), on a hit and on a miss alike, for every row (Playlists and Made
     # For You roots never relay by themselves).
+    # A click on row n of the home row is the root request (index n, quantity 1), so its reply has a memo
+    # slot of its own with its own 60 s. Such a slot must not outlive the listing it was clicked on: when a
+    # listing is fetched again (its slot ran out), the screen shows the rows of the new list, and a click
+    # slot kept from the list before it would open the playlist the OLDER listing had at that row (quick
+    # 261224-gww, review 2, IN-04). So a listing that is fetched drops the click slots of its row and
+    # player; the next click is asked of the feed, which answers it from the list of that listing. The
+    # listing slots of other blocks stay (blocks of one listing are fetched one after the other).
     my $withRelay = sub {
         my ($menu, $feedArgs) = @_;
         delete $menu->{query};
@@ -57,8 +64,11 @@ sub initPlugin {
     $args{feed} = sub {
         my ($client, $cb, $feedArgs) = @_;
 
-        my $cacheKey = join('_', $tag, ($client ? $client->id : ''), ($feedArgs->{index} // ''), ($feedArgs->{quantity} // ''));
+        my $player   = $client ? $client->id : '';
+        my $cacheKey = join('_', $tag, $player, ($feedArgs->{index} // ''), ($feedArgs->{quantity} // ''));
         my $cached = $_feedCache{$cacheKey};
+        my $clickOf  = "$tag\n$player";    # marks the click slots of this row and player
+        my $isClick  = (($feedArgs->{quantity} // '') eq '1') ? 1 : 0;
 
         if ($cached && time() - $cached->{ts} < 60) {
             $cb->($withRelay->(copyMenu($cached->{result}), $feedArgs));
@@ -74,7 +84,11 @@ sub initPlugin {
             my %shared = %$result;
             delete $shared{query};   # per request, never memoized
             my $filtered = { %shared, items => \@items };
-            $_feedCache{$cacheKey} = { ts => time(), result => copyMenu($filtered) };
+            if (!$isClick) {
+                # a listing was fetched again: the click replies of the listing before it go with it
+                delete @_feedCache{ grep { ($_feedCache{$_}{clickOf} // '') eq $clickOf } keys %_feedCache };
+            }
+            $_feedCache{$cacheKey} = { ts => time(), result => copyMenu($filtered), ($isClick ? (clickOf => $clickOf) : ()) };
             $cb->($withRelay->($filtered, $feedArgs));
         }, $feedArgs);
     };

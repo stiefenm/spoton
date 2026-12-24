@@ -36,7 +36,16 @@ use Scalar::Util qw(refaddr blessed);
 #   MEMO-1  a second same-key call within 60 s does not call the feed
 #   MEMO-2  another index or quantity calls the feed again (GH #133)
 #   MEMO-3  textarea items are filtered
+#   HX-1  a click (index n, quantity 1) repeated within 60 s is answered from the memo
+#   HX-2  after its listing was fetched again, a click gets the row the new listing shows
+#   HX-3  that drops the click slots of this home row and player only
+#   HX-4  a listing fetched for another block leaves the listing slots alone
 # ============================================================
+
+# A movable clock for the HX cells (the idiom of t/librespot/80_audiokey_attribution.t); unset,
+# time() is the real clock. Installed before HomeExtras.pm is loaded, so its time() calls see it.
+our $FAKE_NOW;
+BEGIN { *CORE::GLOBAL::time = sub () { defined $main::FAKE_NOW ? $main::FAKE_NOW : CORE::time() }; }
 
 my $test_dir    = dirname(abs_path($0));
 my $project_dir = dirname(dirname($test_dir));
@@ -84,6 +93,7 @@ unshift @INC, $stub_dir, $project_dir;
 }
 
 my %CALLS;
+my %GEN;    # tag => generation of the list the generic fake of that row returns (HX cells)
 my @PLAYLISTS = map { "PL$_" } 0 .. 4;
 my $QTY       = 25000;
 
@@ -164,13 +174,14 @@ my $QTY       = 25000;
         return sub {
             my ($client, $cb, $args) = @_;
             $CALLS{$tag}++;
+            my $gen = $GEN{$tag} ? " g$GEN{$tag}" : '';    # another list after the library changed
             $cb->({
                 title   => $tag,
                 actions => { more => { cmd => ['a', 'b'] } },
                 items   => [
-                    { name => "$tag one", type => 'audio', url => "spoton://track:1",
+                    { name => "$tag one$gen", type => 'audio', url => "spoton://track:1",
                       actions => { go => { params => [1, 2] } } },
-                    { name => "$tag two", type => 'link', url => sub { $_[1]->({ items => [] }) },
+                    { name => "$tag two$gen", type => 'link', url => sub { $_[1]->({ items => [] }) },
                       items => [ { name => 'inline', actions => { x => { y => [3] } } } ] },
                     { name => "$tag hint", type => 'textarea' },
                 ],
@@ -413,6 +424,68 @@ for my $tag (qw(MainMenu Playlists RecentlyPlayed TopTracks MadeForYou)) {
     my $left = scalar grep { ($_->{type} || '') eq 'textarea' } @{ $res->{items} };
     ok($raw_text >= 1 && $left == 0 && @{ $res->{items} } == @{ $raw->{items} } - $raw_text,
         'MEMO-3: textarea items are filtered from the returned tree');
+}
+
+# ---- HX: a click reply does not outlive its listing (quick 261224-gww, review 2, IN-04) ----
+# A click on row n of a home row is the root request (index n, quantity 1). LMS reads
+# items->[n - offset] of the reply.
+sub row_name {
+    my ($res, $n) = @_;
+    my $row = ($res && ref $res->{items} eq 'ARRAY') ? $res->{items}[ $n - ($res->{offset} || 0) ] : undef;
+    return ref $row eq 'HASH' ? ($row->{name} // '(no name)') : '(no row)';
+}
+
+{
+    my $client = FakeClient->new('00:00:00:00:00:40');
+    my $other  = FakeClient->new('00:00:00:00:00:41');
+    my $t0     = CORE::time();
+    local $FAKE_NOW = $t0;
+    %CALLS = ();
+    %GEN   = ();
+
+    my $list1 = call_feed('Playlists', $client, { index => 0, quantity => 10, params => {} });
+    $FAKE_NOW = $t0 + 50;
+    my $click1 = call_feed('Playlists', $client, { index => 1, quantity => 1, params => {} });
+    call_feed('Playlists', $client, { index => 0, quantity => 1, params => {} });         # a click on another row
+    call_feed('Playlists', $other, { index => 1, quantity => 1, params => {} });          # the same click on another player
+    call_feed('RecentlyPlayed', $client, { index => 1, quantity => 1, params => {} });    # the same click on another home row
+    my $calls = $CALLS{Playlists} || 0;
+    $FAKE_NOW = $t0 + 55;
+    my $click1b = call_feed('Playlists', $client, { index => 1, quantity => 1, params => {} });
+    my $after   = $CALLS{Playlists} || 0;
+    ok($calls == 4 && $after == 4 && row_name($click1b, 1) eq row_name($list1, 1) && row_name($click1, 1) eq 'Playlists two',
+        "HX-1: a click repeated within 60 s, with no new listing, is answered from the memo (calls $calls, $after)");
+
+    # the library changes, and the home row is listed again after its 60 s
+    $GEN{Playlists} = 2;
+    $FAKE_NOW = $t0 + 65;
+    my $list2 = call_feed('Playlists', $client, { index => 0, quantity => 10, params => {} });
+    $FAKE_NOW = $t0 + 70;    # the click slot of row 1 is 20 s old
+    my $click2 = call_feed('Playlists', $client, { index => 1, quantity => 1, params => {} });
+    ok(row_name($list2, 1) eq 'Playlists two g2' && row_name($click2, 1) eq row_name($list2, 1),
+        'HX-2: after its listing was fetched again, the click on row 1 gets the row the new listing shows (listing: '
+        . row_name($list2, 1) . ', click: ' . row_name($click2, 1) . ')');
+
+    my $pl = $CALLS{Playlists} || 0;
+    my $rp = $CALLS{RecentlyPlayed} || 0;
+    call_feed('Playlists', $other, { index => 1, quantity => 1, params => {} });
+    call_feed('RecentlyPlayed', $client, { index => 1, quantity => 1, params => {} });
+    my ($pl2, $rp2) = ($CALLS{Playlists} || 0, $CALLS{RecentlyPlayed} || 0);
+    ok($pl2 == $pl && $rp2 == $rp,
+        "HX-3: the click slots of another player and of another home row stay (calls Playlists $pl, $pl2; RecentlyPlayed $rp, $rp2)");
+}
+
+{
+    my $client = FakeClient->new('00:00:00:00:00:42');
+    %CALLS = ();
+    %GEN   = ();
+    call_feed('Playlists', $client, { index => 0,  quantity => 10, params => {} });
+    call_feed('Playlists', $client, { index => 10, quantity => 10, params => {} });
+    my $two = $CALLS{Playlists} || 0;
+    call_feed('Playlists', $client, { index => 0,  quantity => 10, params => {} });
+    my $three = $CALLS{Playlists} || 0;
+    ok($two == 2 && $three == 2,
+        "HX-4: a listing fetched for another block leaves the listing slots alone (calls $two, $three)");
 }
 
 done_testing();

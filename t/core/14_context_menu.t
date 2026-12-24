@@ -1645,7 +1645,13 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
 #   WR02-3  _playlistFeed: fill, XMLBrowser-style writes, slice -> clean item
 #   WR02-4  _artistAlbumsFeed: the review's fill, single walk, slice
 #   WR02-S  no direct cache assignment or inline slice outside the two helpers;
-#           10 store and 8 slice call sites
+#           9 store, 6 keep and 10 slice call sites (quick 261224-gww review
+#           WR-02: the three sites of _userPlaylistsFeed and _showFeed keep their list
+#           through _playAllCacheKeep, which stores a complete list only; its own
+#           store call is one of the 9, and a failed listing of _userPlaylistsFeed
+#           drops the older list through it. WR-01: the add-to-playlist picker keeps
+#           the list it showed, two keep sites. IN-03: the slice sites are pinned to their
+#           number too, so a reply built without the slice helper is noticed)
 # ============================================================
 {
     require Scalar::Util;
@@ -1754,8 +1760,8 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
         open(my $pfh, '<', "$project_dir/Plugins/SpotOn/Plugin.pm") or die "Cannot read Plugin.pm: $!";
         my @lines = <$pfh>;
         close $pfh;
-        my ($sub, @direct, @inline, $stores, $slices) = ('');
-        $stores = $slices = 0;
+        my ($sub, @direct, @inline, $stores, $keeps, $slices) = ('');
+        $stores = $keeps = $slices = 0;
         for my $i (0 .. $#lines) {
             my $l = $lines[$i];
             next if $l =~ /^\s*#/;
@@ -1765,10 +1771,11 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
             push @inline, ($i + 1) . ": $l" if !$in_helper && $l =~ /\@\{\s*\$cached->\{items\}\s*\}\[/;
             next if $l =~ /^sub\s/;
             $stores++ if $l =~ /_playAllCacheStore\(/;
+            $keeps++  if $l =~ /_playAllCacheKeep\(/;
             $slices++ if $l =~ /_playAllCacheSlice\(/;
         }
-        ok(!@direct && !@inline && $stores == 10 && $slices >= 8,
-            "WR02-S: Plugin.pm has no direct %_playAllItemCache assignment or inline slice outside the helpers; store calls=$stores (want 10), slice calls=$slices (want 8)")
+        ok(!@direct && !@inline && $stores == 9 && $keeps == 6 && $slices == 10,
+            "WR02-S: Plugin.pm has no direct %_playAllItemCache assignment or inline slice outside the helpers; store calls=$stores (want 9), keep calls=$keeps (want 6), slice calls=$slices (want 10)")
             or diag("direct assignments:\n" . join('', @direct) . "inline slices:\n" . join('', @inline));
     }
 }

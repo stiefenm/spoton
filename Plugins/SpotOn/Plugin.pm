@@ -28,11 +28,15 @@ use constant SPOTON_CACHE_VERSION  => 4;       # Bump to flush all SpotOn cache 
 use constant FLUSH_BATCH           => 50;      # Items per event-loop tick in _flushDeferredMeta (FIX-01)
 use constant MAX_RECENT_SEARCHES   => 50;      # Maximum stored search history entries
 use constant SEARCH_LIST_TTL       => 300;     # 79-58: search list / overview cache, the browse data TTL
+use constant PICK_LIST_TTL         => 1800;    # 261224-gww: how long the add-to-playlist picker knows the list a screen showed
 
 my $prefs = preferences('plugin.spoton');
 my $cache = Slim::Utils::Cache->new('spoton', SPOTON_CACHE_VERSION);
 
 my %_playAllItemCache;
+# 261224-gww (review 2, WR-01): what the add-to-playlist picker showed, see SpotOnAddToPlaylist.
+# account => { "<player id>|<track URI>" => [ { ids => [playlist id per row], rows => [[from, to], ...], ts => time }, ... ] }
+my %_pickShown;
 my %_pauseRequestedAt;
 # 79-32 (D-27): [playlist index, url] of the playing song at the moment the guard armed, per player id; compared in
 # _pauseGuardCheck so a pause is never re-applied once the song changed after the pause request.
@@ -41,9 +45,18 @@ my %_pauseRequestedSong;
 my %_clockWait;
 # 261112-d2m WR-01: master id -> weak ref to the song object of the last newsong (a repeated newsong carries the same object)
 my %_clockLastSong;
+# An entry lives 120 s, or the lifetime it carries (the list of the add-to-playlist picker).
 sub _evictPlayAllCache {
     my $now = time();
-    delete @_playAllItemCache{ grep { $now - $_playAllItemCache{$_}{ts} > 120 } keys %_playAllItemCache };
+    delete @_playAllItemCache{ grep {
+        $now - $_playAllItemCache{$_}{ts} > ($_playAllItemCache{$_}{ttl} // 120)
+    } keys %_playAllItemCache };
+    for my $acct (keys %_pickShown) {
+        for my $who (keys %{ $_pickShown{$acct} }) {
+            delete $_pickShown{$acct}{$who} unless _pickShownAlive($acct, $who);
+        }
+        delete $_pickShown{$acct} unless %{ $_pickShown{$acct} };
+    }
 }
 
 # 87.1-02 (WR-02): the play-all cache never hands out a live item. XMLBrowser writes
@@ -57,8 +70,28 @@ sub _playAllCacheStore {
     return $_playAllItemCache{$key} = { items => copyMenu($itemsRef), ts => time() };
 }
 
+# _playAllCacheKeep($key, $itemsRef, $complete): the list a listing was answered from, as the
+# entry to slice. A complete list is kept through _playAllCacheStore. A list that is not complete
+# (cut short by an error on a later page) or that is empty is not kept, and the list kept before
+# it is dropped with it: a later block or a click then fetches again instead of reading a cut list
+# or a list older than the listing on the screen (quick 261224-gww, review WR-02).
+# The caller says whether the fetch was complete (no error); that an empty list is not kept is
+# decided here, for every caller alike (review 2, IN-01).
+# $ttl (optional): the lifetime of the kept entry in seconds, when it is not the 120 s of the cache.
+sub _playAllCacheKeep {
+    my ($key, $itemsRef, $complete, $ttl) = @_;
+    if ($complete && @$itemsRef) {
+        my $entry = _playAllCacheStore($key, $itemsRef);
+        $entry->{ttl} = $ttl if $ttl;
+        return $entry;
+    }
+    delete $_playAllItemCache{$key};
+    return { items => $itemsRef };
+}
+
 # _playAllCacheSlice($cached, $offset, $qty): the {items, offset, total} reply for a cache hit,
-# with copies of the sliced items. The caller has checked $offset < number of cached items.
+# with copies of the sliced items. Works on any hash with an items list. An $offset past the
+# end gives an empty slice with the offset asked for.
 sub _playAllCacheSlice {
     my ($cached, $offset, $qty) = @_;
     my $end = $offset + $qty - 1;
@@ -1331,8 +1364,56 @@ sub _followCacheKey {
 # ============================================================
 
 # SpotOnAddToPlaylist($client, $cb, $params, $args)
-# GH #157: bounded multi-page fill so the picker lists up to a full
-# JiveLite 210-item block instead of stalling at one API page (JVL-04).
+# The picker lists the library playlists without the Made-For-You mixes and without entries
+# that have no id. It fetches the whole library list, drops those entries and replies a slice
+# of what is left, so offset and total count the rows the picker shows (the numbering rule: see
+# _userPlaylistsFeed, quick 261224-gww).
+# GH #157: a block of quantity q is full whenever q rows remain (JiveLite asks for 210, JVL-04).
+#
+# A pick is a write (review WR-01, review 2 WR-01). LMS sends it as (index n, quantity 1), reads
+# the one row of the reply and calls its action. The request names the row by its number only,
+# so the picker has to know which playlist the asking screen showed at row n:
+# - The list of the last listing from row 0 is kept per account (plain entries: id, name, image,
+#   line2) for PICK_LIST_TTL. A listing from row 0 is always fetched and replaces it; a later
+#   block reads it. The rows are built per request, because they carry the track URI and the
+#   account of the asking call.
+# - Every reply with rows is noted in %_pickShown under the account, the player and the track of
+#   the request, with the playlist id of every row of its list and the rows it showed, for
+#   PICK_LIST_TTL. Player and track are all LMS sends of the asking screen.
+#   What is noted has to be what the screen got (review 3, WR-01). A control client without
+#   feedMode that asks a block (index, quantity) is not handed the whole reply: LMS asks the feed
+#   for (index - 10, quantity + 10) and passes on the rows from the client's index
+#   (Slim/Control/XMLBrowser.pm, "hack to allow for some CM entries"). So of a reply to a control
+#   request that starts past row 0 the first 10 rows are not noted; the block before showed them.
+#   The feed sees isControl, it does not see feedMode: a control client WITH feedMode that pages
+#   the picker gets the first 10 rows of every later block refused. None is known.
+#   Not covered: a control block that starts at row 1 .. 10 is asked from row 0 and looks like a
+#   listing, so the rows before its index are noted with it. No client with such blocks is known.
+# - A pick of row n is answered with the row of the kept list when at least one noted reply
+#   showed row n to this player and track, and every noted reply that showed row n to them had
+#   the playlist the kept list has there. Else the pick cannot be shown to mean one playlist. It
+#   then gets a row whose action writes nothing and replies PLUGIN_SPOTON_ADD_TO_PLAYLIST_ERROR
+#   (user decision 2026-12-24), and what was noted for this player and track is forgotten, so
+#   the list has to be opened again before the next pick. A pick never fetches.
+# So nothing is written: after PICK_LIST_TTL, after an LMS restart, after a listing that failed,
+# for a row no reply showed, and when the picker of the same track on the same player was listed
+# again with another playlist at that row (the row is refused once, opening the list again
+# clears it). The picker of another track or on another player does not disturb a pick: its
+# replies are noted under their own player and track.
+# Not detectable, because two such screens send the same requests: two controllers that show the
+# picker of the SAME track on the SAME player with different lists. After one of them was
+# refused and listed again, a pick from the other, older screen is taken for a pick on the new
+# list.
+# (index 0, quantity 1) is always read as a pick of row 0. A client that listed the picker with
+# quantity 1 would get the error entry. One such case is known (review 3, IN-01): the classic web
+# UI asks a page with the server setting "items per page" as its quantity
+# (Slim/Web/XMLBrowser.pm), and the setting accepts 1. Every page of the picker is then the
+# refusing row. The feed cannot tell that listing from a pick, and the refusal is the safe
+# reading. No client of the control path that was read lists with quantity 1 (Material 6.4.9,
+# Squeezer from 2.0.0 on).
+# The other request shapes the feed cannot tell apart (see _userPlaylistsFeed: a block asked as
+# (index 0, quantity + index), a later block asked before block 0) are noted like any reply, so
+# a pick of a row that two replies showed with different playlists is refused.
 sub SpotOnAddToPlaylist {
     my ($client, $cb, $params, $args) = @_;
 
@@ -1343,39 +1424,155 @@ sub SpotOnAddToPlaylist {
     my $offset = $params->{index} || 0;
     my $qty    = $params->{quantity} || 200;
 
+    my $acct    = $accountId // '';
+    my $pickKey = "addToPlaylist:$acct";
+    my $who     = ($client ? $client->id : '') . '|' . $spotifyUri;
+
+    # $reply->($list): the rows of the requested slice of $list, an entry with a list of plain
+    # entries; the rows of a listing or a block are noted as shown to $who
+    my $reply = sub {
+        my ($list) = @_;
+        my $slice = _playAllCacheSlice($list, $offset, $qty);
+        # A control client without feedMode asks a later block 10 rows before its own index and
+        # is handed the rows from its index on (see the header). The 10 rows before it are on its
+        # screen from the block before and stay noted there (review 3, WR-01).
+        my $lead = ($params->{isControl} && $offset > 0) ? 10 : 0;
+        _pickShownNote($acct, $who, $list, $offset + $lead, scalar(@{ $slice->{items} }) - $lead) if $qty != 1;
+        $_ = {
+            name        => $_->{name} // '',
+            url         => \&_doAddToPlaylist,
+            passthrough => [{ playlistId => $_->{id}, playlistName => $_->{name}, spotifyUri => $spotifyUri, accountId => $accountId }],
+            image       => $_->{image},
+            line2       => $_->{line2},
+            type        => 'link',
+        } for @{ $slice->{items} };
+        $cb->($slice);
+    };
+
+    # the kept list, when it is alive and reaches the index asked
+    my $kept = $_playAllItemCache{$pickKey};
+    undef $kept unless $kept && time() - $kept->{ts} < PICK_LIST_TTL && $offset < scalar @{ $kept->{items} };
+
+    # a pick: the row its screen showed, or the row that refuses (see the header)
+    if ($qty == 1) {
+        if ($kept && _pickRowShown($acct, $who, $kept, $offset)) {
+            $reply->($kept);
+            return;
+        }
+        delete $_pickShown{$acct}{$who};
+        main::INFOLOG && $log->is_info && $log->info("add to playlist: the pick of row $offset is refused, the list has to be opened again");
+        $cb->({
+            items  => [{ name => cstring($client, 'PLUGIN_SPOTON_ADD_TO_PLAYLIST_ERROR'), url => \&_refuseAddToPlaylist, type => 'link' }],
+            offset => $offset,
+            total  => $offset + 1,
+        });
+        return;
+    }
+
+    # a later block of a listing whose list is still kept
+    if ($kept && $offset > 0) {
+        $reply->($kept);
+        return;
+    }
+
     _fetchPages({
         accountId   => $accountId,
         apiFn       => sub {
-            my ($acct, $params2, $cb2) = @_;
-            Plugins::SpotOn::API::SpClient->getUserPlaylists($acct, $params2, $cb2);
+            my ($acct2, $params2, $cb2) = @_;
+            Plugins::SpotOn::API::SpClient->getUserPlaylists($acct2, $params2, $cb2);
         },
         pageLimit   => Plugins::SpotOn::API::SpClient->pageLimit('library'),
-        startOffset => $offset,
-        maxItems    => $qty,
         done        => sub {
-            my ($allItems, $err, $total) = @_;
+            my ($allItems, $err) = @_;
             if (!@$allItems && $err) {
+                # a failed listing from row 0: the list kept before is not the one on the screen
+                # any more. A failed later block leaves it (review 2, IN-02).
+                _playAllCacheKeep($pickKey, [], 0) if $offset == 0;
                 $cb->({ items => [{ name => cstring($client, 'PLUGIN_SPOTON_NO_RESULTS'), type => 'textarea' }] });
                 return;
             }
 
-            my @items;
+            my @plain;
             for my $pl (@$allItems) {
                 next unless $pl && $pl->{id};
                 next if _isMadeForYou($pl);
-                push @items, {
-                    name        => $pl->{name} // '',
-                    url         => \&_doAddToPlaylist,
-                    passthrough => [{ playlistId => $pl->{id}, playlistName => $pl->{name}, spotifyUri => $spotifyUri, accountId => $accountId }],
-                    image       => _largestImage($pl->{images}) || 'html/images/playlists.png',
-                    line2       => ($pl->{owner} || {})->{display_name} // '',
-                    type        => 'link',
+                push @plain, {
+                    id    => $pl->{id},
+                    name  => $pl->{name},
+                    image => _largestImage($pl->{images}) || 'html/images/playlists.png',
+                    line2 => ($pl->{owner} || {})->{display_name} // '',
                 };
             }
 
-            $cb->({ items => \@items, offset => $offset, total => $total });
+            # a list cut short by an error on a later page is answered but not kept; only a
+            # listing from row 0 drops the list kept before it
+            $reply->(($err && $offset > 0)
+                ? { items => \@plain }
+                : _playAllCacheKeep($pickKey, \@plain, !$err, PICK_LIST_TTL));
         },
     });
+}
+
+# _pickShownAlive($acct, $who): what is noted for $who and not older than PICK_LIST_TTL
+sub _pickShownAlive {
+    my ($acct, $who) = @_;
+    my $recs = ($_pickShown{$acct} || {})->{$who} or return ();
+    my $now  = time();
+    @$recs = grep { $now - $_->{ts} < PICK_LIST_TTL } @$recs;
+    return @$recs;
+}
+
+# _pickShownNote($acct, $who, $list, $from, $count): a reply showed $who the rows $from ..
+# $from + $count - 1 of $list (an entry with a list of plain entries). One record per list
+# content, so the blocks of one listing share it.
+sub _pickShownNote {
+    my ($acct, $who, $list, $from, $count) = @_;
+    return unless $count > 0;
+    my @ids  = map { $_->{id} } @{ $list->{items} };
+    my $sig  = join(',', @ids);
+    my $to   = $from + $count - 1;
+    my ($rec) = grep { join(',', @{ $_->{ids} }) eq $sig } _pickShownAlive($acct, $who);
+    if (!$rec) {
+        $rec = { ids => \@ids, rows => [] };
+        push @{ $_pickShown{$acct}{$who} }, $rec;
+    }
+    $rec->{ts} = time();
+    push @{ $rec->{rows} }, [ $from, $to ] unless grep { $_->[0] <= $from && $to <= $_->[1] } @{ $rec->{rows} };
+    return;
+}
+
+# _pickRowShown($acct, $who, $kept, $n): true when row $n of $kept is the playlist every reply
+# noted for $who showed at row $n, and at least one such reply is noted
+sub _pickRowShown {
+    my ($acct, $who, $kept, $n) = @_;
+    my $id      = $kept->{items}[$n]{id};
+    my @showedN = grep {
+        my $rec = $_;
+        scalar grep { $_->[0] <= $n && $n <= $_->[1] } @{ $rec->{rows} };
+    } _pickShownAlive($acct, $who);
+    return 0 unless @showedN;
+    return (grep { $_->{ids}[$n] ne $id } @showedN) ? 0 : 1;
+}
+
+# _refuseAddToPlaylist($client, $cb): the action of the row a pick gets when it cannot be shown
+# to mean one playlist. Writes nothing; replies the text _doAddToPlaylist replies on an error.
+# After a refusal no pick on the list still on the screen can work, so the reply leads out of the
+# picker like the reply of a successful add: nextWindow => 'grandparent' (review 3, WR-02). The
+# next attempt then starts from the track menu and lists the picker again.
+# How far that reaches (read, not looked at on a screen): LMS puts nextWindow on the go action
+# of the row (Slim/Control/XMLBrowser.pm, "Bug 13247"), so it acts when the user selects the row
+# of the reply, not by itself. Material shows the reply as a page with this row; a click on it
+# shows the text as a message and goes back past the picker, the back arrow still returns to the
+# picker. The classic web UI ignores nextWindow. The player display calls the row it holds and
+# never gets this reply.
+# No type key: LMS gives a row of type text no action and shows a textarea as no row at all, so
+# nextWindow would not reach the client.
+sub _refuseAddToPlaylist {
+    my ($client, $cb) = @_;
+    $cb->({ items => [{
+        name       => cstring($client, 'PLUGIN_SPOTON_ADD_TO_PLAYLIST_ERROR'),
+        nextWindow => 'grandparent',
+    }] });
 }
 
 sub _doAddToPlaylist {
@@ -2424,9 +2621,32 @@ sub _playAllTruncated {
 
 # _userPlaylistsFeed($client, $callback, $args)
 # Fetches user's playlists, excluding Made-For-You playlists (per D-03).
-# Note: total from API includes Made-For-You playlists so displayed count may be
-# slightly off — this is an accepted limitation documented in the plan (must_haves).
-# Play-all detection (GH #121): same pattern as _artistAlbumsFeed — fetch all pages
+# Row numbering (quick 261224-gww): LMS numbers the rows of a reply offset + 0, offset + 1, ...
+# On a click or a play of row n it calls the feed again with index = n and quantity 1 and reads
+# items at n - offset. So every branch answers in ONE list, the library list without the
+# Made-For-You entries: offset is the requested index in that list and total its length. A
+# reply in the raw library list (hidden entries counted) opened or played another playlist
+# from the first hidden entry on.
+# Freshness (review WR-03): a listing from row 0 (index 0, more than one row asked) is always
+# fetched, so it is as old as SpClient's library list at most (60 s) and it reaches the list
+# SpClient rebuilds after a budget-cut cover run. The kept list answers only what has to number
+# like that listing: its later blocks (index > 0) and its clicks (quantity 1), for 120 s.
+# The feed sees of a request its index and its quantity, nothing else (review 2, IN-02). So:
+# - (index 0, quantity 1) is read as a click on row 0 and answered from the kept list. A client
+#   that asks it to learn the count gets the count of the kept list, up to 120 s old.
+# - A control client without feedMode asks a block that starts at row 1 .. 10 as (index 0,
+#   quantity + index) (Slim/Control/XMLBrowser.pm, "hack to allow for some CM entries"). It is
+#   read as a listing from row 0: fetched, and it replaces the kept list.
+# - A client that opens the list at a remembered position asks a later block before block 0.
+#   The later block is read from the list of the listing before, block 0 then replaces it. When
+#   the library changed in between, the screen holds rows of two lists and the clicks follow
+#   the newer one.
+# - Only a listing from row 0 that fails or is cut short drops the kept list. A later block or
+#   a click that had to be fetched (the kept list did not reach its index) and fails leaves it:
+#   the screen still shows the listing that list belongs to.
+# A click whose fetch fails gets a row at the index it asked that holds the text row, so the
+# level it opens shows the text; a row at index 0 would not be read (review 2, IN-03).
+# Play-all detection (GH #121): same pattern as _artistAlbumsFeed - fetch all pages
 # when quantity >= 500 to avoid LMS serving undef slots from cache.
 sub _userPlaylistsFeed {
     my ($client, $callback, $args) = @_;
@@ -2444,6 +2664,12 @@ sub _userPlaylistsFeed {
         Plugins::SpotOn::API::SpClient->getUserPlaylists($acct, $params, $cb);
     };
 
+    # a later block or a click of a listing whose list is still kept and reaches the index asked
+    my $kept     = $_playAllItemCache{$cacheKey};
+    my $fromKept = ($kept && ($offset > 0 || $qty == 1)
+        && time() - $kept->{ts} < 120 && $offset < scalar @{ $kept->{items} }) ? 1 : 0;
+    my $isListing = ($offset == 0 && $qty != 1) ? 1 : 0;    # a listing from row 0
+
     if ($isPlayAll && $offset == 0) {
         _fetchAllPages({
             accountId    => $accountId,
@@ -2454,39 +2680,53 @@ sub _userPlaylistsFeed {
                 my ($allItems, $err) = @_;
                 my @user  = grep { !_isMadeForYou($_) } @{$allItems};
                 my @items = map  { _playlistItem($client, $_) } @user;
+                # kept only when complete: not a list cut short by an error (the text row of an
+                # empty list is added after the keep)
+                _playAllCacheKeep($cacheKey, \@items, !$err);
                 if (!@items) {
                     push @items, _authRequiredItem($client, $accountId, $err);
                 }
-                _playAllCacheStore($cacheKey, \@items);
                 $callback->({ items => \@items });
             },
         });
-    } elsif (my $cached = $_playAllItemCache{$cacheKey}) {
-        if (time() - $cached->{ts} < 120 && $offset < scalar @{$cached->{items}}) {
-            $callback->(_playAllCacheSlice($cached, $offset, $qty));
-            return;
-        }
-        delete $_playAllItemCache{$cacheKey};
-        goto &_userPlaylistsFeed;
+    } elsif ($fromKept) {
+        $callback->(_playAllCacheSlice($kept, $offset, $qty));
     } else {
-        # Bounded multi-page fill for fixed-size block clients (GH #157).
-        _fetchPages({
+        # A listing from row 0, or a later block or click with no list to read (none kept, older
+        # than 120 s, or shorter than the index asked): fetch the whole library list as the
+        # play-all branch does, filter it, keep it in the place of the older one and reply the
+        # requested slice of it (see the header: row numbering, freshness). getUserPlaylists
+        # slices one in-memory list, so the whole list costs no further Spotify request. GH #157:
+        # a block of quantity q is full whenever q rows remain. This branch answers directly and
+        # never re-enters the feed: an index past the end ends with one empty reply.
+        _fetchAllPages({
             accountId    => $accountId,
             apiFn        => $apiFn,
             pageLimit    => Plugins::SpotOn::API::SpClient->pageLimit('library'),
-            startOffset  => $offset,
-            maxItems     => $qty,
             extractItems => sub { $_[0]->{items} || [] },
             done         => sub {
-                my ($allItems, $err, $total) = @_;
-                if (!@$allItems && $err) {
-                    $callback->({ items => [ _authRequiredItem($client, $accountId, $err) ] });
-                    return;
-                }
+                my ($allItems, $err) = @_;
                 # D-03: Exclude Made-For-You playlists from Library Playlists
                 my @user  = grep { !_isMadeForYou($_) } @{$allItems};
                 my @items = map  { _playlistItem($client, $_) } @user;
-                $callback->({ items => \@items, offset => $offset, total => $total });
+
+                # Nothing to answer with: the fetch failed, or it was cut short before the row a
+                # click asked. A failed listing from row 0 drops the list kept before it (that
+                # list is not the one on the screen any more); a block or a click leaves it.
+                if ($err && ($qty == 1 ? $offset > $#items : !@$allItems)) {
+                    _playAllCacheKeep($cacheKey, [], 0) if $isListing;
+                    my $text = _authRequiredItem($client, $accountId, $err);
+                    $callback->($qty == 1
+                        ? { items => [ { name => $text->{name}, items => [ $text ] } ], offset => $offset, total => $offset + 1 }
+                        : { items => [ $text ] });
+                    return;
+                }
+                # a list cut short by an error on a later page is answered but not kept; only a
+                # listing from row 0 drops the list kept before it
+                my $list = ($err && !$isListing)
+                    ? { items => \@items }
+                    : _playAllCacheKeep($cacheKey, \@items, !$err);
+                $callback->(_playAllCacheSlice($list, $offset, $qty));
             },
         });
     }
@@ -2627,7 +2867,14 @@ sub _showItem {
 # Play-all detection: if quantity is undef (CLI/Material Skin "Play now") OR
 # $qty >= 500 (Classic/Web UI "Play All"), AND $offset == 0, fetches ALL episodes
 # via _fetchAllPages (Option D, Phase 54 Plan 04).
-# In play-all mode, the Follow button is excluded (not a playable item).
+# Row numbering (quick 261224-gww, the rule: see _userPlaylistsFeed): with a follow row every
+# reply numbers the rows of one list, the follow row at row 0 and episode k at row k + 1. The
+# paged reply and a slice of the kept list report total = episodes + 1. The play-all reply has
+# an ignore row in the place of the follow row (not a playable item) and no total: LMS skips an
+# ignore row, keeps its number and lowers the count it reports by one (the item loop of
+# Slim/Control/XMLBrowser.pm), so the episodes carry the numbers the other branches use and a
+# control client reads count = episodes from that reply. The count thus differs by one between
+# the play-all reply and the other replies, the row numbers do not (review IN-02).
 sub _showFeed {
     my ($client, $callback, $args, $passthrough) = @_;
 
@@ -2649,8 +2896,19 @@ sub _showFeed {
         Plugins::SpotOn::API::SpClient->getShowEpisodes($acct, $showId, $params, $cb);
     };
 
+    # the follow row at row 0: one construction for the paged branch and the kept play-all list
+    my $followItem = sub {
+        return {
+            name        => cstring($client, 'PLUGIN_SPOTON_MANAGE_FOLLOW'),
+            url         => \&SpotOnManageFollow,
+            passthrough => [{ showUri => $showUri, accountId => $accountId }],
+            type        => 'link',
+            icon        => '/html/images/playlistadd.png',
+        };
+    };
+
     if ($isPlayAll && $offset == 0) {
-        # Play-all mode: fetch all episodes via full pagination, no Follow button
+        # Play-all mode: fetch all episodes via full pagination
         my $showCtx = { images => $showImages, id => $showId, uri => $showUri, name => $passthrough->{showName} // '' };
         _fetchAllPages({
             accountId    => $accountId,
@@ -2663,7 +2921,17 @@ sub _showFeed {
                 if (!@items) {
                     push @items, _authRequiredItem($client, $accountId, $err);
                 }
-                _playAllCacheStore($showCacheKey, \@items);
+                # The kept list is numbered like the paged branch (follow row at row 0), so a
+                # slice of it numbers its rows the same way. The reply has an ignore row in that
+                # place, as the search feeds use it (R-4): no url, no play, never queued.
+                my @kept = @items;
+                if ($hasFollowItem && @{$allItems}) {
+                    unshift @kept,  $followItem->();
+                    unshift @items, { ignore => 1 };
+                }
+                # kept only when complete: not a list cut short by an error, and not the text row
+                # (@kept holds it when the show has no episode, so the test is on the episodes)
+                _playAllCacheKeep($showCacheKey, \@kept, (@{$allItems} && !$err) ? 1 : 0);
                 $callback->({ items => \@items });
             },
         });
@@ -2700,13 +2968,7 @@ sub _showFeed {
                 }
 
                 if ($hasFollowItem && $offset == 0) {
-                    unshift @items, {
-                        name        => cstring($client, 'PLUGIN_SPOTON_MANAGE_FOLLOW'),
-                        url         => \&SpotOnManageFollow,
-                        passthrough => [{ showUri => $showUri, accountId => $accountId }],
-                        type        => 'link',
-                        icon        => '/html/images/playlistadd.png',
-                    };
+                    unshift @items, $followItem->();
                 }
 
                 my $advertisedTotal = ($total // 0) + ($hasFollowItem ? 1 : 0);
