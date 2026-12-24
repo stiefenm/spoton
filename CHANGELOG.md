@@ -5,6 +5,22 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.1-beta.2] - 2026-12-24
+
+**Installing this beta.** This is the second beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta2 as an update over 4.2.1beta1. Restart LMS after the update. All changes are for librespot with Spotify Connect; Soloist is unchanged.
+
+### Fixed
+- **librespot with PCM and Spotify Connect: after a pause, in the Spotify app or in LMS, the player's buffer is filled again when playback resumes.** Before, every pause used up about a third of a second of the buffer and nothing refilled it, so after a few pauses the player ran with almost no reserve. The same applies to a Next after pauses. On our test setup the buffer no longer shrinks from pause to pause. OGG is not changed. Fixed, please confirm: https://github.com/stiefenm/spoton/issues/251
+- **librespot with Spotify Connect: on a title that Spotify plays from another release of the same song, LMS no longer gets a change of title after the session came back, so the progress does not jump back to 0:00 and the duration stays right.** Fixed, please confirm: https://github.com/stiefenm/spoton/issues/252
+
+### Changed
+- **The librespot helper stays version 4.2.1.** It carries a librespot fix for a title that Spotify plays from another release of the same song, see https://github.com/stiefenm/spoton/issues/252.
+
+### Known issues
+- **librespot with PCM: a very short rest of the previous title, about 20 ms, can still be heard after Next.**
+- **librespot with Spotify Connect: a pause in the Spotify app reaches the player about a third of a second later, because LMS fades the volume out first.** The player's buffer is now filled again after the pause; the delay itself is not changed.
+- The known issues of 4.2.0 below still apply.
+
 ## [4.2.1-beta.1] - 2026-12-22
 
 **Installing this beta.** This is the first beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta1 as an update over 4.2.0. Restart LMS after the update. All changes are for librespot with Spotify Connect; Soloist is unchanged.

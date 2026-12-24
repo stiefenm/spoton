@@ -57,6 +57,12 @@ use tokio::time::{timeout, Duration};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 101.1-03 (D-16): the daemon log's version line, written once at the start of the unified
+/// daemon, so a log names the helper that wrote it.
+fn helper_version_line(version: &str) -> String {
+    format!("[spoton] helper v{} unified", version)
+}
+
 #[derive(Debug, PartialEq)]
 enum Mode {
     Check,
@@ -416,6 +422,8 @@ async fn main() {
         }
 
         Mode::Unified => {
+            // 101.1-03 (D-16): the daemon log names its helper version once, at start.
+            log::info!("{}", helper_version_line(VERSION));
             if cache_dir.is_empty() {
                 eprintln!("Error: --cache is required for --unified");
                 eprintln!("Usage: spoton -c <dir> --unified --player-mac <mac>");
@@ -638,3 +646,25 @@ async fn run_discover_once(
     Ok(username)
 }
 
+#[cfg(test)]
+mod d16_tests {
+    use super::*;
+
+    #[test]
+    fn d16_version_line_text() {
+        assert_eq!(helper_version_line("4.2.1"), "[spoton] helper v4.2.1 unified");
+        assert_eq!(helper_version_line(VERSION), format!("[spoton] helper v{VERSION} unified"));
+    }
+
+    /// Wiring: the line is written once, in the unified arm, through `helper_version_line`.
+    #[test]
+    fn d16_version_logged_once_in_the_unified_arm() {
+        let src = include_str!("main.rs");
+        let production = src.split("#[cfg(test)]").next().expect("production part");
+        assert_eq!(production.matches("helper_version_line(").count(), 2, "definition and one call");
+        let arm = production.find("Mode::Unified => {").expect("the unified arm");
+        let call = production.find("log::info!(\"{}\", helper_version_line(VERSION));").expect("the log call");
+        let guard = production[arm..].find("if cache_dir.is_empty()").expect("the cache check") + arm;
+        assert!(arm < call && call < guard, "the call sits at the top of the unified arm");
+    }
+}

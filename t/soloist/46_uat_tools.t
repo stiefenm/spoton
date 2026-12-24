@@ -7983,4 +7983,159 @@ subtest 'extract-run-101-08-real-lines' => sub {
     like($stdout, qr/^--- \Q$p10108_hdr{sfl}\E[^\n]*\(Anzahl: 2 im Fenster/m, '101-08 RR10-FIX: the seek flush section counts its two lines');
 };
 
+# ---- 101.1-01 (D-13 .. D-16): the lines plans 03-05 add to the helper and to Connect.pm get a section each -------------------------------------------
+# Line forms are the line contract of phase 101.1 (CONTEXT D-13 .. D-16; the code that writes them follows in plans 03-05): daemon lines at INFO
+# in the helper's `[spoton/unified]` form, the version line in the `[spoton]` form, the D-15 line as server.log INFO of Connect.pm (the old
+# form `Track metadata updated: <t> - <a>` without `track=` stays out). The two appended forms carry `lead=<ms>ms credit=<..>` after
+# the text their existing categories already print.
+my %p1011_hdr = (
+    rsm => 'Daemon-Log: 101.1 resume credit after a pause (helper; D-13)',
+    rlk => 'Daemon-Log: 101.1 relinked title ids, Playing forwarded as change, reload after recovery (helper; D-14)',
+    ver => 'Daemon-Log: 101.1 helper version at start (helper; D-16)',
+    met => 'server.log: Connect track metadata with duration (Connect.pm; D-15)',
+);
+my %p1011_lit = (
+    rsm => ['resume: credit='],
+    rlk => ['relink: requested=', 'playing forwarded as change: ', 'reload after recovery: '],
+    ver => ['[spoton] helper v'],
+    met => ['Track metadata updated: ', ' track=', ' duration='],
+);
+# top level on purpose (no subtest): the plain `ok N - extract-run-1011: ` lines are what the plan's gate counts
+{
+    my $dash = "\xE2\x80\x94";
+    my %dl = (
+        # 101.1-07 (A4-WR-02): the line forms are the REAL ones of the helper (librespot-spoton unified.rs resume_line, relink_line,
+        # forwarded_line, reload_line; main.rs helper_version_line), not the forms CONTEXT guessed before the code existed
+        ver        => '[2026-11-20T11:00:00Z INFO  spoton] [spoton] helper v4.2.1 unified',
+        ver_pre    => '[2026-11-20T11:00:00Z INFO  spoton] [spoton] helper v4.2.1-beta.2 unified',
+        ver_near   => '[2026-11-20T11:00:00Z INFO  spoton] [spoton] helper v4.2.1 browse starting',
+        # A4-WR-01: the helper writes the line ONCE at its start; a run begins long after. 20 minutes before the window / after the window end.
+        ver_early  => '[2026-11-20T10:40:00Z INFO  spoton] [spoton] helper v4.2.0 unified',
+        ver_late   => '[2026-11-20T11:30:00Z INFO  spoton] [spoton] helper v4.2.2 unified',
+        rsm_grant  => '[2026-11-20T11:00:01Z INFO  spoton::unified] [spoton/unified] resume: credit=67240 frames (1524ms) reason=topup lead=2232ms lead_at_stop=1814ms drain_est=290ms',
+        rsm_none   => '[2026-11-20T11:00:02Z INFO  spoton::unified] [spoton/unified] resume: credit=none reason=no_model lead=unknown lead_at_stop=unknown drain_est=290ms',
+        rsm_cap    => '[2026-11-20T11:00:02Z INFO  spoton::unified] [spoton/unified] resume: credit=none reason=cap lead=2232ms lead_at_stop=2267ms drain_est=290ms',
+        rlk_req    => '[2026-11-20T11:00:03Z INFO  spoton::unified] [spoton/unified] relink: requested=4uLU6hMCjMI75M1A2tKUQC loaded=0yNttAVwMr39qyODHNIkrY (linked)',
+        rlk_fwd    => '[2026-11-20T11:00:03Z INFO  spoton::unified] [spoton/unified] playing forwarded as change: cursor=4uLU6hMCjMI75M1A2tKUQC id=0yNttAVwMr39qyODHNIkrY loaded=spotify:track:0yNttAVwMr39qyODHNIkrY recovering=true settle=false',
+        rlk_reload => '[2026-11-20T11:00:04Z INFO  spoton::unified] [spoton/unified] reload after recovery: requested=4uLU6hMCjMI75M1A2tKUQC loaded_now=0yNttAVwMr39qyODHNIkrY reason=id_mismatch start_ms=53183 last_delivered_ms=53118',
+        # the appended forms: the text the existing categories print, then lead= and credit=
+        ogg_new    => "[2026-11-20T11:00:05Z INFO  spoton::unified] [spoton/unified] OGG serial change: 111 -> 222 $dash continuing rate-limiter timeline lead=1980ms credit=none",
+        ogg_old    => "[2026-11-20T11:00:05Z INFO  spoton::unified] [spoton/unified] OGG serial change: 333 -> 444 $dash continuing rate-limiter timeline",
+        gen_new    => '[2026-11-20T11:00:06Z INFO  spoton::unified] [spoton/unified] Connect track generation 3 -> 4 mono_ms=24534 old_track_bytes=0 dropped_bytes=0 lead=2232ms credit=none',
+        gen_unk    => '[2026-11-20T11:00:06Z INFO  spoton::unified] [spoton/unified] Connect track generation 4 -> 5 mono_ms=24534 old_track_bytes=0 dropped_bytes=0 lead=unknown credit=none',
+        gen_cap    => '[2026-11-20T11:00:06Z INFO  spoton::unified] [spoton/unified] Connect track generation 5 -> 6 mono_ms=24534 old_track_bytes=0 dropped_bytes=0 lead=2232ms credit=98440',
+        gen_old    => '[2026-11-20T11:00:06Z INFO  spoton::unified] [spoton/unified] Connect track generation 0 -> 1 mono_ms=24534 old_track_bytes=0 dropped_bytes=0',
+        crd        => '[2026-11-20T11:00:07Z INFO  spoton::unified] [spoton/unified] skip refund: 4410 frames (100ms) of dropped old-serial pages gen=3 refund_total=4410',
+    );
+    my %sl = (
+        met_new => "${p90_pfx}1.0100] Plugins::SpotOn::Connect::_fetchMetadata (4734) Track metadata updated: Never Gonna Give You Up - Rick Astley track=0yNttAVwMr39qyODHNIkrY duration=213.573",
+        met_old => "${p90_pfx}1.0200] Plugins::SpotOn::Connect::_fetchMetadata (4734) Track metadata updated: Never Gonna Give You Up - Rick Astley",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ map { $sl{$_} } sort keys %sl ], daemon => [ map { $dl{$_} } sort keys %dl ]);
+    is($exit, 0, 'extract-run-1011: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my %sec = map { $_ => $p90_section->($stdout, $p1011_hdr{$_}) } keys %p1011_hdr;
+    my $tail = sub { my ($l) = @_; return substr($l, index($l, '[spoton')); };
+    ok(index($sec{rsm}, $tail->($dl{rsm_grant})) >= 0 && index($sec{rsm}, $tail->($dl{rsm_none})) >= 0 && index($sec{rsm}, $tail->($dl{rsm_cap})) >= 0,
+        'extract-run-1011: the REAL resume credit lines (credit=<frames> frames, credit=none with lead=unknown, credit=none reason=cap) are printed in the D-13 resume section');
+    like($stdout, qr/^--- \Q$p1011_hdr{rsm}\E[^\n]*\(Anzahl: 3 im Fenster/m, 'extract-run-1011: the resume section counts its three lines');
+    ok(index($sec{rlk}, $tail->($dl{rlk_req})) >= 0 && index($sec{rlk}, $tail->($dl{rlk_fwd})) >= 0 && index($sec{rlk}, $tail->($dl{rlk_reload})) >= 0,
+        'extract-run-1011: the relink, the forwarded Playing and the reload after recovery are printed in the D-14 section');
+    like($stdout, qr/^--- \Q$p1011_hdr{rlk}\E[^\n]*\(Anzahl: 3 im Fenster/m, 'extract-run-1011: the D-14 section counts its three lines');
+    ok(index($sec{ver}, $tail->($dl{ver})) >= 0 && index($sec{ver}, $tail->($dl{ver_pre})) >= 0 && index($sec{ver}, $tail->($dl{ver_near})) < 0,
+        'extract-run-1011: the helper version line (unified), also with a pre-release suffix, is printed in the D-16 section, the browse form stays out');
+    like($stdout, qr/^--- \Q$p1011_hdr{ver}\E[^\n]*\(Anzahl: 2 im Fenster/m, 'extract-run-1011: the D-16 section counts its two in-window lines (the lines 20 minutes before and after stay out)');
+    # A4-IN-03: the lines that must stay out are absent from the whole output, not only from their own section
+    for my $so (['ver_near', $dl{ver_near}], ['ver_early', $dl{ver_early}], ['ver_late', $dl{ver_late}], ['met_old', $sl{met_old}]) {
+        my $needle = $so->[0] eq 'met_old' ? $so->[1] : $tail->($so->[1]);
+        my $hits = () = $stdout =~ /\Q$needle\E/g;
+        is($hits, 0, "extract-run-1011: the line '$so->[0]' is not printed anywhere in the output");
+    }
+    # A4-WR-01: the whole-file section names the latest version line at or before the window end (here the in-window pre-release line, the
+    # later one of the two lines of the same second); the line 30 minutes AFTER the window end is not it
+    my $whole_hdr = 'Daemon-Log: helper version line last at or before the window end (D-16, whole-file pass; the window itself is not used)';
+    like($p90_section->($stdout, $whole_hdr), qr/^L\d+ \Q@{[ $dl{ver_pre} ]}\E \[ABGELEITET: Zeile mit Zeitstempel @/m,
+        'extract-run-1011: the whole-file version section names the latest line at or before the window end');
+    ok(index($sec{met}, $sl{met_new}) >= 0 && index($sec{met}, $sl{met_old}) < 0,
+        'extract-run-1011: the D-15 metadata line with track= and duration= is printed, the old form without them stays out');
+    # isolation both ways: the new lines are not in the D-13 skip-credit section or the 101 PCM section, their sections hold only their own lines
+    my $crd = $p90_section->($stdout, $p101_hdr{crd});
+    my $pcm = $p90_section->($stdout, $p101_hdr{pcm});
+    my $bad = 0;
+    for my $k (qw(ver rsm_grant rsm_none rlk_req rlk_fwd rlk_reload)) {
+        $bad++ if index($crd, $tail->($dl{$k})) >= 0 || index($pcm, $tail->($dl{$k})) >= 0;
+    }
+    is($bad, 0, 'extract-run-1011: none of the new daemon lines is printed in the D-13 skip-credit section or the 101 PCM section');
+    ok(index($crd, $tail->($dl{crd})) >= 0 && index($crd, 'resume: credit=') < 0 && index($pcm, 'resume: credit=') < 0,
+        'extract-run-1011: the skip refund line stays in its section and no resume credit line is in the skip-credit or PCM section');
+    my $leak = 0;
+    for my $own ([rsm => [qw(rlk_req rlk_fwd rlk_reload ver crd)]], [rlk => [qw(rsm_grant rsm_none ver crd)]], [ver => [qw(rsm_grant rsm_none rlk_req rlk_fwd rlk_reload crd)]]) {
+        my ($k, $others) = @$own;
+        for my $o (@$others) { $leak++ if index($sec{$k}, $tail->($dl{$o})) >= 0; }
+    }
+    is($leak, 0, 'extract-run-1011: each new daemon section holds none of the lines of the other new sections');
+    # the appended forms are printed whole by their existing categories; the old forms still print
+    my $open = $p90_section->($stdout, $p95_open_cat);
+    ok(index($open, $tail->($dl{ogg_new})) >= 0 && index($open, 'lead=1980ms credit=none') >= 0,
+        'extract-run-1011: the OGG serial change with lead=1980ms credit=none is printed whole in the stream opening section');
+    ok(index($open, $tail->($dl{ogg_old})) >= 0, 'extract-run-1011: the old OGG serial change form (no lead, no credit) still prints');
+    ok(index($pcm, $tail->($dl{gen_new})) >= 0 && index($pcm, 'lead=2232ms credit=none') >= 0,
+        'extract-run-1011: the Connect track generation line with lead=2232ms credit=none is printed whole in the PCM section');
+    ok(index($pcm, $tail->($dl{gen_old})) >= 0, 'extract-run-1011: the old generation form (no lead, no credit) still prints');
+    # static pins: the titles carry none of their pattern's literals, each title is in exactly one category list, the 95-04 entry stays last
+    my $xr = _slurp($extract_run_script);
+    my %names;
+    for my $pair ([ SRV => qr/my \@SRV_CATS = \((.*?)\n\);/s ], [ DMN => qr/my \@DMN_CATS = \((.*?)\n\);/s ]) {
+        my ($blk) = $xr =~ $pair->[1];
+        my @n = ($blk // '') =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+        $names{ $pair->[0] } = [ grep { defined } @n ];
+    }
+    my %where = (rsm => 'DMN', rlk => 'DMN', ver => 'DMN', met => 'SRV');
+    my $title_bad = 0;
+    for my $k (sort keys %where) {
+        $title_bad++ if grep { index($p1011_hdr{$k}, $_) >= 0 } @{ $p1011_lit{$k} };
+        is(scalar(grep { $_ eq $p1011_hdr{$k} } @{ $names{ $where{$k} } }), 1, "extract-run-1011: exactly one \@$where{$k}_CATS entry carries the '$k' title");
+    }
+    is($title_bad, 0, 'extract-run-1011: the four new titles carry none of their pattern literals');
+    is($names{DMN}[-1], 'Daemon-Log: phase-95 CONN-03 old-serial drop (mark, drop state, resync suppression; helper)',
+        'extract-run-1011: the 95-04 entry is still the last @DMN_CATS entry');
+}
+
+# 101.1-07 (A4-WR-01, D-16): the helper writes its version line ONCE, at its own start; a run begins minutes or hours later. The category of the
+# window reads "nicht gefunden", the whole-file section names the build from the log: the line 20 minutes BEFORE the window, not the later restart.
+{
+    my @daemon = (
+        '[2026-11-20T10:40:00Z INFO  spoton] [spoton] helper v4.2.0 unified',
+        '[2026-11-20T11:00:02Z INFO  spoton::unified] [spoton/unified] resume: credit=none reason=no_model lead=unknown lead_at_stop=unknown drain_est=290ms',
+        '[2026-11-20T11:30:00Z INFO  spoton] [spoton] helper v4.2.2 unified',
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [], daemon => \@daemon);
+    is($exit, 0, 'extract-run-1011: the version outside the window: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $whole_hdr = 'Daemon-Log: helper version line last at or before the window end (D-16, whole-file pass; the window itself is not used)';
+    my $whole = $p90_section->($stdout, $whole_hdr);
+    like($whole, qr/helper v4\.2\.0 unified \[ABGELEITET/, 'extract-run-1011: the version line 20 minutes before the window is named in the whole-file section');
+    unlike($whole, qr/v4\.2\.2/, 'extract-run-1011: the restart 30 minutes after the window end is not named');
+    like($stdout, qr/^\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p1011_hdr{ver}\E$/m, 'extract-run-1011: the window category itself still reads not found (the section does not hide that)');
+    my ($e2, $o2) = $p90_run->(server => [], daemon => [ $daemon[1] ]);
+    like($p90_section->($o2, $whole_hdr), qr/^nicht gefunden vor dem Fensterende$/m, 'extract-run-1011: a log without any version line reads nicht gefunden vor dem Fensterende');
+}
+
+# 101.1-05 (D-07a): the fork's same-file line after a relink, printed in the librespot anatomy (skip chain) category next to the
+# `] Loading <` line it replaces. Top level on purpose (the plain `ok N - extract-run-1011: ` lines are what the plan's gate counts).
+{
+    my %dl = (
+        same_file => '[2026-11-20T11:00:08Z INFO  librespot_playback::player] Same file after relink: requested <spotify:track:6rqhFgbbKwnb9MLmUQDhG6> resolves to the loaded <spotify:track:3n3Ppam7vgaVa1iaRUc9Lp>',
+        loading   => '[2026-11-20T11:00:09Z INFO  librespot_playback::player] Loading <Title One> from <Artist> with Spotify URI <spotify:track:TRACK1>',
+        ordinary  => '[2026-11-20T11:00:10Z DEBUG librespot_core::session] Session strong=6 weak=8',
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [], daemon => [ map { $dl{$_} } sort keys %dl ]);
+    is($exit, 0, 'extract-run-1011: extract-run runs on the fork same-file line (exit 0)') or diag("stderr: $stderr");
+    my $skip_hdr = 'Daemon-Log: phase-89 Connect skip chain';
+    my ($sec) = $stdout =~ /^--- \Q$skip_hdr\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec //= '';
+    my $tail = sub { my ($l) = @_; return substr($l, index($l, '[2026')); };
+    ok(index($sec, $tail->($dl{same_file})) >= 0, 'extract-run-1011: fork same-file line');
+    ok(index($sec, $tail->($dl{loading})) >= 0, 'extract-run-1011: the Loading line still prints next to the fork same-file line');
+    ok(index($sec, $tail->($dl{ordinary})) < 0, 'extract-run-1011: an ordinary librespot line stays out of the skip chain category');
+}
+
 done_testing();

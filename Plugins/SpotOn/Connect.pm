@@ -3830,6 +3830,11 @@ sub _connectEvent {
             main::INFOLOG && $log->is_info && $log->info(
                 "Stream mode change reset: startOffset=" . $song->startOffset()
                 . " elapsed=" . sprintf('%.3f', $elapsed) . " (" . $client->id . ")"
+                # 101.1-04 (D-15, GH #252): both title ids and the duration the reset leaves behind; the new
+                # duration is only known after _fetchTrackMetadata ("Track metadata updated ... duration=").
+                . " old=" . ($prevTrackId || 'none') . " new=" . ($newTrackId || 'none')
+                . " old_dur=" . do { my $d = $song->can('duration') ? $song->duration : undef; $d ? 0 + sprintf('%.3f', $d) : 'none' }
+                . " new_dur=pending"
             );
             $client->playPoint(undef);
             $client->pluginData(progress => 0);
@@ -4732,6 +4737,7 @@ sub _fetchTrackMetadata {
 
         main::INFOLOG && $log->is_info && $log->info(
             "Track metadata updated: $title - $artist"
+            . " track=$trackId duration=" . ($duration ? $duration : 'none')    # 101.1-04 (D-15, GH #252)
         );
         $log->warn("[DIAG] metadata_success: mac=" . $client->id . " track=$trackId title=$title duration=$duration") if $prefs->get('diagnosticMode');
     };

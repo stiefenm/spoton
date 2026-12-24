@@ -312,6 +312,7 @@ my $CONNECT = 'Plugins::SpotOn::Connect';
 # _fetchTrackMetadata talks to the Web API; its call (who asked for which
 # track) is what the handlers' contract is, not its body.
 my @FETCH;
+my $REAL_FETCH_META = \&Plugins::SpotOn::Connect::_fetchTrackMetadata;   # 101.1-04 (D-15): the metadata INFO line cell runs the real one
 {
     no warnings 'redefine';
     *Plugins::SpotOn::Connect::_fetchTrackMetadata = sub { push @FETCH, [ $_[1] ]; };
@@ -324,13 +325,14 @@ my @FETCH;
     package MockSong;
     sub new {
         my ($class, %a) = @_;
-        return bless { url => $a{url}, info => $a{info}, startOffset => undef, streamUrl => $a{streamUrl} }, $class;
+        return bless { url => $a{url}, info => $a{info}, startOffset => undef, streamUrl => $a{streamUrl}, duration => $a{duration} }, $class;
     }
     sub track       { return $_[0]; }          # ->track->url
     sub url         { return $_[0]->{url}; }
     sub streamUrl   { return $_[0]->{streamUrl} // $_[0]->{url}; }
     sub pluginData  { my ($s, $k) = @_; return $k eq 'info' ? $s->{info} : undef; }
     sub startOffset { my $s = shift; $s->{startOffset} = shift if @_; return $s->{startOffset}; }
+    sub duration    { my $s = shift; $s->{duration} = shift if @_; return $s->{duration}; }   # 101.1-04 (D-15)
 
     package MockController;
     sub new { return bless {}, shift }
@@ -650,6 +652,116 @@ sub ev {
     fresh(playing => 1, song => MockSong->new(url => 'spoton://track:BRW', info => undef));
     ev('change', 'NEWTRK', 'OLDTRK');
     is_deeply(\@FETCH, [], 'change for a non-Connect player: dropped (connect-guard)');
+}
+
+# 101.1-04 (D-15, GH #252): the reset and metadata INFO lines carry the ids and durations the #252 trace lacked.
+{
+    local $main::INFO_ON = 1;
+    my $song = MockSong->new(url => 'spoton://connect-9', info => { live => 1 }, duration => 200.5);
+    fresh(playing => 1, elapsed => 12.34, song => $song);
+    $CONNECT->bindConnectClaim($C, 'test');
+    @Slim::Utils::Log::INFO = ();
+    ev('change', 'NEWTRK', 'OLDTRK');
+    my @r = grep { index($_, 'Stream mode change reset: ') >= 0 } @Slim::Utils::Log::INFO;
+    is(scalar(@r), 1, '101.1-04 D-15: a change writes one Stream mode change reset line');
+    my $mac = $C->id;
+    like($r[0] // '', qr/Stream mode change reset: startOffset=-12\.34 elapsed=12\.340 \(\Q$mac\E\) old=OLDTRK new=NEWTRK old_dur=200\.5 new_dur=pending$/,
+        '101.1-04 D-15: the reset line ends with old=<id> new=<id> old_dur=<s> new_dur=pending');
+}
+
+{
+    local $main::INFO_ON = 1;
+    fresh(playing => 1, elapsed => 3, song => MockSong->new(url => 'spoton://connect-9', info => { live => 1 }));
+    $CONNECT->bindConnectClaim($C, 'test');
+    @Slim::Utils::Log::INFO = ();
+    ev('change', 'NEWTRK', 'OLDTRK');
+    my ($r) = grep { index($_, 'Stream mode change reset: ') >= 0 } @Slim::Utils::Log::INFO;
+    like($r // '', qr/ old=OLDTRK new=NEWTRK old_dur=none new_dur=pending$/, '101.1-04 D-15: a song without a duration reads old_dur=none');
+    like($r // '', qr/^Stream mode change reset: startOffset=-3 elapsed=3\.000 \(\S+\) old=/,
+        '101.1-04 D-15: the text before the appended fields is unchanged (the extract-run category prefix)');
+}
+
+# 101.1-07 (A2-WR-01, A2-IN-01): the fallbacks and the rounding of the reset line, each pinned by its own cell (a mutation run of the review left
+# the `none` branches, the %.3f rounding and the duration=none branch of the metadata line unpinned).
+{
+    my $reset = sub {
+        my ($new, $old, $song) = @_;
+        local $main::INFO_ON = 1;
+        fresh(playing => 1, elapsed => 5, song => $song // MockSong->new(url => 'spoton://connect-9', info => { live => 1 }, duration => 100));
+        $CONNECT->bindConnectClaim($C, 'test');
+        @Slim::Utils::Log::INFO = ();
+        ev('change', $new, $old);
+        my ($r) = grep { index($_, 'Stream mode change reset: ') >= 0 } @Slim::Utils::Log::INFO;
+        return $r // '';
+    };
+    like($reset->('NEWTRK', undef), qr/ old=none new=NEWTRK old_dur=100 new_dur=pending$/, '101.1-07 A2-WR-01: a change without an old id reads old=none');
+    like($reset->(undef, 'OLDTRK'), qr/ old=OLDTRK new=none old_dur=100 new_dur=pending$/, '101.1-07 A2-WR-01: a change without a new id reads new=none');
+    like($reset->('NEWTRK', ''), qr/ old=none new=NEWTRK /, '101.1-07 A2-IN-01: an EMPTY old id reads old=none, not an empty field');
+    like($reset->('', 'OLDTRK'), qr/ old=OLDTRK new=none /, '101.1-07 A2-IN-01: an EMPTY new id reads new=none');
+    like($reset->('NEWTRK', 'OLDTRK', MockSong->new(url => 'spoton://connect-9', info => { live => 1 }, duration => 213.5734999)), qr/ old_dur=213\.573 new_dur=pending$/,
+        '101.1-07 A2-WR-01: the old duration is rounded to three decimals (213.5734999 -> 213.573)');
+    like($reset->('NEWTRK', 'OLDTRK', MockSong->new(url => 'spoton://connect-9', info => { live => 1 }, duration => 0)), qr/ old_dur=none new_dur=pending$/,
+        '101.1-07 A2-WR-01: a duration of 0 reads old_dur=none');
+}
+
+# the real _fetchTrackMetadata success path with a stubbed SpClient: the INFO line names the track id and the duration
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local $INC{'Plugins/SpotOn/API/SpClient.pm'} = 1;
+    local *Plugins::SpotOn::API::SpClient::TRACK_META_FORMAT = sub { 1 };
+    local *Plugins::SpotOn::Plugin::_releaseYear  = sub { '1987' };
+    local *Plugins::SpotOn::Plugin::_largestImage = sub { undef };
+    local *Plugins::SpotOn::Plugin::_extractTrackIds = sub { () };
+    local *Plugins::SpotOn::Plugin::_typeShortForClient = sub { 'ogg' };
+    local *Plugins::SpotOn::Plugin::_bitrateLabelForClient = sub { '320' };
+    local *Slim::Music::Info::setCurrentTitle = sub { };
+    local *MockClient::streamingProgressBar = sub { };
+    local *Plugins::SpotOn::API::SpClient::getTrack = sub {
+        my ($class, $account, $id, $cb) = @_;
+        $cb->({ name => 'Never Gonna Give You Up', uri => "spotify:track:$id", duration_ms => 213573,
+                artists => [ { name => 'Rick Astley' } ], album => { name => 'Whenever You Need Somebody', images => [] } });
+    };
+    local *Plugins::SpotOn::Connect::_fetchTrackMetadata = $REAL_FETCH_META;
+    my $song = MockSong->new(url => 'spoton://connect-9', info => { live => 1 });
+    fresh(playing => 1, song => $song);
+    $C->pluginData(eventTrackUri => 'spotify:track:0yNttAVwMr39qyODHNIkrY');
+    @Slim::Utils::Log::INFO = ();
+    my $ok = eval { Plugins::SpotOn::Connect::_fetchTrackMetadata($C, '0yNttAVwMr39qyODHNIkrY', 'track', 1); 1 };
+    diag("real _fetchTrackMetadata died: $@") unless $ok;
+    my @m = grep { index($_, 'Track metadata updated: ') >= 0 } @Slim::Utils::Log::INFO;
+    is(scalar(@m), 1, '101.1-04 D-15: the metadata success path writes one Track metadata updated line');
+    is($m[0] // '', 'Track metadata updated: Never Gonna Give You Up - Rick Astley track=0yNttAVwMr39qyODHNIkrY duration=213.573',
+        '101.1-04 D-15: the metadata line ends with track=<id> duration=<s>');
+}
+
+# 101.1-07 (A2-WR-01): a track the API reports without a duration (duration_ms 0) is written as duration=none, not as an empty field or 0
+{
+    local $main::INFO_ON = 1;
+    no warnings 'redefine';
+    local $INC{'Plugins/SpotOn/API/SpClient.pm'} = 1;
+    local *Plugins::SpotOn::API::SpClient::TRACK_META_FORMAT = sub { 1 };
+    local *Plugins::SpotOn::Plugin::_releaseYear  = sub { '1987' };
+    local *Plugins::SpotOn::Plugin::_largestImage = sub { undef };
+    local *Plugins::SpotOn::Plugin::_extractTrackIds = sub { () };
+    local *Plugins::SpotOn::Plugin::_typeShortForClient = sub { 'ogg' };
+    local *Plugins::SpotOn::Plugin::_bitrateLabelForClient = sub { '320' };
+    local *Slim::Music::Info::setCurrentTitle = sub { };
+    local *MockClient::streamingProgressBar = sub { };
+    local *Plugins::SpotOn::API::SpClient::getTrack = sub {
+        my ($class, $account, $id, $cb) = @_;
+        $cb->({ name => 'No Length', uri => "spotify:track:$id", duration_ms => 0,
+                artists => [ { name => 'Rick Astley' } ], album => { name => 'Whenever You Need Somebody', images => [] } });
+    };
+    local *Plugins::SpotOn::Connect::_fetchTrackMetadata = $REAL_FETCH_META;
+    fresh(playing => 1, song => MockSong->new(url => 'spoton://connect-9', info => { live => 1 }));
+    $C->pluginData(eventTrackUri => 'spotify:track:0yNttAVwMr39qyODHNIkrY');
+    @Slim::Utils::Log::INFO = ();
+    my $ok = eval { Plugins::SpotOn::Connect::_fetchTrackMetadata($C, '0yNttAVwMr39qyODHNIkrY', 'track', 1); 1 };
+    diag("real _fetchTrackMetadata died: $@") unless $ok;
+    my ($m) = grep { index($_, 'Track metadata updated: ') >= 0 } @Slim::Utils::Log::INFO;
+    is($m // '', 'Track metadata updated: No Length - Rick Astley track=0yNttAVwMr39qyODHNIkrY duration=none',
+        '101.1-07 A2-WR-01: a duration of 0 ms is written as duration=none');
 }
 
 # ============================================================

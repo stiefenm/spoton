@@ -1228,7 +1228,7 @@ dependencies = [
 [[package]]
 name = "librespot-audio"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "aes",
  "bytes",
@@ -1247,7 +1247,7 @@ dependencies = [
 [[package]]
 name = "librespot-connect"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "futures-util",
  "librespot-core",
@@ -1266,7 +1266,7 @@ dependencies = [
 [[package]]
 name = "librespot-core"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "aes",
  "base64",
@@ -1349,7 +1349,7 @@ dependencies = [
 [[package]]
 name = "librespot-metadata"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1366,7 +1366,7 @@ dependencies = [
 [[package]]
 name = "librespot-oauth"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "log",
  "oauth2",
@@ -1380,7 +1380,7 @@ dependencies = [
 [[package]]
 name = "librespot-playback"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "form_urlencoded",
  "futures-util",
@@ -1402,7 +1402,7 @@ dependencies = [
 [[package]]
 name = "librespot-protocol"
 version = "0.8.0"
-source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#5dca95341b23468a2969f393fe21798f5c03f07a"
+source = "git+https://github.com/stiefenm/librespot?branch=spoton%2Frebase-2026-11#f0d0f55249483eba7e548f39927ce33c7ed675b9"
 dependencies = [
  "protobuf",
  "protobuf-codegen",

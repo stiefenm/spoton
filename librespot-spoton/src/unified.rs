@@ -90,6 +90,18 @@ fn advance_connect_track_generation(
     track_gen: &AtomicU64,
     skip_mark: &SkipMark,
 ) {
+    // 101.1-03 (D-02): the pause flag of the sink's top-up. Set on every Paused, cleared when the
+    // pause ends for good; never on Playing (it precedes the sink's start()), a Seeked or a
+    // TrackChanged to the same id.
+    match event {
+        PlayerEvent::Paused { .. } => skip_mark.note_pause(),
+        PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. } => {
+            skip_mark.clear_pause();
+            // 101.1-07 (A1-WR-03): the lead the sink read at its stop() belongs to the old session.
+            skip_mark.invalidate_lead();
+        }
+        _ => {}
+    }
     if let Some(landing) = title_landing(event) {
         advance_on_title_landing(landing, current_track, track_gen, skip_mark);
     }
@@ -123,6 +135,8 @@ fn advance_on_title_landing(
     skip_mark.note_landing();
     if let TitleLanding::Changed(new_id) = landing {
         if current_track.as_deref() != Some(new_id.as_str()) {
+            // 101.1-03 (D-02): another title, so the pause is over.
+            skip_mark.clear_pause();
             let prev = current_track.replace(new_id.clone());
             let gen = track_gen.fetch_add(1, Ordering::AcqRel) + 1;
             log::info!(
@@ -637,7 +651,8 @@ async fn paused_start_sleep(due: Option<(u64, Instant)>) {
 /// (its id differs from the cursor). Needs a cursor: without one the event is a
 /// session start (`start`), never held. Only `TrackChanged` is concerned: the
 /// caller keeps ending the window on `Playing`, and the pause gates above are
-/// separate.
+/// separate. Phase 101.1 D-05: the cursor assumption above now holds by construction, because the
+/// canonicaliser (`LoadedId`) forwards every `Playing` with the id of the last `TrackChanged`.
 fn suppress_takeover_announce(
     kind: EventKind,
     recovering: bool,
@@ -648,6 +663,200 @@ fn suppress_takeover_announce(
     kind == EventKind::TrackChanged
         && has_cursor
         && (recovering || settle_until.map(|u| now < u).unwrap_or(false))
+}
+
+/// 101.1-04 (D-05, D-14b, GH #252): the id of the file the player loaded.
+///
+/// `start_playback` sends `TrackChanged { audio_item }` (the LOADED file, after
+/// `find_available_alternative`) and then `Playing { track_id }` where `track_id` is the id of
+/// the Load command (the Spirc queue id). For a relinked title the two differ (`080uMD` against
+/// `71DxDM` in the #252 trace, `0yNtt` against `4uLU6` for rig track A), and `connect.rs`
+/// reads the difference as a title change. The canonicaliser makes every `Playing` carry the id
+/// of the last `TrackChanged`; `connect.rs` is untouched.
+#[derive(Debug, Default)]
+struct LoadedId {
+    /// The requested id of the last `Loading`, taken by the next `TrackChanged`.
+    requested: Option<librespot_core::SpotifyUri>,
+    /// The id of the last `TrackChanged`.
+    loaded: Option<librespot_core::SpotifyUri>,
+    /// 101.1-07 (A1-WR-07): the own (queue) id of the last `Playing`, and the loaded id at that time.
+    own: Option<librespot_core::SpotifyUri>,
+    own_loaded: Option<librespot_core::SpotifyUri>,
+    /// 101.1-07 (A1-WR-07): (own id, previous own id) when the LAST observed event was a `Playing` of
+    /// another queue entry that resolved to the file already loaded.
+    restart: Option<(String, String)>,
+}
+
+/// The id a `Playing` is forwarded with: the loaded one when there is one, else its own.
+fn canonical_playing_id(loaded: Option<&librespot_core::SpotifyUri>, own: &librespot_core::SpotifyUri) -> librespot_core::SpotifyUri {
+    loaded.unwrap_or(own).clone()
+}
+
+/// D-14(b): the log line of a relinked load, once per load.
+fn relink_line(requested: &str, loaded: &str) -> String {
+    format!("[spoton/unified] relink: requested={requested} loaded={loaded} (linked)")
+}
+
+impl LoadedId {
+    /// Feed one player event (before any gate, so a held back `TrackChanged` still counts).
+    /// Returns the D-14(b) line when this `TrackChanged` names another id than the last `Loading`.
+    fn observe(&mut self, event: &PlayerEvent) -> Option<String> {
+        self.restart = None;
+        match event {
+            // 101.1-07 (A1-WR-07): another queue entry (own id) on the SAME loaded file is a restart of
+            // the title: the canonical id equals the cursor, so connect.rs would see a no-op.
+            PlayerEvent::Playing { track_id, .. } => {
+                if let (Some(prev), Some(loaded)) = (self.own.as_ref(), self.loaded.as_ref()) {
+                    if prev != track_id && self.own_loaded.as_ref() == Some(loaded) {
+                        self.restart = Some((track_id.to_id(), prev.to_id()));
+                    }
+                }
+                self.own = Some(track_id.clone());
+                self.own_loaded = self.loaded.clone();
+                None
+            }
+            PlayerEvent::Loading { track_id, .. } => {
+                self.requested = Some(track_id.clone());
+                None
+            }
+            PlayerEvent::TrackChanged { audio_item } => {
+                // A TrackChanged consumes the last Loading: a preloaded Next has none, so a
+                // stale request can never produce a link line for another title.
+                let line = self.requested.take().and_then(|requested| {
+                    let (req, got) = (requested.to_id(), audio_item.track_id.to_id());
+                    (req != got).then(|| relink_line(&req, &got))
+                });
+                // 101.1-07 (RR2-WR-01): the own id belongs to the file it was seen on; another file
+                // loaded in between means LMS was told about the change through this TrackChanged.
+                if self.loaded.as_ref() != Some(&audio_item.track_id) {
+                    self.own = None;
+                    self.own_loaded = None;
+                }
+                self.loaded = Some(audio_item.track_id.clone());
+                line
+            }
+            // 101.1-07 (RR2-WR-01): a session end starts the next session without a previous entry.
+            PlayerEvent::Stopped { .. } | PlayerEvent::SessionDisconnected { .. } => {
+                self.own = None;
+                self.own_loaded = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 101.1-07 (RR2-WR-01): the takeover of a recovery loads the entry PAUSED under its Spirc id
+    /// and no `Playing` follows inside the recovery or its settle window; the dispatcher calls
+    /// this for the `Paused` it sees there, so the user's later resume of the same entry is no
+    /// "other entry of the same file".
+    fn adopt_takeover(&mut self, event: &PlayerEvent) {
+        if let PlayerEvent::Paused { track_id, .. } = event {
+            self.own = Some(track_id.clone());
+            self.own_loaded = self.loaded.clone();
+        }
+    }
+
+    /// The event to forward: a `Playing` rebuilt with the loaded id, every other event unchanged.
+    fn canonical_event(&self, event: PlayerEvent) -> PlayerEvent {
+        match event {
+            PlayerEvent::Playing { play_request_id, track_id, position_ms } => PlayerEvent::Playing {
+                play_request_id,
+                track_id: canonical_playing_id(self.loaded.as_ref(), &track_id),
+                position_ms,
+            },
+            other => other,
+        }
+    }
+
+    /// 101.1-07 (A1-WR-07): (own id, previous own id) when the last observed event was a `Playing` of another
+    /// queue entry on the file that was already loaded.
+    fn same_file_restart(&self) -> Option<&(String, String)> {
+        self.restart.as_ref()
+    }
+
+    /// The loaded id as the bare id string, for log lines.
+    fn loaded_id(&self) -> Option<String> {
+        self.loaded.as_ref().map(|l| l.to_id())
+    }
+}
+
+/// 101.1-07 (A1-WR-07): whether the restart of an adjacent queue entry on the same file goes to LMS:
+/// never for a replayed event, inside a recovery or its settle window (the takeover reloads the SAME
+/// entry under its Spirc id) and without a cursor (a session start is a `start`).
+fn same_file_restart_allowed(restart: bool, replayed: bool, recovering: bool, settle: bool, has_cursor: bool) -> bool {
+    restart && !replayed && !recovering && !settle && has_cursor
+}
+
+/// 101.1-07 (A1-WR-07): the D-14a line of that restart, in the form of the D-14a line plus the two queue ids.
+fn same_file_restart_line(id: &str, loaded: Option<&str>, own: &str, prev_own: &str) -> String {
+    format!(
+        "{} restart=same_file own={own} prev_own={prev_own}",
+        playing_change_line(id, id, loaded, false, false)
+    )
+}
+
+/// 101.1-04 (D-14a): the log line of a `Playing` that goes to LMS as a `change`: the cursor, the
+/// (canonical) id, the loaded id and the recovery state at that moment.
+fn playing_change_line(cursor: &str, id: &str, loaded: Option<&str>, recovering: bool, settle: bool) -> String {
+    format!(
+        "[spoton/unified] playing forwarded as change: cursor={cursor} id={id} loaded={} recovering={recovering} settle={settle}",
+        loaded.unwrap_or("none")
+    )
+}
+
+/// D-14a decision: a line only for a `Playing` whose (canonical) id differs from a SET cursor
+/// (the first Playing of a session is a `start`, a same-id Playing is a no-op). The caller never
+/// reaches it for a held event, which `continue`s before the LMS call.
+fn playing_change_line_for(
+    event: &PlayerEvent,
+    cursor: Option<&str>,
+    loaded: Option<&str>,
+    recovering: bool,
+    settle: bool,
+) -> Option<String> {
+    match (event, cursor) {
+        (PlayerEvent::Playing { track_id, .. }, Some(cursor)) => {
+            let id = track_id.to_id();
+            (id != cursor).then(|| playing_change_line(cursor, &id, loaded, recovering, settle))
+        }
+        _ => None,
+    }
+}
+
+/// 101.1-05 (D-14c): the log line of a `Loading` while a recovery or its settle window is open: what
+/// the Player is asked to load, what it holds now, why that is a reload and where the old serial ended.
+/// The reason is derived from the two ids (never read from the Player): another id than the loaded one is
+/// `id_mismatch` (the #252 takeover loading the Spirc id), the same id is `same_id`.
+fn reload_line(requested: &str, loaded_now: Option<&str>, start_ms: u32, last_delivered_ms: Option<u64>) -> String {
+    let reason = if loaded_now == Some(requested) { "same_id" } else { "id_mismatch" };
+    let last = last_delivered_ms.map(|ms| ms.to_string()).unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "[spoton/unified] reload after recovery: requested={requested} loaded_now={} reason={reason} start_ms={start_ms} last_delivered_ms={last}",
+        loaded_now.unwrap_or("none")
+    )
+}
+
+/// D-14c decision: a line only for a `Loading` while the recovery or its settle window is open.
+fn reload_line_for(
+    event: &PlayerEvent,
+    loaded_now: Option<&str>,
+    last_delivered_ms: Option<u64>,
+    recovering: bool,
+    settle: bool,
+) -> Option<String> {
+    match event {
+        PlayerEvent::Loading { track_id, position_ms, .. } if recovering || settle => {
+            Some(reload_line(&track_id.to_id(), loaded_now, *position_ms, last_delivered_ms))
+        }
+        _ => None,
+    }
+}
+
+/// D-14c: the last position LMS was given for the old serial, read from the connect.rs position anchor
+/// (extrapolated to `now` while it plays), which the dispatcher already reaches through its `LMS`;
+/// `None` (`unknown` in the line) without an anchor. Not the sink's timeline: that needs a new cross-thread handle.
+fn reload_last_delivered_ms(anchor: &Option<crate::connect::PositionAnchor>, now: Instant) -> Option<u64> {
+    anchor.as_ref().map(|_| anchor_position_ms(anchor, now))
 }
 
 /// Round-4 safety net: the wake-up command is sent once; if the old Spirc task
@@ -1126,8 +1335,7 @@ fn passthrough_mixer(config: MixerConfig) -> Result<Arc<dyn Mixer>, librespot_co
 //   (c) no credit has been granted since the last start()/stop().
 // The arm is consumed by the FIRST audio write after it, granted or not, so a reconnect
 // in the middle of a track never leaves a pending arm that a later pause/resume could
-// pick up. start() and stop() reset the credit. Never on pause/resume (no relay start
-// there), never repeated within a start().
+// pick up. start() and stop() reset the credit. Never repeated within a start().
 //
 // Phase 95-10 (CONN-03, lever L5): a passthrough relay start INSIDE the skip mark arms with
 // the mark's generation and pre-skip serial (`relay_start_arm`). The sink then
@@ -1138,8 +1346,28 @@ fn passthrough_mixer(config: MixerConfig) -> Result<Arc<dyn Mixer>, librespot_co
 //       to that write (`grant_skip_credit`): rules (b) and (c) do not apply, because the lead
 //       the sink built before left with the old connection that LMS dropped at the skip,
 //   (f) grants it once per mark generation (a reconnect inside the same mark gets nothing).
-// A gapless serial change without a mark, a pause/resume and a mid-track reconnect still
-// arm plainly or not at all and get no credit. PCM starts always arm plainly.
+// A gapless serial change without a mark and a mid-track reconnect still arm plainly or not at
+// all and get no credit. PCM starts always arm plainly.
+//
+// Phase 101.1-03 (#251, D-01, D-02): a pause/resume has no relay start either, but LMS's pause
+// fade drains about 0.29 s of the player buffer at every pause, and a resume that restarts at a
+// zero credit never gets it back (six pauses took woorszt's buffer from 784 KB to 31 KB).
+//   (g) At the first write after a start() that follows a pause (the dispatcher's pause flag, set
+//       on PlayerEvent::Paused for an app and an LMS pause alike) and brought no relay arm, the
+//       sink grants a one-off top-up: held = the lead the model read at stop() minus
+//       RESUME_DRAIN_EST_FRAMES, credit = BURST_CREDIT_FRAMES - held - refund (`resume_topup`).
+//       Never above the cap: the total lead is never larger than after a session start, no
+//       fixed per-pause amount. A consumed relay arm (fresh or skip) wins and the top-up is
+//       dropped; a held skip arm keeps the resume at 1x; an unknown lead (no grant since the
+//       session started, a mid-track relay restart) grants nothing. The lead model is
+//       carry + the active mode's pacing timeline - elapsed, see `current_lead`.
+//       101.1-08 (repair): after an LMS-side resume the control handler stamps the receipt of
+//       /control/play and the sink's start() takes it; the time from the stamp to that start()
+//       (at most RESUME_LAG_MAX) is what the player played unfed and comes off held
+//       (`resume_topup_lag`), so the top-up grows by it and the cap still bounds the total.
+//       The time from start() to the first write is not lag: the pacing clock (began_at) repays
+//       it already. An app resume has no stamp and a Paused event drops it; the line ends with
+//       lag=<ms>ms (charged), lag=none (no stamp) or lag=0ms capped=<ms>ms (older than the bound).
 
 /// LMS's OGG output threshold (20 tenths of a second at 44.1 kHz) ...
 const BURST_THRESHOLD_FRAMES: u64 = 20 * 4410;
@@ -1157,6 +1385,125 @@ const BURST_FRESH_WINDOW: Duration = Duration::from_secs(5);
 /// sink does (the GET precedes `Playing` by the Spotify transfer-to-resume gap, 2.5 s
 /// normal, 4 s slow).
 const BURST_ARM_MAX_AGE: Duration = Duration::from_secs(10);
+/// 101.1-03 (D-01): what LMS's pause fade drains from the player buffer at one pause, in frames.
+/// 290 ms = `drain_est_ms` of the DRAIN_1011 line (101.1-02-EVIDENCE.md, orchestrator decision
+/// D10_DECISION_1011): the floor, in steps of 10 ms, of the smallest per-cycle net loss
+/// (296 ms) over nine healthy cycles of the before runs
+/// 95-skip95-pauseplay-mixed10-1-261222-2347, 95-skip95-pauseplay-mixed10-2-261222-2352 and
+/// 95-skip95-pauseplay-pnp-2-261223-0012 (spoton-messdaten).
+const RESUME_DRAIN_EST_FRAMES: u64 = 290 * 44_100 / 1000;
+/// 101.1-08 (repair, GH #251): the longest resume lag the top-up believes. The lag is the time
+/// from the receipt of `/control/play` to the sink's start(), the part of an LMS-side resume
+/// the player plays unfed (LMS unpauses the player first, the helper starts later). 20 resumes
+/// of the 101.1-08 runs measured 2..7 ms and one 316 ms; a lag above this bound is a stamp that
+/// belongs to something else and grants nothing (the line names it, `ResumeLag::Capped`).
+const RESUME_LAG_MAX: Duration = Duration::from_secs(1);
+
+
+/// 101.1-03 (D-01): the arithmetic of the pause top-up. `b_stop` is the lead the model read at
+/// stop() (what the player held when the sink stopped), `drain_est` what LMS's pause fade takes
+/// from the player buffer, `refund` the refund already open at this start(). Returns (held, topup):
+/// held = b_stop - drain_est (floored at 0) is what the player still holds, topup = CAP - held -
+/// refund (0 when held + refund reaches the cap) is the one-off credit that fills it up again, so
+/// held + topup + refund never exceeds BURST_CREDIT_FRAMES whenever topup > 0.
+fn resume_topup(b_stop: u64, drain_est: u64, refund: u64) -> (u64, u64) {
+    resume_topup_lag(b_stop, drain_est, 0, refund)
+}
+
+/// 101.1-08 (repair, GH #251): `resume_topup` with the resume lag. `lag` is what the player
+/// played unfed between the unpause and the start of the sink (`ResumeLag::frames`); it
+/// comes off held like the drain, so the top-up grows by it and the cap still bounds the total.
+/// With lag 0 this is exactly `resume_topup`.
+fn resume_topup_lag(b_stop: u64, drain_est: u64, lag: u64, refund: u64) -> (u64, u64) {
+    let held = b_stop.saturating_sub(drain_est).saturating_sub(lag);
+    let topup = BURST_CREDIT_FRAMES.saturating_sub(held.saturating_add(refund));
+    (held, topup)
+}
+
+/// 101.1-08 (repair, GH #251): what the resume line says about the lag, so a log can tell an app
+/// resume from a stamp that was too old.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeLag {
+    /// No stamp (an app resume, or a resume the stamp does not belong to): lag=none.
+    NoStamp,
+    /// The lag in frames the top-up charged: lag=<ms>ms.
+    Charged(u64),
+    /// A stamp older than `RESUME_LAG_MAX`, measured in ms, charged nothing: lag=0ms capped=<ms>ms.
+    Capped(u64),
+}
+
+impl ResumeLag {
+    /// The frames charged against held.
+    fn frames(self) -> u64 {
+        match self {
+            ResumeLag::Charged(f) => f,
+            ResumeLag::NoStamp | ResumeLag::Capped(_) => 0,
+        }
+    }
+}
+
+/// 101.1-08 (repair, GH #251): the resume lag from the time between the receipt of
+/// `/control/play` and the sink's start() (`began_at`, WR-01: not the first write, the pacing
+/// clock repays that part). None (an app resume has no stamp) is `NoStamp`, a time above
+/// `RESUME_LAG_MAX` (a stale stamp) is `Capped` and charges nothing.
+fn resume_lag(since_stamp: Option<Duration>) -> ResumeLag {
+    match since_stamp {
+        None => ResumeLag::NoStamp,
+        Some(d) if d <= RESUME_LAG_MAX => {
+            ResumeLag::Charged(u64::try_from(d.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000u128).unwrap_or(0))
+        }
+        Some(d) => ResumeLag::Capped(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+    }
+}
+
+/// 101.1-03 (D-01): the lead model, frames the player holds: what it held when the sink started
+/// (`carry`) plus what the sink delivered on its pacing timeline minus what wall time played.
+///
+/// 101.1-07 (A1-WR-02): `origin_frames` is the signed re-base point (timeline minus elapsed at the
+/// grant), so a sink that was behind wall time there does not clamp the model to a deficit.
+fn model_lead(carry: u64, timeline_frames: u128, elapsed_frames: u128, origin_frames: i128) -> u64 {
+    let lead = i128::try_from(carry)
+        .unwrap_or(i128::MAX)
+        .saturating_add(i128::try_from(timeline_frames).unwrap_or(i128::MAX))
+        .saturating_sub(i128::try_from(elapsed_frames).unwrap_or(i128::MAX))
+        .saturating_sub(origin_frames);
+    u64::try_from(lead.max(0)).unwrap_or(u64::MAX)
+}
+
+/// 101.1-07 (A1-WR-02): the signed re-base point of the lead model.
+fn signed_origin(timeline_frames: u128, elapsed_frames: u128) -> i128 {
+    i128::try_from(timeline_frames).unwrap_or(i128::MAX)
+        - i128::try_from(elapsed_frames).unwrap_or(i128::MAX)
+}
+
+/// 101.1-03 (D-13): the line of every start() that follows a stop(), once, at the write that
+/// decides it. `credit` is the granted top-up (None: none, `reason` says why: no_pause, no_model,
+/// held, arm, cap); `lead` is held + credit + refund right after the decision (None: unknown);
+/// `lead_at_stop` the lead the model read at stop(); `lag` (101.1-08, appended last) the resume lag
+/// the top-up charged: `lag=<ms>ms`, `lag=none` without a stamp, `lag=0ms capped=<ms>ms` for a stamp
+/// older than the bound.
+fn resume_line(credit: Option<u64>, reason: &str, lead: Option<u64>, lead_at_stop: Option<u64>, lag: ResumeLag) -> String {
+    let ms = |frames: u64| frames.saturating_mul(1000) / u64::from(SAMPLE_RATE);
+    let opt = |frames: Option<u64>| frames.map_or_else(|| "unknown".to_string(), |f| format!("{}ms", ms(f)));
+    let head = match credit {
+        Some(n) => format!("credit={} frames ({}ms)", n, ms(n)),
+        None => "credit=none".to_string(),
+    };
+    let lag_text = match lag {
+        ResumeLag::NoStamp => "none".to_string(),
+        ResumeLag::Charged(f) => format!("{}ms", ms(f)),
+        ResumeLag::Capped(measured) => format!("0ms capped={measured}ms"),
+    };
+    format!(
+        "[spoton/unified] resume: {} reason={} lead={} lead_at_stop={} drain_est={}ms lag={}",
+        head,
+        reason,
+        opt(lead),
+        opt(lead_at_stop),
+        ms(RESUME_DRAIN_EST_FRAMES),
+        lag_text
+    )
+}
 
 /// Relay -> sink signal "a fresh /stream relay just started" (see the block above).
 struct BurstArm {
@@ -1173,6 +1520,10 @@ struct BurstArm {
     // GH #236 (late skip): the sink granted the fresh-start credit to the arm of the current
     // relay start; every new arm clears it. Read by the relay's late-skip hold.
     fresh_granted: AtomicBool,
+    // 101.1-07 (RR1-WR-01): frames of audio pages the relay start KEPT and served from the queue
+    // before the arm (OGG only; PCM drains everything). Set by the relay next to the arm, read by
+    // the sink with it; every new arm clears it.
+    kept_frames: AtomicU64,
 }
 
 impl BurstArm {
@@ -1184,16 +1535,31 @@ impl BurstArm {
             relay_bytes: AtomicU64::new(0),
             refund: std::sync::Mutex::new(None),
             fresh_granted: AtomicBool::new(false),
+            kept_frames: AtomicU64::new(0),
         }
     }
 
-    /// Relay side: a relay start was just served.
+    /// Sink side: the frames the arm's relay start kept; read once with the arm.
+    fn take_kept_frames(&self) -> u64 {
+        self.kept_frames.swap(0, Ordering::AcqRel)
+    }
+
+    /// Relay side: a relay start was just served. Tests only: the relay start arms through `relay_start_arm_kept`.
+    #[cfg(test)]
     fn arm(&self) {
         self.arm_at(Instant::now());
     }
 
+    #[cfg(test)]
     fn arm_at(&self, when: Instant) {
+        self.arm_with(when, 0);
+    }
+
+    /// 101.1-07 (RR2-IN-01): the arm together with the frames the relay start kept; the frames are
+    /// stored BEFORE `armed` is set, so a sink write that consumes the arm always reads them.
+    fn arm_with(&self, when: Instant, kept: u64) {
         self.fresh_granted.store(false, Ordering::Release);
+        self.kept_frames.store(kept, Ordering::Release);
         *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some(when);
         self.armed.store(true, Ordering::Release);
@@ -1206,7 +1572,12 @@ impl BurstArm {
     }
 
     fn arm_skip_at(&self, gen: u64, s0: u32, when: Instant) {
+        self.arm_skip_with(gen, s0, when, 0);
+    }
+
+    fn arm_skip_with(&self, gen: u64, s0: u32, when: Instant, kept: u64) {
         self.fresh_granted.store(false, Ordering::Release);
+        self.kept_frames.store(kept, Ordering::Release);
         *self.skip.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, s0));
         *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some(when);
         self.armed.store(true, Ordering::Release);
@@ -1288,14 +1659,40 @@ impl BurstArm {
     }
 }
 
+/// 101.1-07 (RR1-WR-01): the frames of audio the kept pages of a relay start span. The pages are
+/// evenly sized, so n pages span (last - first) * n / (n - 1) frames; one page counts as
+/// BURST_PAGE_FRAMES. Capped at the relay's own backlog bound. Zero for PCM (it keeps nothing)
+/// or when nothing was kept.
+fn kept_audio_frames(kept: &[Bytes]) -> u64 {
+    let granules: Vec<i64> = kept
+        .iter()
+        .flat_map(|c| ogg_pages(c))
+        .filter(|pg| pg.granule > 0)
+        .map(|pg| pg.granule)
+        .collect();
+    let n = granules.len() as u64;
+    match (granules.iter().min(), granules.iter().max()) {
+        (Some(lo), Some(hi)) if n > 1 => (((hi - lo) as u64).saturating_mul(n) / (n - 1)).min(RELAY_BACKLOG_MAX_FRAMES),
+        (Some(_), Some(_)) => BURST_PAGE_FRAMES,
+        _ => 0,
+    }
+}
+
 /// Relay side of the burst arm at a `/stream` relay start. `mark` is the skip mark the
 /// start read (`SkipMark::active`, the same read as `relay_start_skip`). 95-10 (L5): a
 /// passthrough start inside a mark with a known pre-skip serial arms with the mark (rules d
 /// to f above); every other start, PCM included, arms plainly as before.
+#[cfg(test)]
 fn relay_start_arm(burst: &BurstArm, mark: Option<(u64, u32)>, passthrough: bool) {
+    relay_start_arm_kept(burst, mark, passthrough, 0);
+}
+
+/// 101.1-07 (RR2-IN-01): `relay_start_arm` with the frames of the pages the relay start kept
+/// (OGG), handed over with the arm itself.
+fn relay_start_arm_kept(burst: &BurstArm, mark: Option<(u64, u32)>, passthrough: bool, kept: u64) {
     match mark {
-        Some((gen, s0)) if passthrough && s0 != 0 => burst.arm_skip(gen, s0),
-        _ => burst.arm(),
+        Some((gen, s0)) if passthrough && s0 != 0 => burst.arm_skip_with(gen, s0, Instant::now(), kept),
+        _ => burst.arm_with(Instant::now(), kept),
     }
 }
 
@@ -1436,16 +1833,49 @@ fn deselect_event(event: &PlayerEvent, suppressed: bool) -> DeselectEvent {
 /// relay sent for the old track (PCM; 0 in OGG mode, where the relay does not count).
 /// 101-07 D-12 (GH #236): `old_track_bytes` counts forwarded bytes only; `dropped_bytes` at
 /// the end carries the PCM bytes the sink held back after a skip (prefix unchanged).
+///
+/// 101.1-06 (D-02, D-13): `credit` is what the boundary itself granted (the PCM-Next skip
+/// credit, frames), None for no grant. The line is written after that decision, so it keeps one
+/// line per boundary; `mono_ms` and `lead` are read at the boundary, before the grant.
 fn track_generation_line(
     old_gen: u64,
     new_gen: u64,
     mono_ms: u64,
     old_track_bytes: u64,
     dropped_bytes: u64,
+    lead: Option<u64>,
+    credit: Option<u64>,
 ) -> String {
     format!(
-        "[spoton/unified] Connect track generation {} -> {} mono_ms={} old_track_bytes={} dropped_bytes={}",
-        old_gen, new_gen, mono_ms, old_track_bytes, dropped_bytes
+        "[spoton/unified] Connect track generation {} -> {} mono_ms={} old_track_bytes={} dropped_bytes={}{}",
+        old_gen, new_gen, mono_ms, old_track_bytes, dropped_bytes, lead_credit_suffix(lead, credit)
+    )
+}
+
+/// 101.1-03 (D-13): the end of a serial change or track generation line, the lead the player
+/// holds there (None: unknown) and that no credit was granted by the line itself.
+fn lead_suffix(lead: Option<u64>) -> String {
+    lead_credit_suffix(lead, None)
+}
+
+/// 101.1-06 (D-02, D-13): `lead_suffix` with the credit the line's own boundary granted
+/// (frames; None: `credit=none`).
+fn lead_credit_suffix(lead: Option<u64>, credit: Option<u64>) -> String {
+    let credit = credit.map_or_else(|| "none".to_string(), |frames| frames.to_string());
+    match lead {
+        Some(frames) => format!(" lead={}ms credit={}", frames.saturating_mul(1000) / u64::from(SAMPLE_RATE), credit),
+        None => format!(" lead=unknown credit={credit}"),
+    }
+}
+
+/// 101.1-03 (D-13): the OGG serial change line; the text up to `timeline` is the one of phase
+/// 95 and 101, the lead follows it.
+fn ogg_serial_change_line(old: u32, new: u32, lead: Option<u64>) -> String {
+    format!(
+        "[spoton/unified] OGG serial change: {} -> {} \u{2014} continuing rate-limiter timeline{}",
+        old,
+        new,
+        lead_suffix(lead)
     )
 }
 
@@ -1633,6 +2063,39 @@ struct UnifiedHttpStreamSink {
     // Drop lines written since the sink was opened and the last one (what the cells read).
     pcm_drop_lines_logged: u64,
     last_pcm_drop_line: Option<String>,
+    // 101.1-03 (D-01, D-13): the lead model across stop()/start(), see `current_lead`.
+    lead_known: bool,
+    lead_carry_frames: u64,
+    pacing_timeline_frames: u128,
+    lead_at_stop: Option<u64>,
+    // 101.1-07 (A1-WR-01): serial and granule of the last audio page, kept across stop()/start()
+    // so the first page after a resume of the same stream is on the pacing timeline.
+    ogg_last_audio: Option<(u32, i64)>,
+    // 101.1-07 (A1-WR-04): when the open credit was a skip credit (the PCM Next boundary or a
+    // skip-driven relay start); a plain arm shortly after it is the skip's own new GET.
+    skip_credit_at: Option<Instant>,
+    // 101.1-07 (A1-WR-03): `SkipMark::lead_epoch` at the stop() that read `lead_at_stop`.
+    stop_epoch: u64,
+    resume_pending: Option<u64>,
+    // 101.1-08 (repair): the lag of the `/control/play` this start() answers (an LMS-side resume),
+    // measured from its receipt to began_at (WR-01); NoStamp for every other start.
+    resume_lag: ResumeLag,
+    topup_held: Option<u64>,
+    resume_line_due: bool,
+    resume_none_reason: Option<&'static str>,
+    stopped: bool,
+    last_resume_line: Option<String>,
+    // 101.1-03 (D-13): the part of the sink's lead a skip flushed (see `grant_skip_credit`), and
+    // the last OGG serial change line (what the cells read).
+    // 101.1-07 (A1-WR-02): signed, the sink may be behind wall time at the re-base point.
+    lead_origin_frames: i128,
+    last_serial_change_line: Option<String>,
+    // 101.1-06 (D-02): a PCM generation boundary whose skip credit is not decided yet (the old
+    // title's drop episode may still be open), the skip credit lines written since the sink
+    // was opened and the last track generation line (what the cells read).
+    pcm_next_pending: bool,
+    skip_credit_lines: u64,
+    last_generation_line: Option<String>,
 }
 
 impl UnifiedHttpStreamSink {
@@ -1695,6 +2158,25 @@ impl UnifiedHttpStreamSink {
             pcm_dropped_since_gen: 0,
             pcm_drop_lines_logged: 0,
             last_pcm_drop_line: None,
+            lead_known: false,
+            lead_carry_frames: 0,
+            pacing_timeline_frames: 0,
+            lead_at_stop: None,
+            ogg_last_audio: None,
+            skip_credit_at: None,
+            stop_epoch: 0,
+            resume_pending: None,
+            resume_lag: ResumeLag::NoStamp,
+            topup_held: None,
+            resume_line_due: false,
+            resume_none_reason: None,
+            stopped: false,
+            last_resume_line: None,
+            lead_origin_frames: 0,
+            last_serial_change_line: None,
+            pcm_next_pending: false,
+            skip_credit_lines: 0,
+            last_generation_line: None,
         }
     }
 
@@ -1739,18 +2221,61 @@ impl UnifiedHttpStreamSink {
     /// of the last audio page of an OGG write (None for PCM), `timeline_frames` the timeline
     /// the write is paced on; both serve the skip arm of 95-10 (L5) only.
     fn maybe_grant_credit(&mut self, audio_serial: Option<u32>, timeline_frames: u128) {
+        // 101.1-03 (D-01): the timeline the active mode paces on (PCM frames_consumed, OGG
+        // ogg_timeline_frames), so the lead model needs no mode branch.
+        self.pacing_timeline_frames = timeline_frames;
         // 101-08 A2-CR-01 (D-13): a refund report of the relay first, whatever follows.
         if let Some((gen, frames)) = self.burst.take_skip_refund() {
             self.apply_skip_refund(gen, frames);
+            // 101.1-03 (D-01): an open top-up gives way to the refund, the sum stays in the cap.
+            if let Some(held) = self.topup_held {
+                self.credit_frames = self
+                    .credit_frames
+                    .min(BURST_CREDIT_FRAMES.saturating_sub(held.saturating_add(self.refund_frames)));
+            }
         }
         // 95-10 (L5) rule (d): audio of the pre-skip serial leaves a skip arm pending.
         if self.burst.held_for(audio_serial, SKIP_ARM_TTL) {
+            // 101.1-03 (Pitfall 5): the decision is retried at every write until the first non-held
+            // one; held past BURST_FRESH_WINDOW after start() it ends with reason=held.
+            self.expire_held_resume();
             return;
         }
         // Consumed whatever the verdict, so a mid-track arm cannot linger for a later restart.
         let Some(skip) = self.burst.take(BURST_ARM_MAX_AGE) else {
+            // 101.1-03 (D-01, D-02): no relay start came with this resume, so the top-up (or the
+            // reason there is none) is decided here.
+            self.decide_resume_topup();
             return;
         };
+        // A consumed arm (fresh or skip) always wins over a top-up (rule g).
+        // 101.1-07 (A1-CR-01): a top-up granted at an earlier write is remembered, a plain arm
+        // after it (LMS re-opened /stream for the resume) replaces it.
+        let was_topup = self.topup_held.is_some();
+        // 101.1-07 (RR1-WR-01): the pages the relay start kept were already queued behind the
+        // top-up; they are part of what the new connection holds.
+        let kept = self.burst.take_kept_frames();
+        self.resume_pending = None;
+        self.topup_held = None;
+        self.grant_arm_credit(skip, audio_serial, timeline_frames, was_topup, kept);
+        if self.resume_line_due {
+            self.resume_line_due = false;
+            self.resume_none_reason = None;
+            let lead = self.lead_known.then(|| self.planned_lead());
+            self.write_resume_line(None, "arm", lead, ResumeLag::NoStamp);
+        }
+    }
+
+    /// The credit of a consumed relay arm: the skip credit of 95-10 (L5), or the session start /
+    /// resume credit of rules (b) and (c). Unchanged by 101.1-03 apart from the lead model.
+    fn grant_arm_credit(
+        &mut self,
+        skip: Option<(u64, u32)>,
+        audio_serial: Option<u32>,
+        timeline_frames: u128,
+        was_topup: bool,
+        kept: u64,
+    ) {
         if let Some((gen, _s0)) = skip {
             if let Some(serial) = audio_serial {
                 self.grant_skip_credit(gen, serial, timeline_frames);
@@ -1758,6 +2283,34 @@ impl UnifiedHttpStreamSink {
             return;
         }
         if self.credit_frames != 0 {
+            if was_topup && !self.resume_window_over() {
+                // 101.1-07 (A1-CR-01): LMS answered the resume with a new /stream GET after the
+                // first write took its top-up. The new GET flushed the player, so the arm gets
+                // what it got before 101.1-03 (the full credit, never above the cap) and the
+                // top-up gives way; the model starts again at this write.
+                self.rebase_to_cap(timeline_frames, kept);
+                self.burst.note_fresh_credit();
+                let lead = Some(self.planned_lead());
+                // 101.1-07 (RR2-IN-02): the line prints what the arm added (the cap minus the kept
+                // frames) and the kept frames themselves, so a rig log shows whether they were counted.
+                let kept = kept.min(BURST_CREDIT_FRAMES);
+                let line = resume_line(Some(BURST_CREDIT_FRAMES - kept), "arm_after_topup", lead, self.lead_at_stop, ResumeLag::NoStamp);
+                let line = format!("{line} kept={}ms", kept * 1000 / u64::from(SAMPLE_RATE));
+                log::info!("{line}");
+                self.last_resume_line = Some(line);
+                return;
+            }
+            if self.skip_credit_at.take().is_some_and(|at| at.elapsed() <= self.burst_fresh_window) {
+                // 101.1-07 (A1-WR-04): the plain relay start of the skip itself (PCM Next: no old
+                // title write came between LMS's new GET and the landing). It re-bases the credit
+                // of the same generation to this write, no second grant is counted, and the
+                // model stays.
+                self.rebase_to_cap(timeline_frames, kept);
+                return;
+            }
+            // 101.1-03 (D-01): a relay start inside a start() that already holds its credit is a
+            // new GET; what the model counted went with the old connection.
+            self.lead_known = false;
             return;
         }
         let age = self.began_at.elapsed();
@@ -1766,9 +2319,16 @@ impl UnifiedHttpStreamSink {
                 "[spoton/unified] fresh-relay credit not granted: sink timeline is {}ms old (mid-track relay restart)",
                 age.as_millis()
             );
+            // 101.1-03 (D-01): the new GET flushed what the model counted; the lead is unknown
+            // until the next credit.
+            self.lead_known = false;
             return;
         }
         self.credit_frames = BURST_CREDIT_FRAMES;
+        // 101.1-03 (D-01): a new GET flushed the player, the credit alone is its lead.
+        self.lead_carry_frames = 0;
+        self.lead_origin_frames = 0;
+        self.lead_known = true;
         // GH #236 (late skip): this relay start is a session start or a resume, not held.
         self.burst.note_fresh_credit();
         log::info!(
@@ -1777,6 +2337,123 @@ impl UnifiedHttpStreamSink {
             BURST_CREDIT_FRAMES,
             BURST_CREDIT_FRAMES * 1000 / u64::from(SAMPLE_RATE)
         );
+    }
+
+    /// 101.1-07 (A1-CR-01): re-bases the open credit to THIS write: from here the sink may run
+    /// exactly BURST_CREDIT_FRAMES ahead of wall time, whatever it was ahead before (a new GET
+    /// flushed the player). The model starts again at this write, so it reads the cap.
+    ///
+    /// 101.1-07 (RR1-WR-01): `kept` are the frames the relay start kept and served from the queue
+    /// (OGG; PCM drains everything and passes 0). They already sit in the new connection, so the
+    /// arm's credit is the cap MINUS them and the model carries them: the connection holds the cap,
+    /// not the cap plus the top-up pages.
+    fn rebase_to_cap(&mut self, timeline_frames: u128, kept: u64) {
+        let kept = kept.min(BURST_CREDIT_FRAMES);
+        let elapsed_frames =
+            self.began_at.elapsed().as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000u128;
+        let credit = timeline_frames
+            .saturating_add(u128::from(BURST_CREDIT_FRAMES - kept))
+            .saturating_sub(elapsed_frames);
+        self.credit_frames = u64::try_from(credit).unwrap_or(u64::MAX);
+        self.refund_frames = 0;
+        self.lead_carry_frames = kept;
+        self.lead_origin_frames = signed_origin(timeline_frames, elapsed_frames);
+        self.lead_known = true;
+    }
+
+    /// 101.1-03 (D-01): the lead the player holds right now, frames, from the model of
+    /// `model_lead`. None while no grant has established it (a session start, a mid-track relay
+    /// restart): such a lead grants nothing.
+    fn current_lead(&self) -> Option<u64> {
+        if !self.lead_known {
+            return None;
+        }
+        let elapsed_frames =
+            self.began_at.elapsed().as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000u128;
+        Some(model_lead(
+            self.lead_carry_frames,
+            self.pacing_timeline_frames,
+            elapsed_frames,
+            self.lead_origin_frames,
+        ))
+    }
+
+    /// 101.1-03 (D-13): the lead the open credits establish, held + credit + refund.
+    fn planned_lead(&self) -> u64 {
+        let planned = i128::from(self.lead_carry_frames)
+            + i128::from(self.credit_frames)
+            + i128::from(self.refund_frames)
+            - self.lead_origin_frames;
+        u64::try_from(planned.max(0)).unwrap_or(u64::MAX)
+    }
+
+    /// 101.1-03 (Pitfall 5): true once the sink timeline is older than BURST_FRESH_WINDOW.
+    fn resume_window_over(&self) -> bool {
+        self.began_at.elapsed() > self.burst_fresh_window
+    }
+
+    /// 101.1-03 (Pitfall 5): a resume whose writes stay held past the fresh window gets no top-up;
+    /// the line says why, once.
+    fn expire_held_resume(&mut self) {
+        if !self.resume_line_due || !self.resume_window_over() {
+            return;
+        }
+        self.resume_line_due = false;
+        self.resume_pending = None;
+        self.resume_none_reason = None;
+        let lead = self.current_lead();
+        self.write_resume_line(None, "held", lead, ResumeLag::NoStamp);
+    }
+
+    /// 101.1-03 (D-13): writes the resume line once and keeps it for the cells.
+    fn write_resume_line(&mut self, credit: Option<u64>, reason: &str, lead: Option<u64>, lag: ResumeLag) {
+        let line = resume_line(credit, reason, lead, self.lead_at_stop, lag);
+        log::info!("{line}");
+        self.last_resume_line = Some(line);
+    }
+
+    /// 101.1-03 (D-01, D-02): the first write after a start() that followed a stop() and brought
+    /// no relay arm. With a pause flag and a known lead at stop it grants the one-off top-up of
+    /// `resume_topup`; otherwise it writes the reason there is none. Never calls
+    /// `note_fresh_credit`: a top-up is no relay start.
+    fn decide_resume_topup(&mut self) {
+        if !self.resume_line_due {
+            return;
+        }
+        self.resume_line_due = false;
+        let Some(b_stop) = self.resume_pending.take() else {
+            let reason = self.resume_none_reason.take().unwrap_or("no_model");
+            let lead = self.current_lead();
+            self.write_resume_line(None, reason, lead, ResumeLag::NoStamp);
+            return;
+        };
+        self.resume_none_reason = None;
+        if self.credit_frames != 0 {
+            let lead = Some(self.planned_lead());
+            self.write_resume_line(None, "arm", lead, ResumeLag::NoStamp);
+            return;
+        }
+        if self.resume_window_over() {
+            let lead = self.current_lead();
+            self.write_resume_line(None, "held", lead, ResumeLag::NoStamp);
+            return;
+        }
+        // check 1, WARNING 5: a refund applied first in this function counts against the cap.
+        // 101.1-08 (repair): what the player played unfed between the unpause and this write.
+        let lag = std::mem::replace(&mut self.resume_lag, ResumeLag::NoStamp);
+        let (held, topup) = resume_topup_lag(b_stop, RESUME_DRAIN_EST_FRAMES, lag.frames(), self.refund_frames);
+        self.lead_carry_frames = held;
+        self.lead_origin_frames = 0;
+        self.lead_known = true;
+        if topup == 0 {
+            let lead = Some(held.saturating_add(self.refund_frames));
+            self.write_resume_line(None, "cap", lead, lag);
+            return;
+        }
+        self.credit_frames = topup;
+        self.topup_held = Some(held);
+        let lead = Some(held.saturating_add(topup).saturating_add(self.refund_frames));
+        self.write_resume_line(Some(topup), "topup", lead, lag);
     }
 
     /// 101-08 A2-CR-01 (D-13): applies a relay refund report. A generation gets the skip credit
@@ -1817,9 +2494,15 @@ impl UnifiedHttpStreamSink {
                 "[spoton/unified] skip-driven relay start: no burst credit, mark generation {} already used",
                 gen
             );
+            // 101.1-03 (D-01): a skip-driven relay start is a new GET all the same.
+            self.lead_known = false;
             return;
         }
         self.skip_credit_gen = gen;
+        self.skip_credit_at = Some(Instant::now());
+        // 101.1-07 (RR1-IN-01): the skip credit replaces a held resume top-up (the skip flushed the
+        // player); a stale one would send the skip's own plain arm into the late-arm branch.
+        self.topup_held = None;
         let elapsed_frames =
             self.began_at.elapsed().as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000u128;
         // expected(this write) = timeline - credit = elapsed - BURST_CREDIT_FRAMES.
@@ -1829,7 +2512,47 @@ impl UnifiedHttpStreamSink {
         self.credit_frames = u64::try_from(credit).unwrap_or(u64::MAX);
         // 101-08 A2-CR-01 (D-13): the re-base above already holds the whole lead.
         self.refund_frames = 0;
+        // 101.1-03 (D-01): a skip flushes the player; the re-based credit is its lead. The model
+        // starts again at this write: what the sink was ahead of wall time here (timeline minus
+        // elapsed) went with the old connection, so the model reads the cap after the skip burst
+        // and not the pre-skip sink lead plus the cap.
+        self.lead_carry_frames = 0;
+        self.lead_origin_frames = signed_origin(timeline_frames, elapsed_frames);
+        self.lead_known = true;
+        self.skip_credit_lines += 1;
         log::info!("{}", skip_credit_line(gen, serial));
+    }
+
+    /// 101.1-06 (D-02, RESEARCH Pattern 3): the skip credit of a PCM Next, decided at the sink's
+    /// track generation boundary (`write`), once per boundary. Returns the credit granted, the
+    /// cap (BURST_CREDIT_FRAMES: `grant_skip_credit` re-bases to exactly that lead), or None.
+    ///
+    /// - Waits (the boundary stays pending) while the old title's PCM drop episode is open
+    ///   (`pcm_drop_due`): no old-title byte is credited.
+    /// - Closes without a grant when no skip mark is held (a natural advance, the mark's TTL
+    ///   over), when the mark generation already bought a credit (`skip_credit_gen`: a second
+    ///   boundary of the same generation, the OGG path included) or in OGG passthrough.
+    /// - A Seeked landing never reaches here: it moves no track generation, so no boundary.
+    ///   `hold_state` reports a landing for a Changed one (`advance_on_title_landing` counts both).
+    fn take_pcm_next_credit(&mut self, now: Instant, timeline_frames: u128) -> Option<u64> {
+        if !self.pcm_next_pending {
+            return None;
+        }
+        if self.passthrough {
+            self.pcm_next_pending = false;
+            return None;
+        }
+        if self.pcm_drop_due(now) {
+            return None;
+        }
+        self.pcm_next_pending = false;
+        let (gen, landed) = self.skip_mark.hold_state(now)?;
+        if !landed || gen <= self.skip_credit_gen {
+            return None;
+        }
+        // PCM has no serial; 0 stands in for the line's `new serial` field.
+        self.grant_skip_credit(gen, 0, timeline_frames);
+        Some(BURST_CREDIT_FRAMES)
     }
 
     /// Non-blocking hand-over of one chunk to the /stream relay (GH #202).
@@ -2498,9 +3221,66 @@ struct SkipMark {
     // armed (a relay start that read it, or the late arm in `SkipFilter::poll`). A later
     // relay start that reads a generation at or below it is not the skip's own start.
     claimed: AtomicU64,
+    // 101.1-03 (D-02): the player was paused (PlayerEvent::Paused) and the sink has not
+    // restarted since. Set by the dispatchers, cleared by the sink at start().
+    pause: AtomicBool,
+    // 101.1-07 (A1-WR-03): bumped by every landing and every session end. The sink reads it at
+    // stop() and at start(): a changed value means the lead it read at stop() belongs to other
+    // audio (a skip while paused, a new session), so the resume gets no top-up.
+    lead_epoch: AtomicU64,
+    // 101.1-08 (repair, GH #251): receipt of the last `/control/play`, taken by the sink's start().
+    play_stamp: std::sync::Mutex<Option<Instant>>,
 }
 
 impl SkipMark {
+    /// 101.1-08 (repair): `/control/play` was received at `at` (the control handler).
+    fn note_play_receipt(&self, at: Instant) {
+        *self.play_stamp.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    /// 101.1-08 (repair): the sink's start() takes the stamp (reads and clears it).
+    fn take_play_stamp(&self) -> Option<Instant> {
+        self.play_stamp.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// 101.1-08 (repair): a Paused event (and the end of a pause for good) drops the stamp.
+    fn clear_play_stamp(&self) {
+        *self.play_stamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 101.1-07 (A1-WR-03): the lead the sink read at its last stop() is no longer the player's.
+    fn invalidate_lead(&self) {
+        self.lead_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 101.1-07 (A1-WR-03): the lead-validity counter.
+    fn lead_epoch(&self) -> u64 {
+        self.lead_epoch.load(Ordering::Acquire)
+    }
+
+    /// 101.1-03 (D-02): the player paused (PlayerEvent::Paused, an app pause and an LMS pause
+    /// alike). Never cleared on Playing: Playing precedes the sink's start().
+    fn note_pause(&self) {
+        // 101.1-08 (repair, IN-01): the stamp goes first, so a start() between the two
+        // statements never sees the flag with an older stamp: a /control/play stamped before
+        // this pause answered nothing.
+        self.clear_play_stamp();
+        self.pause.store(true, Ordering::Release);
+    }
+
+    /// 101.1-03 (D-02): the pause is over for good (Stopped, SessionDisconnected, a TrackChanged to
+    /// another id).
+    fn clear_pause(&self) {
+        self.clear_play_stamp();
+        self.pause.store(false, Ordering::Release);
+    }
+
+    /// 101.1-03 (D-02): the sink's start() takes the flag (reads and clears it). A flag the
+    /// dispatcher missed reads as "no pause", which grants nothing.
+    fn take_pause(&self) -> bool {
+        self.pause.swap(false, Ordering::AcqRel)
+    }
+
     /// (generation, serial before the skip) while the mark is younger than `SKIP_ARM_TTL`.
     /// Never clears anything: a reader (an M15 takeover relay included) does not consume it.
     fn active(&self, now: Instant) -> Option<(u64, u32)> {
@@ -2521,6 +3301,7 @@ impl SkipMark {
     /// 101-08 A2-CR-02: a title landed (TrackChanged of any id, Seeked).
     fn note_landing(&self) {
         self.landing.fetch_add(1, Ordering::AcqRel);
+        self.invalidate_lead();
     }
 
     /// 101-08 A2-CR-02: the landing counter.
@@ -3063,6 +3844,46 @@ impl Sink for UnifiedHttpStreamSink {
         self.credit_frames = 0; // quick 261109-f4r (C): the credit is once per start()
         self.refund_frames = 0; // 101-08 A2-CR-01: and a refund with it
         let _ = self.burst.take_skip_refund();
+        // 101.1-03 (D-01, D-02): the lead model carries across the stop()/start() pair, because
+        // this start() zeroes the counters it reads. After a pause the player keeps what the
+        // pause fade left (`resume_topup`), after another stop everything it held.
+        let after_stop = std::mem::take(&mut self.stopped);
+        let paused = self.skip_mark.take_pause();
+        let play_stamp = self.skip_mark.take_play_stamp();
+        self.resume_lag = ResumeLag::NoStamp;
+        // 101.1-07 (A1-WR-03): a landing or a session end since the stop() (a skip while paused,
+        // a new session) leaves the lead of that stop() with other audio; it grants nothing.
+        if after_stop && self.skip_mark.lead_epoch() != self.stop_epoch {
+            self.lead_at_stop = None;
+        }
+        self.pacing_timeline_frames = 0;
+        self.lead_carry_frames = 0;
+        self.lead_origin_frames = 0;
+        self.lead_known = false;
+        self.topup_held = None;
+        self.skip_credit_at = None;
+        self.resume_pending = None;
+        self.resume_none_reason = None;
+        self.resume_line_due = after_stop;
+        if after_stop {
+            match (self.lead_at_stop, paused) {
+                (Some(b_stop), true) => {
+                    self.lead_carry_frames = resume_topup(b_stop, RESUME_DRAIN_EST_FRAMES, 0).0;
+                    self.lead_known = true;
+                    self.resume_pending = Some(b_stop);
+                    // WR-01: to the sink's clock start; start() -> first write is repaid by the pacing.
+                    let began = self.began_at;
+                    self.resume_lag = resume_lag(play_stamp.map(|at| began.saturating_duration_since(at)));
+                }
+                (Some(b_stop), false) => {
+                    self.lead_carry_frames = b_stop;
+                    self.lead_known = true;
+                    self.resume_none_reason = Some("no_pause");
+                }
+                (None, true) => self.resume_none_reason = Some("no_model"),
+                (None, false) => self.resume_none_reason = Some("no_pause"),
+            }
+        }
         // Quick 261110-r38 (W1): a resume continues the same logical stream and the
         // decoder does not resend its headers, so a /stream connection opened after the
         // resume needs the pages already buffered: the buffer and its serial are kept.
@@ -3079,6 +3900,19 @@ impl Sink for UnifiedHttpStreamSink {
     fn stop(&mut self) -> SinkResult<()> {
         // CRITICAL: do NOT call exit() here (Pitfall 1).
         // Connect daemon must not exit on track boundary.
+        // 101.1-03 (D-01): the lead the player holds, read before the counters are zeroed; a
+        // second stop() without a start() keeps the first reading.
+        if !self.stopped {
+            self.lead_at_stop = self.current_lead();
+            self.stop_epoch = self.skip_mark.lead_epoch();
+        }
+        self.stopped = true;
+        self.pacing_timeline_frames = 0;
+        self.lead_carry_frames = 0;
+        self.lead_origin_frames = 0;
+        self.resume_pending = None;
+        self.topup_held = None;
+        self.skip_credit_at = None;
         self.frames_consumed = 0;
         self.began_at = Instant::now();
         self.granule_offset = -1;
@@ -3093,22 +3927,39 @@ impl Sink for UnifiedHttpStreamSink {
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         let current_track_gen = self.track_gen.load(Ordering::Acquire);
+        // 101.1-06 (D-02): the timeline a PCM skip credit is re-based on, this packet included.
+        let pcm_packet_frames = match &packet {
+            AudioPacket::Samples(samples) => (samples.len() / NUM_CHANNELS as usize) as u64,
+            AudioPacket::Raw(_) => 0,
+        };
+        let pcm_timeline = u128::from(self.frames_consumed.saturating_add(pcm_packet_frames));
         if current_track_gen != self.last_track_gen {
             // D-11 (GH #237): mono_ms and the PCM bytes the relay sent for the old track
             // (0 in OGG mode, where the relay does not count).
             // 101-07 D-12 (GH #236): the boundary ends a drop episode (its line comes first).
             self.finish_pcm_drop();
             let dropped = std::mem::take(&mut self.pcm_dropped_since_gen);
-            log::info!(
-                "{}",
-                track_generation_line(
-                    self.last_track_gen,
-                    current_track_gen,
-                    diag_mono_ms(),
-                    self.burst.take_relay_bytes(),
-                    dropped,
-                )
+            let mono_ms = diag_mono_ms();
+            let relay_bytes = self.burst.take_relay_bytes();
+            let lead = self.current_lead();
+            // 101.1-06 (D-02): a boundary in PCM mode may carry the skip credit of a Next. A
+            // Seeked landing never moves the track generation (advance_on_title_landing), so a
+            // boundary is a Changed landing; the helper still requires a held skip mark.
+            if !self.passthrough {
+                self.pcm_next_pending = true;
+            }
+            let credit = self.take_pcm_next_credit(Instant::now(), pcm_timeline);
+            let line = track_generation_line(
+                self.last_track_gen,
+                current_track_gen,
+                mono_ms,
+                relay_bytes,
+                dropped,
+                lead,
+                credit,
             );
+            log::info!("{line}");
+            self.last_generation_line = Some(line);
             self.last_track_gen = current_track_gen;
             if self.passthrough {
                 log::debug!(
@@ -3118,6 +3969,10 @@ impl Sink for UnifiedHttpStreamSink {
             }
             // PCM gapless: no reset needed — frames_consumed and began_at
             // continue naturally across track boundaries.
+        } else if self.pcm_next_pending {
+            // 101.1-06 (D-02): the boundary's drop episode was still open; decide at the first
+            // write after it has ended.
+            let _ = self.take_pcm_next_credit(Instant::now(), pcm_timeline);
         }
 
         match packet {
@@ -3232,11 +4087,9 @@ impl Sink for UnifiedHttpStreamSink {
                             self.ogg_header_serial.store(serial, Ordering::Release);
                         }
                     } else if serial != self.ogg_serial {
-                        log::info!(
-                            "[spoton/unified] OGG serial change: {} -> {} — \
-                             continuing rate-limiter timeline",
-                            self.ogg_serial, serial
-                        );
+                        let line = ogg_serial_change_line(self.ogg_serial, serial, self.current_lead());
+                        log::info!("{line}");
+                        self.last_serial_change_line = Some(line);
                         self.ogg_serial = serial;
                         self.reload_timing.restart(Instant::now());
                         self.ogg_header_serial.store(serial, Ordering::Release);
@@ -3270,8 +4123,26 @@ impl Sink for UnifiedHttpStreamSink {
                     // serial's base stays the timeline before it.
                     if granule > 0 && !ogg_is_seek_eos_page(&chunk, pos..pos + page_size, serial) {
                         if self.granule_offset < 0 {
-                            self.granule_offset = granule;
+                            // 101.1-07 (A1-WR-01): a resume of the same serial (the granule above
+                            // the last one by at most one page) continues the stream, so its
+                            // first page is on the timeline; after a seek or another stream the
+                            // offset is captured at this page as before.
+                            // 101.1-07 (RR1-WR-02): only for a start() that holds a pending top-up
+                            // decision (its credit covers the page); a resume without a credit
+                            // keeps the offset at the page, so its first page leaves at once.
+                            self.granule_offset = match self.ogg_last_audio {
+                                Some((last_serial, last_granule))
+                                    if self.resume_pending.is_some()
+                                        && last_serial == serial
+                                        && granule > last_granule
+                                        && granule - last_granule <= BURST_PAGE_FRAMES as i64 =>
+                                {
+                                    last_granule
+                                }
+                                _ => granule,
+                            };
                         }
+                        self.ogg_last_audio = Some((serial, granule));
                         let relative_granule = (granule - self.granule_offset).max(0) as u128;
                         last_timeline_frames = Some(
                             self.ogg_track_base_frames.saturating_add(relative_granule)
@@ -3661,7 +4532,10 @@ async fn unified_http_server(
                             // inside the skip mark arms with the mark, so the new serial gets the
                             // credit (rules d to f there).
                             if let Some(ref burst) = burst {
-                                relay_start_arm(burst, skip_mark_now, passthrough);
+                                // 101.1-07 (RR1-WR-01, RR2-IN-01): the pages kept above are part of the new
+                                // connection's lead; the sink counts them against the arm's credit, so
+                                // they travel with the arm, never after it.
+                                relay_start_arm_kept(burst, skip_mark_now, passthrough, kept_audio_frames(&kept_audio));
                                 // D-11 (GH #237): the old-track byte count of the PCM generation
                                 // line counts from this relay start.
                                 let _ = burst.take_relay_bytes();
@@ -4348,6 +5222,9 @@ async fn unified_http_server(
                             // Phase 95 D-04 (GH #236): receipt time and the sink's OGG serial,
                             // both taken BEFORE the dispatch (diagnostic only).
                             let diag_skip_mono_ms = diag_mono_ms();
+                            // 101.1-08 (repair, GH #251): receipt of /control/play, stamped in the
+                            // "play" arm below, taken by the sink's start() for the resume lag.
+                            let play_received = Instant::now();
                             let diag_sink_serial = ogg_header_serial
                                 .as_ref()
                                 .map(|s| s.load(Ordering::Acquire))
@@ -4380,7 +5257,10 @@ async fn unified_http_server(
                                     } else if let Some(spirc) = spirc_guard.as_ref() {
                                         match cmd {
                                             "pause" => spirc.pause().ok(),
-                                            "play" => spirc.play().ok(),
+                                            "play" => {
+                                                transfer_state.skip_mark.note_play_receipt(play_received);
+                                                spirc.play().ok()
+                                            }
                                             "next" => spirc.next().ok(),
                                             "prev" => spirc.prev().ok(),
                                             "volume" => {
@@ -4793,6 +5673,7 @@ pub async fn run_unified(
             event_dispatcher_handle = Some(tokio::spawn(async move {
                 let mut current_track: Option<String> = None;
                 let mut current_sink_track: Option<String> = None;
+                let mut loaded_id = LoadedId::default();
                 loop {
                     // GH #230: the armed paused-start deadline, re-read every pass.
                     let ps_due = lms.paused_start_deadline();
@@ -4842,6 +5723,30 @@ pub async fn run_unified(
                         }
                     };
                     advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_lms, &transfer_lms.skip_mark);
+                    // 101.1-04 (D-05, Pitfall 6): the loaded id is observed before any gate, so a held back
+                    // takeover TrackChanged still counts; every Playing below carries the loaded id.
+                    if let Some(line) = loaded_id.observe(&event) {
+                        log::info!("{line}");
+                    }
+                    // 101.1-07 (RR2-WR-01): the takeover's Paused inside a recovery or its settle window.
+                    if rs_lms.is_recovering() || rs_lms.settle_until().map(|u| Instant::now() < u).unwrap_or(false) {
+                        loaded_id.adopt_takeover(&event);
+                    }
+                    let event = loaded_id.canonical_event(event);
+
+                    // 101.1-05 (D-14c): a Loading while a recovery or its settle window is open says why it reloads.
+                    {
+                        let anchor = *lms.position_anchor.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(line) = reload_line_for(
+                            &event,
+                            loaded_id.loaded_id().as_deref(),
+                            reload_last_delivered_ms(&anchor, Instant::now()),
+                            rs_lms.is_recovering(),
+                            rs_lms.settle_until().map(|u| Instant::now() < u).unwrap_or(false),
+                        ) {
+                            log::info!("{line}");
+                        }
+                    }
 
                     // GH #207: is this event part of an AP-drop recovery?
                     let kind = event_kind(&event);
@@ -4948,11 +5853,39 @@ pub async fn run_unified(
                         );
                         continue;
                     }
+                    // 101.1-07 (A1-WR-07): decided BEFORE the first Playing ends the settle window.
+                    let restart = same_file_restart_allowed(
+                        loaded_id.same_file_restart().is_some(),
+                        replayed,
+                        rs_lms.is_recovering(),
+                        rs_lms.settle_until().map(|u| Instant::now() < u).unwrap_or(false),
+                        current_track.is_some(),
+                    )
+                    .then(|| loaded_id.same_file_restart().cloned())
+                    .flatten();
                     if kind == EventKind::Playing {
                         rs_lms.end_settle();
                     }
 
-                    lms.handle_dispatched_event(&event, replayed, &mut current_track).await;
+                    // 101.1-04 (D-14a): why this Playing became a change.
+                    if let Some(line) = playing_change_line_for(
+                        &event,
+                        current_track.as_deref(),
+                        loaded_id.loaded_id().as_deref(),
+                        rs_lms.is_recovering(),
+                        rs_lms.settle_until().map(|u| Instant::now() < u).unwrap_or(false),
+                    ) {
+                        log::info!("{line}");
+                    }
+                    if let Some((own, prev_own)) = restart {
+                        // 101.1-07 (A1-WR-07): LMS must hear the restart of the title.
+                        if let PlayerEvent::Playing { track_id, .. } = &event {
+                            log::info!("{}", same_file_restart_line(&track_id.to_id(), loaded_id.loaded_id().as_deref(), &own, &prev_own));
+                        }
+                        lms.handle_same_file_restart(&event, &mut current_track).await;
+                    } else {
+                        lms.handle_dispatched_event(&event, replayed, &mut current_track).await;
+                    }
                     rs_lms.set_cursor(&current_track);
                 }
             }));
@@ -4966,8 +5899,15 @@ pub async fn run_unified(
             let skip_mark_w = Arc::clone(&transfer_state.skip_mark);
             event_dispatcher_handle = Some(tokio::spawn(async move {
                 let mut current_sink_track: Option<String> = None;
+                let mut loaded_id = LoadedId::default();
                 while let Some(event) = event_chan.recv().await {
                     advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_w, &skip_mark_w);
+                    // 101.1-04 (D-05, Pitfall 6): the loaded id is observed before any gate, so a held back
+                    // takeover TrackChanged still counts; every Playing below carries the loaded id.
+                    if let Some(line) = loaded_id.observe(&event) {
+                        log::info!("{line}");
+                    }
+                    let event = loaded_id.canonical_event(event);
 
                     // GH #159: mirror the LMS-configured dispatcher — clear
                     // spirc_active when the device stops being the active
@@ -5352,6 +6292,7 @@ pub async fn run_unified(
                                             // starts from the cursor of the one it replaces.
                                             let mut current_track: Option<String> = seed_track;
                                             let mut current_sink_track: Option<String> = None;
+                                            let mut loaded_id = LoadedId::default();
                                             loop {
                                                 // Same outcome/replay handling as the initial dispatcher
                                                 // (replayed -> lost marker), and the same third arm on the
@@ -5393,6 +6334,30 @@ pub async fn run_unified(
                                                     }
                                                 };
                                                 advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_d, &transfer_d.skip_mark);
+                                                // 101.1-04 (D-05, Pitfall 6): the loaded id is observed before any gate, so a held back
+                                                // takeover TrackChanged still counts; every Playing below carries the loaded id.
+                                                if let Some(line) = loaded_id.observe(&event) {
+                                                    log::info!("{line}");
+                                                }
+                                                // 101.1-07 (RR2-WR-01): the takeover's Paused inside a recovery or its settle window.
+                                                if rs_d.is_recovering() || rs_d.settle_until().map(|u| Instant::now() < u).unwrap_or(false) {
+                                                    loaded_id.adopt_takeover(&event);
+                                                }
+                                                let event = loaded_id.canonical_event(event);
+
+                                                // 101.1-05 (D-14c): a Loading while a recovery or its settle window is open says why it reloads.
+                                                {
+                                                    let anchor = *lms_d.position_anchor.lock().unwrap_or_else(|e| e.into_inner());
+                                                    if let Some(line) = reload_line_for(
+                                                        &event,
+                                                        loaded_id.loaded_id().as_deref(),
+                                                        reload_last_delivered_ms(&anchor, Instant::now()),
+                                                        rs_d.is_recovering(),
+                                                        rs_d.settle_until().map(|u| Instant::now() < u).unwrap_or(false),
+                                                    ) {
+                                                        log::info!("{line}");
+                                                    }
+                                                }
 
                                                 let kind = event_kind(&event);
                                                 let session_invalid = !replayed
@@ -5472,10 +6437,38 @@ pub async fn run_unified(
                                                     );
                                                     continue;
                                                 }
+                                                // 101.1-07 (A1-WR-07): decided BEFORE the first Playing ends the settle window.
+                                                let restart = same_file_restart_allowed(
+                                                    loaded_id.same_file_restart().is_some(),
+                                                    replayed,
+                                                    rs_d.is_recovering(),
+                                                    rs_d.settle_until().map(|u| Instant::now() < u).unwrap_or(false),
+                                                    current_track.is_some(),
+                                                )
+                                                .then(|| loaded_id.same_file_restart().cloned())
+                                                .flatten();
                                                 if kind == EventKind::Playing {
                                                     rs_d.end_settle();
                                                 }
-                                                lms_d.handle_dispatched_event(&event, replayed, &mut current_track).await;
+                                                // 101.1-04 (D-14a): why this Playing became a change.
+                                                if let Some(line) = playing_change_line_for(
+                                                    &event,
+                                                    current_track.as_deref(),
+                                                    loaded_id.loaded_id().as_deref(),
+                                                    rs_d.is_recovering(),
+                                                    rs_d.settle_until().map(|u| Instant::now() < u).unwrap_or(false),
+                                                ) {
+                                                    log::info!("{line}");
+                                                }
+                                                if let Some((own, prev_own)) = restart {
+                                                    // 101.1-07 (A1-WR-07): LMS must hear the restart of the title.
+                                                    if let PlayerEvent::Playing { track_id, .. } = &event {
+                                                        log::info!("{}", same_file_restart_line(&track_id.to_id(), loaded_id.loaded_id().as_deref(), &own, &prev_own));
+                                                    }
+                                                    lms_d.handle_same_file_restart(&event, &mut current_track).await;
+                                                } else {
+                                                    lms_d.handle_dispatched_event(&event, replayed, &mut current_track).await;
+                                                }
                                                 rs_d.set_cursor(&current_track);
                                             }
                                         }));
@@ -5487,8 +6480,15 @@ pub async fn run_unified(
                                         let skip_mark_d = Arc::clone(&transfer_state.skip_mark);
                                         event_dispatcher_handle = Some(tokio::spawn(async move {
                                             let mut current_sink_track: Option<String> = None;
+                                            let mut loaded_id = LoadedId::default();
                                             while let Some(event) = event_chan.recv().await {
                                                 advance_connect_track_generation(&event, &mut current_sink_track, &track_gen_d, &skip_mark_d);
+                                                // 101.1-04 (D-05, Pitfall 6): the loaded id is observed before any gate, so a held back
+                                                // takeover TrackChanged still counts; every Playing below carries the loaded id.
+                                                if let Some(line) = loaded_id.observe(&event) {
+                                                    log::info!("{line}");
+                                                }
+                                                let event = loaded_id.canonical_event(event);
 
                                                 // GH #159: device no longer the active Connect target.
                                                 if matches!(event, PlayerEvent::SessionDisconnected { .. }) {
@@ -6621,27 +7621,10 @@ mod sink_burst_credit_tests {
         assert!(took >= Duration::from_millis(900), "no arm, yet 6 pages took only {took:?}");
     }
 
-    /// Guard (green before, and after): the credit is once per start(). After a pause/resume
-    /// cycle (stop(), start()) the arm is gone and the restart gets no credit.
-    #[test]
-    fn no_credit_on_resume() {
-        let mut r = rig(256, 0, true);
-        r.burst.arm();
-        r.sink.start().unwrap();
-        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
-        drive(&mut r, 1..=3);
-        r.sink.stop().unwrap();
-        r.sink.start().unwrap();
-        let t = Instant::now();
-        write_raw(&mut r.sink, ogg_page(STEP * 20, SERIAL, 30)); // resume page, offset capture
-        write_raw(&mut r.sink, ogg_page(STEP * 21, SERIAL, 30)); // 200 ms later
-        write_raw(&mut r.sink, ogg_page(STEP * 22, SERIAL, 30)); // 400 ms later
-        let took = t.elapsed();
-        assert!(
-            took >= Duration::from_millis(380),
-            "the resume restart took {took:?} for 400 ms of audio, a credit leaked into it"
-        );
-    }
+    // 101.1-03 (D-01, D-02): `no_credit_on_resume` is replaced by
+    // `sink_pause_topup_tests::pause_topup_no_credit_without_pause_flag` (the 380 ms rule kept
+    // for a resume without a pause flag) and `pause_topup_resume_after_known_lead` (a pause
+    // resume tops the lead up; the contract changed on purpose, not by accident).
 
     /// A reconnect in the middle of a track (timeline older than the fresh window) gets no
     /// credit, and its arm is consumed by that write, so a pause/resume right afterwards
@@ -9237,7 +10220,7 @@ mod recovery_tests {
     #[test]
     fn deliberate_sites_are_wired() {
         let src = include_str!("unified.rs");
-        let production = src.split("#[cfg(test)]").next().expect("production part");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
         assert_eq!(production.matches("recovery_shared.clear_active(&spirc_active)").count(), 4);
         assert_eq!(production.matches("end_valid_session_on_purpose(&recovery_shared, &session_cur)").count(), 1);
         assert_eq!(production.matches("was_active_at_loss(spirc_active, rs)").count(), 1);
@@ -9287,7 +10270,7 @@ mod recovery_tests {
     #[test]
     fn both_rebuild_shortcuts_clear_the_activity_flag() {
         let src = include_str!("unified.rs");
-        let production = src.split("#[cfg(test)]").next().expect("production part");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
         assert_eq!(production.matches("mark_inactive_for_rebuild(").count(), 3);
     }
 
@@ -9412,7 +10395,7 @@ mod recovery_tests {
     #[test]
     fn takeover_announce_gate_is_wired_into_both_dispatchers() {
         let src = include_str!("unified.rs");
-        let production = src.split("#[cfg(test)]").next().expect("production part");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
         let calls = production.matches("suppress_takeover_announce(").count();
         assert_eq!(calls, 3, "definition + initial dispatcher + respawn dispatcher");
     }
@@ -9534,7 +10517,7 @@ mod recovery_damping_tests {
     #[test]
     fn recovery_rebuild_is_wired_through_the_bound() {
         let src = include_str!("unified.rs");
-        let production = src.split("#[cfg(test)]").next().expect("production part");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
         assert_eq!(production.matches("match bounded_rebuild(").count(), 1);
         assert_eq!(production.matches("= rebuild_limit(recovery.is_some())").count(), 1);
     }
@@ -10731,12 +11714,15 @@ mod gh237_diag_tests {
 
     #[test]
     fn gh237_generation_line_form() {
-        let line = track_generation_line(1, 2, 500, 65536, 0);
+        let line = track_generation_line(1, 2, 500, 65536, 0, None, None);
         assert!(line.starts_with("[spoton/unified] Connect track generation 1 -> 2"));
-        assert!(line.ends_with("mono_ms=500 old_track_bytes=65536 dropped_bytes=0"), "got {line}");
+        assert!(
+            line.ends_with("mono_ms=500 old_track_bytes=65536 dropped_bytes=0 lead=unknown credit=none"),
+            "got {line}"
+        );
         // u64, not u32: a count above u32::MAX is printed unchanged.
         let big = u64::from(u32::MAX) + 7;
-        assert!(track_generation_line(1, 2, 500, big, 0).contains(&format!("old_track_bytes={big} ")));
+        assert!(track_generation_line(1, 2, 500, big, 0, None, None).contains(&format!("old_track_bytes={big} ")));
     }
 
     #[test]
@@ -10877,9 +11863,12 @@ mod pcm_old_title_drop_tests {
 
     #[test]
     fn gh236_pcm_generation_line_counts_forwarded() {
-        let line = track_generation_line(1, 2, 500, 0, 4096);
+        let line = track_generation_line(1, 2, 500, 0, 4096, None, None);
         assert!(line.starts_with("[spoton/unified] Connect track generation 1 -> 2 "), "prefix unchanged: {line}");
-        assert!(line.ends_with("mono_ms=500 old_track_bytes=0 dropped_bytes=4096"), "got {line}");
+        assert!(
+            line.ends_with("mono_ms=500 old_track_bytes=0 dropped_bytes=4096 lead=unknown credit=none"),
+            "got {line}"
+        );
     }
 
     /// What a TrackChanged to a new id does in production (`advance_on_title_landing`): the
@@ -11763,7 +12752,7 @@ mod gh247_seek_flush_tests {
     #[test]
     fn gh247_seek_flush_line_is_wired() {
         let src = include_str!("unified.rs");
-        let production = src.split("#[cfg(test)]").next().expect("production part");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
         assert_eq!(
             production
                 .matches("log::log!(seek_flush_level(dropped), \"{}\", seek_flush_line(my_relay_gen, new_gen, dropped));")
@@ -11776,5 +12765,2222 @@ mod gh247_seek_flush_tests {
             1,
             "the format lives in seek_flush_line only"
         );
+    }
+}
+
+// -------------------------------------------------------------------------
+// 101.1-03 (D-01, D-02, D-13): the pause top-up at the resume
+// -------------------------------------------------------------------------
+//
+// Real-time tests with wide margins, like the burst credit tests above. The credit of a session
+// start puts the sink up to 2.2 s ahead of wall time at once, so a few pages / packets written
+// back to back stand for "the sink is about 1 s ahead"; a pause flag, stop() and start() then
+// stand for an app or LMS pause and the resume that follows it.
+
+#[cfg(test)]
+mod sink_pause_topup_tests {
+    use super::sink_test_support::*;
+    use super::*;
+    use crate::connect::test_events::track_changed_event;
+
+    const SERIAL: u32 = 0x6601;
+    const STEP: i64 = 8820; // 200 ms
+    const TRACK: &str = "4uLU6hMCjMI75M1A2tKUQC";
+    const OTHER: &str = "7ouMYWpwJ422jRcDASZB7P";
+    const CAP: u64 = BURST_CREDIT_FRAMES;
+
+    fn uri(id: &str) -> librespot_core::SpotifyUri {
+        librespot_core::SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
+    }
+
+    fn paused() -> PlayerEvent {
+        PlayerEvent::Paused { play_request_id: 1, track_id: uri(TRACK), position_ms: 0 }
+    }
+
+    /// What the dispatcher does on PlayerEvent::Paused.
+    fn pause(r: &Rig) {
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&paused(), &mut cur, &r.track_gen, &r.skip_mark);
+    }
+
+    /// An app or LMS pause and the resume right after it: the flag, stop(), start().
+    fn pause_and_resume(r: &mut Rig) {
+        pause(r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+    }
+
+    /// OGG sink, session-start credit granted (arm), header + `pages` audio pages written back to
+    /// back: with 6 pages the timeline is 5 * STEP = 44100 frames (1 s ahead of wall time).
+    fn ogg_ahead(pages: i64) -> Rig {
+        let mut r = rig(256, 0, true);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        for k in 1..=pages {
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+        }
+        r
+    }
+
+    fn pcm_packet(r: &mut Rig) {
+        let mut conv = Converter::new(None);
+        let samples = vec![0.0f64; 2205 * NUM_CHANNELS as usize];
+        r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+    }
+
+    /// PCM sink, session-start credit granted (arm), `packets` packets of 2205 frames written back
+    /// to back: with 20 packets the timeline is 44100 frames (1 s ahead of wall time).
+    fn pcm_ahead(packets: usize) -> Rig {
+        let mut r = rig(256, 0, false);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        for _ in 0..packets {
+            pcm_packet(&mut r);
+        }
+        r
+    }
+
+    fn resume_page(r: &mut Rig, k: i64) {
+        write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+    }
+
+    fn line(r: &Rig) -> String {
+        r.sink.last_resume_line.clone().expect("a resume line was written")
+    }
+
+    fn held_plus_credit(r: &Rig) -> u64 {
+        r.sink.lead_carry_frames + r.sink.credit_frames + r.sink.refund_frames
+    }
+
+    #[test]
+    fn pause_topup_resume_topup_table() {
+        assert_eq!(resume_topup(0, 0, 0), (0, CAP));
+        assert_eq!(resume_topup(CAP, 13_230, 0), (CAP - 13_230, 13_230));
+        assert_eq!(resume_topup(2 * CAP, 0, 0), (2 * CAP, 0));
+        assert_eq!(resume_topup(CAP, 13_230, 4_410), (CAP - 13_230, 8_820));
+        assert_eq!(resume_topup(0, 0, CAP), (0, 0));
+        // the drain floors the held lead at zero
+        assert_eq!(resume_topup(1_000, 13_230, 0), (0, CAP));
+    }
+
+    #[test]
+    fn pause_topup_resume_topup_never_exceeds_the_cap() {
+        let grid = [0u64, 1, 4_410, 13_230, 44_100, CAP - 1, CAP, CAP + 1, 2 * CAP];
+        for &b in &grid {
+            for &d in &grid {
+                for &f in &grid {
+                    let (held, topup) = resume_topup(b, d, f);
+                    assert_eq!(held, b.saturating_sub(d), "held for b={b} d={d} f={f}");
+                    if topup > 0 {
+                        assert_eq!(held + topup + f, CAP, "a granted top-up fills to the cap: b={b} d={d} f={f}");
+                    }
+                    if held + f >= CAP {
+                        assert_eq!(topup, 0, "no top-up on a full lead: b={b} d={d} f={f}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pause_topup_resume_line_texts() {
+        let granted = resume_line(Some(67_240), "topup", Some(CAP), Some(80_000), ResumeLag::Charged(0));
+        assert_eq!(
+            granted,
+            "[spoton/unified] resume: credit=67240 frames (1524ms) reason=topup lead=2232ms lead_at_stop=1814ms drain_est=290ms lag=0ms"
+        );
+        let unknown = resume_line(None, "no_model", None, None, ResumeLag::NoStamp);
+        assert_eq!(
+            unknown,
+            "[spoton/unified] resume: credit=none reason=no_model lead=unknown lead_at_stop=unknown drain_est=290ms lag=none"
+        );
+        let cap = resume_line(None, "cap", Some(CAP), Some(100_000), ResumeLag::NoStamp);
+        assert_eq!(
+            cap,
+            "[spoton/unified] resume: credit=none reason=cap lead=2232ms lead_at_stop=2267ms drain_est=290ms lag=none"
+        );
+        for l in [&granted, &unknown, &cap] {
+            assert!(!l.contains('\u{2014}') && !l.contains('\u{2013}'), "no em or en dash: {l}");
+        }
+    }
+
+    /// OGG-driven: `frames_consumed` never advances on the passthrough path, the lead has to be
+    /// read from the OGG pacing timeline. A sink 1 s ahead keeps at least 1 s minus the drain
+    /// minus 4410 frames of slack as the held lead.
+    #[test]
+    fn pause_topup_ogg_lead_from_ogg_timeline() {
+        let mut r = ogg_ahead(6);
+        assert_eq!(r.sink.frames_consumed, 0, "the OGG path never advances frames_consumed");
+        pause_and_resume(&mut r);
+        resume_page(&mut r, 20);
+        let floor = 44_100 - RESUME_DRAIN_EST_FRAMES - 4_410;
+        assert!(
+            r.sink.lead_carry_frames >= floor && r.sink.lead_carry_frames > 0,
+            "held lead {} below {floor}: the OGG timeline was not read",
+            r.sink.lead_carry_frames
+        );
+        assert!(r.sink.credit_frames > 0, "a top-up was granted");
+        assert!(held_plus_credit(&r) <= CAP, "held + credit + refund {} above the cap", held_plus_credit(&r));
+    }
+
+    /// PCM-driven twin through the Samples path.
+    #[test]
+    fn pause_topup_pcm_lead_from_frames_consumed() {
+        let mut r = pcm_ahead(20);
+        pause_and_resume(&mut r);
+        pcm_packet(&mut r);
+        let floor = 44_100 - RESUME_DRAIN_EST_FRAMES - 4_410;
+        assert!(
+            r.sink.lead_carry_frames >= floor && r.sink.lead_carry_frames > 0,
+            "held lead {} below {floor}",
+            r.sink.lead_carry_frames
+        );
+        assert!(r.sink.credit_frames > 0, "a top-up was granted");
+        assert!(held_plus_credit(&r) <= CAP, "held + credit + refund {} above the cap", held_plus_credit(&r));
+    }
+
+    /// A refund reported after start() and before the first write is applied first inside the
+    /// grant: it counts against the cap, so the top-up shrinks by it.
+    #[test]
+    fn pause_topup_pending_refund_shrinks_topup() {
+        let mut r = ogg_ahead(6);
+        pause_and_resume(&mut r);
+        r.burst.add_skip_refund(1, STEP as u64);
+        resume_page(&mut r, 20);
+        let held = r.sink.lead_carry_frames;
+        assert!(held > 0);
+        assert_eq!(r.sink.refund_frames, STEP as u64, "the refund itself is unchanged");
+        assert_eq!(r.sink.credit_frames, CAP - held - STEP as u64, "the top-up gives way to the refund");
+        assert!(held_plus_credit(&r) <= CAP);
+    }
+
+    /// A refund applied on a later write while the top-up is active trims the top-up; the refund
+    /// stays as it is.
+    #[test]
+    fn pause_topup_later_refund_trims_topup() {
+        let mut r = ogg_ahead(6);
+        pause_and_resume(&mut r);
+        resume_page(&mut r, 20);
+        let held = r.sink.lead_carry_frames;
+        assert_eq!(r.sink.credit_frames, CAP - held, "the top-up fills to the cap");
+        r.burst.add_skip_refund(1, STEP as u64);
+        resume_page(&mut r, 21);
+        assert_eq!(r.sink.refund_frames, STEP as u64, "the refund itself is unchanged");
+        assert_eq!(r.sink.credit_frames, CAP - held - STEP as u64, "the top-up was trimmed");
+        assert_eq!(held_plus_credit(&r), CAP);
+    }
+
+    /// RESEARCH Finding 1: after a pause the resume tops the lead up, so 400 ms of audio go out in
+    /// well under 400 ms, and the D-13 line names the top-up.
+    #[test]
+    fn pause_topup_resume_after_known_lead() {
+        let mut r = ogg_ahead(6);
+        pause_and_resume(&mut r);
+        let t = Instant::now();
+        resume_page(&mut r, 20);
+        resume_page(&mut r, 21);
+        resume_page(&mut r, 22);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(150), "the resume took {took:?} for 400 ms of audio, no top-up");
+        let l = line(&r);
+        assert!(l.starts_with("[spoton/unified] resume: credit="), "got {l}");
+        assert!(l.contains(" reason=topup "), "got {l}");
+        assert!(l.contains(" lead=2232ms "), "a granted top-up fills to the cap: {l}");
+        assert!(l.ends_with(" drain_est=290ms lag=none"), "got {l}");
+    }
+
+    /// Guard (replaces no_credit_on_resume): a resume without a pause flag stays at 1x.
+    #[test]
+    fn pause_topup_no_credit_without_pause_flag() {
+        let mut r = ogg_ahead(3);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        let t = Instant::now();
+        resume_page(&mut r, 20); // offset capture
+        resume_page(&mut r, 21); // 200 ms later
+        resume_page(&mut r, 22); // 400 ms later
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(380), "the resume took {took:?} for 400 ms of audio, a credit leaked");
+        assert_eq!(r.sink.credit_frames, 0);
+        let l = line(&r);
+        assert!(l.contains("credit=none reason=no_pause "), "got {l}");
+    }
+
+    /// The flag but no grant since the session start: the lead is unknown, nothing is granted.
+    #[test]
+    fn pause_topup_no_model_stays_one_x() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        for k in 1..=3 {
+            resume_page(&mut r, k);
+        }
+        pause_and_resume(&mut r);
+        let t = Instant::now();
+        resume_page(&mut r, 20);
+        resume_page(&mut r, 21);
+        resume_page(&mut r, 22);
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(380), "an unknown lead got a credit: {took:?}");
+        assert_eq!(r.sink.credit_frames, 0);
+        let l = line(&r);
+        assert!(l.contains("credit=none reason=no_model lead=unknown lead_at_stop=unknown "), "got {l}");
+    }
+
+    /// A relay start that comes with the resume (the arm) wins over the top-up: the fresh credit
+    /// stands alone, so the total lead is never above a session start's.
+    #[test]
+    fn pause_topup_consumed_arm_wins() {
+        let mut r = ogg_ahead(6);
+        pause_and_resume(&mut r);
+        r.burst.arm();
+        resume_page(&mut r, 20);
+        assert_eq!(r.sink.credit_frames, CAP, "the arm's fresh credit");
+        assert!(r.sink.topup_held.is_none(), "no top-up beside the arm's credit");
+        assert_eq!(r.sink.lead_carry_frames, 0, "a new /stream flushed the player: nothing is held");
+        assert!(held_plus_credit(&r) <= CAP);
+        assert!(r.burst.fresh_credit_granted(), "the arm's own credit still tells the relay");
+        let l = line(&r);
+        assert!(l.contains("credit=none reason=arm "), "got {l}");
+    }
+
+    /// A top-up is no relay start: it never tells the relay "fresh credit granted".
+    #[test]
+    fn pause_topup_never_notes_a_fresh_credit() {
+        let mut r = ogg_ahead(6);
+        r.burst.arm();
+        let _ = r.burst.take(BURST_ARM_MAX_AGE); // clears fresh_granted, leaves no arm
+        assert!(!r.burst.fresh_credit_granted());
+        pause_and_resume(&mut r);
+        resume_page(&mut r, 20);
+        assert!(r.sink.credit_frames > 0, "a top-up was granted");
+        assert!(!r.burst.fresh_credit_granted(), "a top-up called note_fresh_credit");
+    }
+
+    /// check 2 INFO 1: a stop() before the first write reads the lead the player still holds, so
+    /// the next resume does not grant the full cap on top of it.
+    #[test]
+    fn pause_topup_stop_before_first_write_keeps_lead() {
+        let mut r = ogg_ahead(12); // 11 * STEP = 97020 frames ahead (2.2 s)
+        pause_and_resume(&mut r); // the first resume gets no write
+        std::thread::sleep(Duration::from_millis(50));
+        pause_and_resume(&mut r);
+        resume_page(&mut r, 20);
+        let held = r.sink.lead_carry_frames;
+        let floor = 88_200 - 2 * RESUME_DRAIN_EST_FRAMES - 4_410;
+        assert!(held >= floor && held > 0, "second resume held {held}, below {floor}: the lead was lost at start()");
+        assert!(r.sink.credit_frames < CAP, "credit {} is the full cap on top of a held lead", r.sink.credit_frames);
+        assert!(held_plus_credit(&r) <= CAP);
+    }
+
+    /// A mid-track relay restart (the new GET flushes what the model counted) leaves the lead
+    /// unknown: the next pause resume grants nothing.
+    #[test]
+    fn pause_topup_mid_track_restart_leaves_the_lead_unknown() {
+        let mut r = rig(256, 0, true);
+        r.sink.burst_fresh_window = Duration::from_millis(100);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        for k in 1..=3 {
+            resume_page(&mut r, k);
+        }
+        std::thread::sleep(Duration::from_millis(150)); // the timeline is older than the window
+        r.burst.arm(); // mid-track relay restart
+        resume_page(&mut r, 4);
+        r.sink.burst_fresh_window = BURST_FRESH_WINDOW;
+        pause_and_resume(&mut r);
+        resume_page(&mut r, 20);
+        assert_eq!(r.sink.credit_frames, 0, "an unknown lead got a credit");
+        let l = line(&r);
+        assert!(l.contains("credit=none reason=no_model "), "got {l}");
+    }
+
+    #[test]
+    fn pause_topup_flag_set_by_paused_and_taken_by_start() {
+        let mut r = ogg_ahead(3);
+        assert!(!r.skip_mark.pause.load(Ordering::Acquire));
+        pause(&r);
+        assert!(r.skip_mark.pause.load(Ordering::Acquire), "Paused sets the flag");
+        r.sink.stop().unwrap();
+        assert!(r.skip_mark.pause.load(Ordering::Acquire), "stop() leaves it for start()");
+        r.sink.start().unwrap();
+        assert!(!r.skip_mark.pause.load(Ordering::Acquire), "start() takes it");
+    }
+
+    #[test]
+    fn pause_topup_flag_cleared_by_stopped_and_session_disconnect() {
+        let mark = SkipMark::default();
+        let track_gen = AtomicU64::new(0);
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&paused(), &mut cur, &track_gen, &mark);
+        assert!(mark.pause.load(Ordering::Acquire));
+        let stopped = PlayerEvent::Stopped { play_request_id: 1, track_id: uri(TRACK) };
+        advance_connect_track_generation(&stopped, &mut cur, &track_gen, &mark);
+        assert!(!mark.pause.load(Ordering::Acquire), "Stopped clears the flag");
+        advance_connect_track_generation(&paused(), &mut cur, &track_gen, &mark);
+        assert!(mark.pause.load(Ordering::Acquire));
+        let gone = PlayerEvent::SessionDisconnected { connection_id: "c".into(), user_name: "u".into() };
+        advance_connect_track_generation(&gone, &mut cur, &track_gen, &mark);
+        assert!(!mark.pause.load(Ordering::Acquire), "SessionDisconnected clears the flag");
+    }
+
+    /// Playing precedes start(), so it must not clear the flag; a Seeked and a TrackChanged to the
+    /// same id keep it; a TrackChanged to another id clears it.
+    #[test]
+    fn pause_topup_flag_survives_playing_seeked_and_same_track_only() {
+        let mark = SkipMark::default();
+        let track_gen = AtomicU64::new(0);
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&paused(), &mut cur, &track_gen, &mark);
+        let playing = PlayerEvent::Playing { play_request_id: 1, track_id: uri(TRACK), position_ms: 0 };
+        advance_connect_track_generation(&playing, &mut cur, &track_gen, &mark);
+        assert!(mark.pause.load(Ordering::Acquire), "Playing must not clear the flag");
+        let seeked = PlayerEvent::Seeked { play_request_id: 1, track_id: uri(TRACK), position_ms: 0 };
+        advance_connect_track_generation(&seeked, &mut cur, &track_gen, &mark);
+        assert!(mark.pause.load(Ordering::Acquire), "a Seeked must not clear the flag");
+        advance_connect_track_generation(&track_changed_event(TRACK), &mut cur, &track_gen, &mark);
+        assert!(mark.pause.load(Ordering::Acquire), "a TrackChanged to the same id must not clear the flag");
+        advance_connect_track_generation(&track_changed_event(OTHER), &mut cur, &track_gen, &mark);
+        assert!(!mark.pause.load(Ordering::Acquire), "a TrackChanged to another id clears the flag");
+    }
+
+    // ---- Task 2: D-13 lead fields, held-arm retry, the lead after a skip credit ----
+
+    const S1: u32 = 0x6602;
+
+    fn lead_ms_of(line: &str) -> u64 {
+        let tail = line.split(" lead=").nth(1).expect("a lead field");
+        tail.split("ms").next().unwrap().parse().expect("lead in ms")
+    }
+
+    /// The track generation line ends with the lead and `credit=none`; the text before is unchanged.
+    #[test]
+    fn d13_lead_track_generation_line_suffix() {
+        let known = track_generation_line(1, 2, 500, 65_536, 4_096, Some(CAP), None);
+        assert_eq!(
+            known,
+            "[spoton/unified] Connect track generation 1 -> 2 mono_ms=500 old_track_bytes=65536 dropped_bytes=4096 lead=2232ms credit=none"
+        );
+        let unknown = track_generation_line(1, 2, 500, 0, 0, None, None);
+        assert!(unknown.ends_with(" dropped_bytes=0 lead=unknown credit=none"), "got {unknown}");
+        assert!(!known.contains('\u{2014}') && !known.contains('\u{2013}'));
+    }
+
+    /// The OGG serial change line reads the OGG pacing timeline: a sink about 1 s ahead of wall
+    /// time with a known model reports about 1000 ms, not 0.
+    #[test]
+    fn d13_lead_ogg_serial_change_reads_ogg_timeline() {
+        let mut r = ogg_ahead(6);
+        write_raw(&mut r.sink, ogg_page(0, S1, 30)); // the next track's headers: a serial change
+        let l = r.sink.last_serial_change_line.clone().expect("the serial change line");
+        assert!(l.contains("continuing rate-limiter timeline lead="), "got {l}");
+        assert!(l.ends_with("ms credit=none"), "got {l}");
+        let ms = lead_ms_of(&l);
+        assert!((900..=1000).contains(&ms), "lead {ms} ms, expected about 1000 ms (read from frames_consumed?): {l}");
+    }
+
+    /// No grant since the session start: the lead is unknown and says so.
+    #[test]
+    fn d13_lead_ogg_serial_change_unknown_model() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        for k in 1..=3 {
+            resume_page(&mut r, k);
+        }
+        write_raw(&mut r.sink, ogg_page(0, S1, 30));
+        let l = r.sink.last_serial_change_line.clone().expect("the serial change line");
+        assert!(l.ends_with("continuing rate-limiter timeline lead=unknown credit=none"), "got {l}");
+    }
+
+    /// A skip credit re-bases the sink: the lead the flushed player holds is the cap after the
+    /// skip burst, not the pre-skip sink lead plus the cap; a second pause then tops up by the
+    /// drain only.
+    #[test]
+    fn d13_lead_after_skip_credit_reads_cap() {
+        let mut r = ogg_ahead(12); // the sink is 2.2 s ahead of wall time on SERIAL
+        let mark = SkipMark::default();
+        let now = Instant::now();
+        let _gen = mark.arm(SERIAL, now);
+        relay_start_arm(&r.burst, mark.active(now), true);
+        resume_page(&mut r, 13); // the in-flight page of the pre-skip serial (held)
+        write_raw(&mut r.sink, ogg_page(0, S1, 30)); // the new serial's headers
+        for k in 1..=12 {
+            write_raw(&mut r.sink, ogg_page(STEP * k, S1, 30)); // the skip burst
+        }
+        let lead = r.sink.current_lead().expect("a known lead after a skip credit");
+        assert!(
+            lead.abs_diff(CAP) <= 4_410,
+            "the lead after the skip burst reads {lead}, expected the cap {CAP} within 4410"
+        );
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(STEP * 20, S1, 30));
+        let topup = r.sink.credit_frames;
+        assert!(
+            topup.abs_diff(RESUME_DRAIN_EST_FRAMES) <= 4_410,
+            "the second resume topped up {topup}, expected the drain {RESUME_DRAIN_EST_FRAMES} within 4410"
+        );
+        assert!(held_plus_credit(&r) <= CAP, "held + credit + refund {} above the cap", held_plus_credit(&r));
+    }
+
+    /// Pitfall 5: a resume whose first write is held by a pre-skip serial gets its top-up at the
+    /// first non-held write inside BURST_FRESH_WINDOW of start().
+    #[test]
+    fn pause_topup_held_arm_then_topup_within_window() {
+        let mut r = ogg_ahead(6);
+        pause_and_resume(&mut r);
+        let old = Instant::now().checked_sub(Duration::from_secs(4)).expect("clock");
+        r.burst.arm_skip_at(1, SERIAL, old); // past the hold: the first write drops it
+        resume_page(&mut r, 20); // held (the arm is dropped by this write)
+        assert_eq!(r.sink.credit_frames, 0, "no top-up while the write is held");
+        assert!(r.sink.last_resume_line.is_none(), "no line while the decision is open");
+        resume_page(&mut r, 21); // the first non-held write
+        assert!(r.sink.credit_frames > 0, "the top-up came at the first non-held write");
+        assert!(held_plus_credit(&r) <= CAP);
+        let l = line(&r);
+        assert!(l.contains(" reason=topup "), "got {l}");
+    }
+
+    /// Pitfall 5: held past BURST_FRESH_WINDOW after start() there is no top-up, and the line
+    /// says why (reason=held) once.
+    #[test]
+    fn pause_topup_held_arm_past_window_gets_none() {
+        let mut r = ogg_ahead(6);
+        r.sink.burst_fresh_window = Duration::from_millis(50);
+        pause_and_resume(&mut r);
+        r.burst.arm_skip_at(1, SERIAL, Instant::now()); // a young arm: every write stays held
+        std::thread::sleep(Duration::from_millis(80));
+        resume_page(&mut r, 20);
+        assert_eq!(r.sink.credit_frames, 0, "no top-up after the window");
+        let l = line(&r);
+        assert!(l.contains("credit=none reason=held "), "got {l}");
+        resume_page(&mut r, 21);
+        assert_eq!(r.sink.credit_frames, 0);
+        assert_eq!(line(&r), l, "the line is written once");
+    }
+}
+
+// -------------------------------------------------------------------------
+// 101.1-04: canonical Playing id (GH #252, D-05, D-14b)
+// -------------------------------------------------------------------------
+
+#[cfg(test)]
+mod canonical_id_tests {
+    use super::*;
+    use crate::connect::test_events::track_changed_event;
+    use librespot_core::SpotifyUri;
+    use std::sync::Mutex;
+    use tokio::io::AsyncReadExt;
+
+    /// #252 trace: the loaded file and the Spirc queue id of the takeover.
+    const LOADED: &str = "080uMDrVcsaKZSyOGIWOdd";
+    const SPIRC: &str = "71DxDMbFXRvGAmHE0IbCvx";
+    /// 88-03 shape (rig track A): requested `4uLU6`, loaded `0yNtt`.
+    const A_REQ: &str = "4uLU6hMCjMI75M1A2tKUQC";
+    const A_LOADED: &str = "0yNttAVwMr39qyODHNIkrY";
+    /// Control title with one id.
+    const B: &str = "3n3Ppam7vgaVa1iaRUc9Lp";
+
+    fn uri(id: &str) -> SpotifyUri {
+        SpotifyUri::from_uri(&format!("spotify:track:{id}")).expect("valid track uri")
+    }
+    fn loading(id: &str) -> PlayerEvent {
+        PlayerEvent::Loading { play_request_id: 1, track_id: uri(id), position_ms: 0 }
+    }
+    fn playing(id: &str) -> PlayerEvent {
+        PlayerEvent::Playing { play_request_id: 1, track_id: uri(id), position_ms: 1000 }
+    }
+    fn paused(id: &str) -> PlayerEvent {
+        PlayerEvent::Paused { play_request_id: 1, track_id: uri(id), position_ms: 1000 }
+    }
+    fn playing_id(e: &PlayerEvent) -> String {
+        match e {
+            PlayerEvent::Playing { track_id, .. } => track_id.to_id(),
+            other => panic!("not a Playing: {other:?}"),
+        }
+    }
+
+    /// A loopback "LMS" (as in connect.rs, whose copy is private to its test module): records
+    /// `<cmd> <p1> <p2>` per notify in arrival order.
+    struct FakeLms {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeLms {
+        async fn start() -> (Self, String) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr").to_string();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_task = Arc::clone(&seen);
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = match listener.accept().await {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    let mut raw = Vec::new();
+                    if sock.read_to_end(&mut raw).await.is_err() {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let v: serde_json::Value = serde_json::from_str(body).expect("notify body is JSON");
+                    let params = v["params"][1].as_array().expect("params array");
+                    let line = params[1..]
+                        .iter()
+                        .map(|p| p.as_str().unwrap_or("?").to_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    seen_task.lock().unwrap().push(line);
+                }
+            });
+            (Self { seen }, addr)
+        }
+
+        async fn drain(&self, lms: &LMS) -> Vec<String> {
+            lms.notify("sentinel", "", "", "").await;
+            for _ in 0..200 {
+                {
+                    let seen = self.seen.lock().unwrap();
+                    if seen.last().map(String::as_str) == Some("sentinel") {
+                        let mut out = seen.clone();
+                        out.pop();
+                        return out;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("fake LMS never saw the sentinel: {:?}", self.seen.lock().unwrap());
+        }
+    }
+
+    /// One pass of the dispatcher core in the order of the loops: the canonicaliser right after
+    /// the generation call, then the takeover gate, then the LMS side.
+    async fn dispatch(
+        canon: &mut LoadedId,
+        lms: &LMS,
+        cursor: &mut Option<String>,
+        event: PlayerEvent,
+        recovering: bool,
+    ) -> Vec<String> {
+        let mut logs = Vec::new();
+        if let Some(line) = canon.observe(&event) {
+            logs.push(line);
+        }
+        if recovering {
+            canon.adopt_takeover(&event);
+        }
+        let event = canon.canonical_event(event);
+        if suppress_takeover_announce(event_kind(&event), recovering, None, Instant::now(), cursor.is_some()) {
+            return logs;
+        }
+        let restart = same_file_restart_allowed(canon.same_file_restart().is_some(), false, recovering, false, cursor.is_some());
+        if restart {
+            lms.handle_same_file_restart(&event, cursor).await;
+        } else {
+            lms.handle_dispatched_event(&event, false, cursor).await;
+        }
+        logs
+    }
+
+    /// D-05: the Playing of the Spirc id carries the loaded id.
+    #[test]
+    fn canonical_playing_id_takes_the_loaded_id() {
+        let loaded = uri(LOADED);
+        assert_eq!(canonical_playing_id(Some(&loaded), &uri(SPIRC)).to_id(), LOADED);
+        assert_eq!(canonical_playing_id(Some(&loaded), &uri(LOADED)).to_id(), LOADED);
+    }
+
+    /// With no TrackChanged seen the Playing keeps its own id.
+    #[test]
+    fn canonical_playing_id_keeps_its_own_without_a_loaded_id() {
+        assert_eq!(canonical_playing_id(None, &uri(SPIRC)).to_id(), SPIRC);
+        let canon = LoadedId::default();
+        assert_eq!(playing_id(&canon.canonical_event(playing(SPIRC))), SPIRC);
+    }
+
+    /// TrackChanged(080uMD) then Playing(71DxDM): the forwarded Playing carries 080uMD; a control
+    /// title (TrackChanged(B), Playing(B)) is unchanged and writes no link line.
+    #[test]
+    fn canonical_event_rewrites_a_playing_and_leaves_a_control_title_alone() {
+        let mut canon = LoadedId::default();
+        assert_eq!(canon.observe(&loading(SPIRC)), None);
+        canon.observe(&track_changed_event(LOADED));
+        assert_eq!(canon.loaded_id().as_deref(), Some(LOADED));
+        assert_eq!(playing_id(&canon.canonical_event(playing(SPIRC))), LOADED);
+        let mut ctl = LoadedId::default();
+        assert_eq!(ctl.observe(&loading(B)), None);
+        assert_eq!(ctl.observe(&track_changed_event(B)), None, "one id: no link line");
+        assert_eq!(playing_id(&ctl.canonical_event(playing(B))), B);
+    }
+
+    /// Every event but a Playing is forwarded unchanged (a Paused of the Spirc id included).
+    #[test]
+    fn canonical_event_leaves_every_other_event_unchanged() {
+        let mut canon = LoadedId::default();
+        canon.observe(&track_changed_event(LOADED));
+        for event in [paused(SPIRC), loading(SPIRC), track_changed_event(B)] {
+            let want = format!("{event:?}");
+            assert_eq!(format!("{:?}", canon.canonical_event(event)), want);
+        }
+    }
+
+    /// D-14(b): the line text, written once for Loading(4uLU6) + TrackChanged(0yNtt), not for one
+    /// id, not for a TrackChanged with no Loading before it (a preloaded Next).
+    #[test]
+    fn canonical_relink_line_once_per_load() {
+        assert_eq!(
+            relink_line(A_REQ, A_LOADED),
+            format!("[spoton/unified] relink: requested={A_REQ} loaded={A_LOADED} (linked)")
+        );
+        let mut canon = LoadedId::default();
+        assert_eq!(canon.observe(&loading(A_REQ)), None, "a Loading alone writes nothing");
+        assert_eq!(canon.observe(&track_changed_event(A_LOADED)), Some(relink_line(A_REQ, A_LOADED)));
+        assert_eq!(canon.observe(&track_changed_event(A_LOADED)), None, "once per load");
+        assert_eq!(canon.observe(&track_changed_event(B)), None, "no Loading before it (preloaded Next)");
+        assert_eq!(canon.observe(&loading(B)), None);
+        assert_eq!(canon.observe(&track_changed_event(B)), None, "one id");
+    }
+
+    /// 88-03 shape (RS18): Loading(4uLU6) TrackChanged(0yNtt) Playing(4uLU6): the LMS side gets
+    /// `start 0yNtt` and no `change`; the link line is written.
+    #[tokio::test]
+    async fn canonical_relinked_start_sends_start_on_the_loaded_id_and_no_change() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        let mut logs = Vec::new();
+        for e in [loading(A_REQ), track_changed_event(A_LOADED), playing(A_REQ)] {
+            logs.extend(dispatch(&mut canon, &lms, &mut cursor, e, false).await);
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(sent.iter().any(|l| l == &format!("start {A_LOADED} 0 1")), "{sent:?}");
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "{sent:?}");
+        assert!(!sent.iter().any(|l| l.contains(A_REQ)), "the Spirc id never reaches LMS: {sent:?}");
+        assert_eq!(logs, vec![relink_line(A_REQ, A_LOADED)]);
+        assert_eq!(cursor.as_deref(), Some(A_LOADED));
+    }
+
+    /// #252 unit-forced takeover (D-11 route): transfer Loading(080uMD) TrackChanged(080uMD)
+    /// Playing(080uMD); cut; recovery; takeover Loading(71DxDM) TrackChanged(080uMD, held back by
+    /// `suppress_takeover_announce`) Playing(71DxDM): zero `change`, the cursor stays 080uMD.
+    #[tokio::test]
+    async fn canonical_takeover_after_a_cut_sends_no_change() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(LOADED), track_changed_event(LOADED), playing(LOADED)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        assert_eq!(cursor.as_deref(), Some(LOADED));
+        // the takeover: recovering, so the TrackChanged is held back, and it must still count
+        for e in [loading(SPIRC), track_changed_event(LOADED), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, true).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "{sent:?}");
+        assert!(!sent.iter().any(|l| l.contains(SPIRC)), "the Spirc id never reaches LMS: {sent:?}");
+        assert_eq!(cursor.as_deref(), Some(LOADED));
+    }
+
+    /// A1-WR-07 (101.1-07, user decision fix now): two adjacent queue entries Q1, Q2 that resolve to the SAME
+    /// file F. The advance to Q2 is TrackChanged(F) (equal to the cursor) and Playing(Q2), which the
+    /// canonicaliser rewrites to F; LMS got neither `change` nor `seek`, its clock ran on past the duration.
+    /// The change to another ENTRY of the same file is a restart of the title: LMS gets `change F F`.
+    #[tokio::test]
+    async fn a1_wr_07_a_queue_advance_to_an_entry_of_the_same_file_is_a_change() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(A_REQ), track_changed_event(LOADED), playing(A_REQ),
+                  loading(SPIRC), track_changed_event(LOADED), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(sent.iter().any(|l| l == &format!("change {LOADED} {LOADED}")), "LMS must hear a change: {sent:?}");
+        assert!(!sent.iter().any(|l| l.contains(SPIRC) || l.contains(A_REQ)), "no queue id reaches LMS: {sent:?}");
+        assert_eq!(cursor.as_deref(), Some(LOADED));
+    }
+
+    /// The D-05 canonicaliser stays: a Playing of the SAME entry (resume after a pause, a seek, a buffer
+    /// re-emit) is not a restart, however often it comes.
+    #[tokio::test]
+    async fn a1_wr_07_a_playing_of_the_same_entry_stays_a_no_op() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(A_REQ), track_changed_event(LOADED), playing(A_REQ), playing(A_REQ), paused(A_REQ), playing(A_REQ)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "the same entry is no change: {sent:?}");
+    }
+
+
+    /// RR2-WR-01 (101.1-07 round 3, the reviewer's probe) P1: #252 shape, the session is PAUSED when the connection is lost. The takeover loads the
+    /// entry paused under its Spirc id (no Playing inside the recovery or its settle window). The user
+    /// resumes after the window.
+    #[tokio::test]
+    async fn rr2_wr_01_p1_paused_takeover_then_resume_after_the_settle_window() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(LOADED), track_changed_event(LOADED), playing(LOADED), paused(LOADED)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        // recovery: TrackChanged is held back, the takeover's Paused never reaches LMS
+        // (suppress_for_recovery / suppress_after_recovery); both are observed before the gates.
+        dispatch(&mut canon, &lms, &mut cursor, loading(SPIRC), true).await;
+        dispatch(&mut canon, &lms, &mut cursor, track_changed_event(LOADED), true).await;
+        dispatch(&mut canon, &lms, &mut cursor, paused(SPIRC), true).await;
+        // recovery over, settle window over: the user presses play
+        dispatch(&mut canon, &lms, &mut cursor, playing(SPIRC), false).await;
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "a resume of the same entry is no change: {sent:?}");
+    }
+
+    /// RR2-WR-01 (101.1-07 round 3, the reviewer's probe) P1b: the same with the fork's same-file path (no Loading at the takeover).
+    #[tokio::test]
+    async fn rr2_wr_01_p1b_paused_takeover_same_file_path_then_resume() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(LOADED), track_changed_event(LOADED), playing(LOADED), paused(LOADED)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        dispatch(&mut canon, &lms, &mut cursor, track_changed_event(LOADED), true).await;
+        dispatch(&mut canon, &lms, &mut cursor, paused(SPIRC), true).await;
+        dispatch(&mut canon, &lms, &mut cursor, playing(SPIRC), false).await;
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "a resume of the same entry is no change: {sent:?}");
+    }
+
+    /// RR2-WR-01 (101.1-07 round 3, the reviewer's probe) P1c (control): the session PLAYS at the loss; the takeover's Playing lies inside the recovery.
+    #[tokio::test]
+    async fn rr2_wr_01_p1c_control_playing_takeover_then_pause_resume() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(LOADED), track_changed_event(LOADED), playing(LOADED)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        for e in [loading(SPIRC), track_changed_event(LOADED), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, true).await;
+        }
+        for e in [paused(SPIRC), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "{sent:?}");
+    }
+
+    /// RR2-WR-01 (101.1-07 round 3, the reviewer's probe) P2: the session ends (device switched away), a new session starts on the SAME file under
+    /// another own id (first the playlist entry id, then a transfer with the loaded id).
+    #[tokio::test]
+    async fn rr2_wr_01_p2_new_session_on_the_same_file_under_another_id() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(SPIRC), track_changed_event(LOADED), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let gone = PlayerEvent::SessionDisconnected { connection_id: "c".into(), user_name: "u".into() };
+        dispatch(&mut canon, &lms, &mut cursor, gone, false).await;
+        assert_eq!(cursor, None, "the session end resets the cursor");
+        for e in [loading(LOADED), track_changed_event(LOADED), playing(LOADED)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "a session start is a start, no change: {sent:?}");
+    }
+
+    /// RR2-WR-01 (101.1-07 round 3, the reviewer's probe) P4: paused, skip to another title (file B), skip on to an entry of the first file, play.
+    /// LMS already heard both changes through TrackChanged.
+    #[tokio::test]
+    async fn rr2_wr_01_p4_paused_skip_away_and_back_to_an_entry_of_the_first_file() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(A_REQ), track_changed_event(LOADED), playing(A_REQ), paused(A_REQ),
+                  loading(B), track_changed_event(B), paused(B),
+                  loading(SPIRC), track_changed_event(LOADED), paused(SPIRC), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        let changes = sent.iter().filter(|l| l.starts_with("change ")).count();
+        assert_eq!(changes, 2, "two changes (to B, back to the file), not a third: {sent:?}");
+    }
+
+    /// T-101.1-11: a real change of title is not hidden: TrackChanged(B) then Playing(B) after a
+    /// title on 080uMD still reaches LMS as `change`.
+    #[tokio::test]
+    async fn canonical_a_real_title_change_still_reaches_lms() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [
+            loading(LOADED), track_changed_event(LOADED), playing(LOADED),
+            loading(B), track_changed_event(B), playing(B),
+        ] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(sent.iter().any(|l| l == &format!("change {B} {LOADED}")), "{sent:?}");
+        assert_eq!(cursor.as_deref(), Some(B));
+    }
+
+    /// Wiring guard (D-05, Pitfall 6): the definition and one call in each of the four dispatcher
+    /// copies, each right after an `advance_connect_track_generation` call and before the next
+    /// gate or LMS call. A unit test cannot reach the dispatcher closures, so the production text
+    /// is read; the rig row (gh207 on track A) is the end-to-end check.
+    #[test]
+    fn canonicaliser_is_wired_into_every_dispatcher() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(code.matches("fn canonical_playing_id(").count(), 1, "one definition");
+        assert_eq!(code.matches("fn canonical_event(").count(), 1, "one method");
+        assert_eq!(code.matches(".canonical_event(").count(), 4, "four dispatcher copies");
+        assert_eq!(code.matches(".observe(&event)").count(), 4, "four observe calls");
+        // each advance call site is followed by the canonicaliser before anything else gates
+        let advances: Vec<usize> = code.match_indices("advance_connect_track_generation(&event").map(|(i, _)| i).collect();
+        assert_eq!(advances.len(), 4, "four advance call sites");
+        for at in advances {
+            let tail = &code[at..];
+            let observe = tail.find(".observe(&event)").expect("observe after advance");
+            let canon = tail.find(".canonical_event(").expect("canonical_event after advance");
+            let gate = ["suppress_after_recovery(", "suppress_takeover_announce(", "handle_dispatched_event(", "suppress_for_recovery("]
+                .iter()
+                .filter_map(|g| tail.find(g))
+                .min()
+                .unwrap_or(usize::MAX);
+            let next_advance = tail[1..].find("advance_connect_track_generation(&event").map(|i| i + 1).unwrap_or(usize::MAX);
+            assert!(observe < canon, "observe before canonical_event");
+            assert!(canon < gate, "the canonicaliser runs before any gate");
+            assert!(canon < next_advance, "each advance has its own call");
+        }
+    }
+    // --- D-14c: the Loading after a recovery ----------------------------------------
+
+    fn loading_at(id: &str, position_ms: u32) -> PlayerEvent {
+        PlayerEvent::Loading { play_request_id: 1, track_id: uri(id), position_ms }
+    }
+
+    /// The #252 shape: the takeover loads the Spirc id while another file is loaded.
+    #[test]
+    fn reload_line_id_mismatch_in_recovery() {
+        assert_eq!(
+            reload_line_for(&loading_at(SPIRC, 53183), Some(LOADED), Some(53118), true, false),
+            Some(format!(
+                "[spoton/unified] reload after recovery: requested={SPIRC} loaded_now={LOADED} reason=id_mismatch start_ms=53183 last_delivered_ms=53118"
+            ))
+        );
+    }
+
+    /// The same id again: the reason says so (the case the fork fix does not need).
+    #[test]
+    fn reload_line_same_id() {
+        assert_eq!(
+            reload_line_for(&loading_at(LOADED, 53183), Some(LOADED), Some(53118), true, false),
+            Some(format!(
+                "[spoton/unified] reload after recovery: requested={LOADED} loaded_now={LOADED} reason=same_id start_ms=53183 last_delivered_ms=53118"
+            ))
+        );
+    }
+
+    /// An ordinary Loading (no recovery, no settle window) writes nothing.
+    #[test]
+    fn reload_line_none_outside_recovery() {
+        assert_eq!(reload_line_for(&loading_at(SPIRC, 0), Some(LOADED), Some(1000), false, false), None);
+    }
+
+    /// The settle window after a recovery counts like the recovery itself.
+    #[test]
+    fn reload_line_in_the_settle_window() {
+        let line = reload_line_for(&loading_at(SPIRC, 900), Some(LOADED), Some(850), false, true).expect("line in the settle window");
+        assert!(line.contains("reason=id_mismatch start_ms=900 last_delivered_ms=850"), "{line}");
+    }
+
+    /// No TrackChanged yet and no anchor: `none` and `unknown`, the id counts as a mismatch.
+    #[test]
+    fn reload_line_without_loaded_id_or_anchor() {
+        assert_eq!(
+            reload_line_for(&loading_at(SPIRC, 5), None, None, true, false),
+            Some(format!(
+                "[spoton/unified] reload after recovery: requested={SPIRC} loaded_now=none reason=id_mismatch start_ms=5 last_delivered_ms=unknown"
+            ))
+        );
+    }
+
+    /// Only a Loading writes the line.
+    #[test]
+    fn reload_line_only_for_a_loading() {
+        assert_eq!(reload_line_for(&playing(SPIRC), Some(LOADED), Some(1), true, true), None);
+        assert_eq!(reload_line_for(&track_changed_event(LOADED), Some(LOADED), Some(1), true, true), None);
+        assert_eq!(reload_line_for(&paused(SPIRC), Some(LOADED), Some(1), true, true), None);
+    }
+
+    /// The last delivered position is the connect.rs anchor, extrapolated while it plays, `unknown` without one.
+    #[test]
+    fn reload_line_last_delivered_reads_the_anchor() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_millis(400);
+        let playing_anchor = Some(crate::connect::PositionAnchor { position_ms: 52_000, at: t0, playing: true });
+        let paused_anchor = Some(crate::connect::PositionAnchor { position_ms: 52_000, at: t0, playing: false });
+        assert_eq!(reload_last_delivered_ms(&playing_anchor, now), Some(52_400));
+        assert_eq!(reload_last_delivered_ms(&paused_anchor, now), Some(52_000));
+        assert_eq!(reload_last_delivered_ms(&None, now), None);
+    }
+
+    /// The line is decided in both LMS dispatchers (the two with a recovery state), before any gate.
+    #[test]
+    fn reload_line_is_wired_into_both_lms_dispatchers() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(code.matches("fn reload_line_for(").count(), 1, "one definition");
+        assert_eq!(code.matches("reload_line_for(").count(), 3, "definition + two LMS dispatchers");
+        let advances: Vec<usize> = code.match_indices("advance_connect_track_generation(&event").map(|(i, _)| i).collect();
+        let mut wired = 0;
+        for at in advances {
+            let tail = &code[at..];
+            let next_advance = tail[1..].find("advance_connect_track_generation(&event").map(|i| i + 1).unwrap_or(usize::MAX);
+            if let Some(call) = tail.find("reload_line_for(") {
+                if call < next_advance {
+                    let gate = ["suppress_after_recovery(", "suppress_takeover_announce(", "handle_dispatched_event(", "suppress_for_recovery("]
+                        .iter()
+                        .filter_map(|g| tail.find(g))
+                        .min()
+                        .unwrap_or(usize::MAX);
+                    assert!(call < gate, "the reload line is decided before any gate");
+                    wired += 1;
+                }
+            }
+        }
+        assert_eq!(wired, 2, "the two LMS dispatchers");
+    }
+
+    // --- D-14a: the Playing forwarded as change ----------------------------------
+
+    /// D-14(a): the text, with `loaded=none` when no TrackChanged was seen.
+    #[test]
+    fn d14a_line_text() {
+        assert_eq!(
+            playing_change_line(A_REQ, B, Some(B), false, true),
+            format!("[spoton/unified] playing forwarded as change: cursor={A_REQ} id={B} loaded={B} recovering=false settle=true")
+        );
+        assert_eq!(
+            playing_change_line(A_REQ, B, None, true, false),
+            format!("[spoton/unified] playing forwarded as change: cursor={A_REQ} id={B} loaded=none recovering=true settle=false")
+        );
+    }
+
+    /// Written only for a Playing whose id differs from a SET cursor: not for the first Playing of
+    /// a session (no cursor), not for the same id, not for any other event kind.
+    #[test]
+    fn d14a_written_only_for_a_playing_with_another_id_than_the_cursor() {
+        let want = Some(playing_change_line(A_REQ, B, Some(B), false, true));
+        assert_eq!(playing_change_line_for(&playing(B), Some(A_REQ), Some(B), false, true), want);
+        assert_eq!(playing_change_line_for(&playing(B), None, Some(B), false, true), None, "first Playing of a session");
+        assert_eq!(playing_change_line_for(&playing(B), Some(B), Some(B), false, true), None, "same id");
+        assert_eq!(playing_change_line_for(&paused(B), Some(A_REQ), Some(B), false, true), None, "not a Playing");
+        assert_eq!(playing_change_line_for(&track_changed_event(B), Some(A_REQ), Some(B), false, true), None, "not a Playing");
+    }
+
+    /// Wiring guard: the line is written in the two LMS dispatchers (the no-LMS copies forward
+    /// nothing), right before `handle_dispatched_event`.
+    #[test]
+    fn d14a_line_is_wired_into_both_lms_dispatchers() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code.matches("playing_change_line_for(").count(), 3, "definition + two LMS dispatchers");
+        let calls: Vec<usize> = code.match_indices(".handle_dispatched_event(&event, replayed").map(|(i, _)| i).collect();
+        assert_eq!(calls.len(), 2);
+        for at in calls {
+            // 101.1-07 (A1-WR-07): the same-file restart branch sits between the line and the LMS call
+            let before = &code[at.saturating_sub(2200)..at];
+            assert!(before.contains("playing_change_line_for("), "the line is decided right before the LMS call");
+        }
+    }
+
+    /// 101.1-07 (A1-WR-07): the restart is wired into both LMS dispatchers, decided before the first Playing ends
+    /// the settle window, and the no-LMS copies do not carry it.
+    #[test]
+    fn a1_wr_07_restart_is_wired_into_both_lms_dispatchers_before_end_settle() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(code.matches("same_file_restart_allowed(").count(), 3, "definition + two LMS dispatchers");
+        assert_eq!(code.matches(".handle_same_file_restart(&event").count(), 2, "two LMS dispatchers");
+        for (decide, settle) in code.match_indices("same_file_restart_allowed(").skip(1).zip(code.match_indices(".end_settle()")) {
+            assert!(decide.0 < settle.0, "the restart is decided before end_settle");
+        }
+    }
+
+    /// RR3-WR-01: the takeover adoption is wired into both LMS dispatchers, between the observe and the
+    /// canonical rewrite, each time under "recovering or inside the settle window".
+    #[test]
+    fn rr3_wr_01_adopt_is_wired_into_both_lms_dispatchers_under_recovery_or_settle() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let adopts: Vec<usize> = code.match_indices(".adopt_takeover(&event)").map(|(i, _)| i).collect();
+        assert_eq!(adopts.len(), 2, "the initial and the respawned LMS dispatcher, no other copy");
+        for at in adopts {
+            let observe = code[..at].rfind("loaded_id.observe(&event)").expect("an observe before the adoption");
+            let canonical = at + code[at..].find("loaded_id.canonical_event(event)").expect("the canonical rewrite after it");
+            assert!(observe < at && at < canonical, "observe, then adopt, then canonical_event");
+            assert!(!code[observe..canonical].contains("}\n\n"), "the three stand together");
+            let cond = &code[observe..at];
+            assert!(cond.contains("is_recovering()"), "under a recovery: {cond}");
+            assert!(cond.contains("settle_until()"), "or inside the settle window: {cond}");
+            assert!(cond.contains("Instant::now() < u"), "the settle window is still open: {cond}");
+        }
+    }
+
+    /// RR3-WR-01: the relay start hands the kept frames over WITH the arm, and both arm variants store them before
+    /// `armed` is set.
+    #[test]
+    fn rr3_wr_01_relay_start_hands_the_kept_frames_over_and_stores_them_before_armed() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            code.matches("relay_start_arm_kept(burst, skip_mark_now, passthrough, kept_audio_frames(&kept_audio))").count(),
+            1,
+            "the relay start passes the frames of the pages it kept"
+        );
+        for name in ["fn arm_with(", "fn arm_skip_with("] {
+            let from = code.find(name).unwrap_or_else(|| panic!("{name}"));
+            let body = &code[from..from + code[from..].find("\n    }\n").expect("end of the fn")];
+            let store = body.find("kept_frames.store(kept").unwrap_or_else(|| panic!("{name} stores kept"));
+            let armed = body.find("armed.store(true").unwrap_or_else(|| panic!("{name} arms"));
+            assert!(store < armed, "{name}: kept_frames.store before armed.store(true");
+        }
+    }
+
+    /// RR3-WR-01: scenario b of RR2-WR-01 after a `Stopped` (not only a SessionDisconnected): a new session on the
+    /// same file under another own id is a start, no change.
+    #[tokio::test]
+    async fn rr3_wr_01_new_session_after_a_stopped_is_a_start_no_change() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(SPIRC), track_changed_event(LOADED), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let stopped = PlayerEvent::Stopped { play_request_id: 1, track_id: uri(SPIRC) };
+        dispatch(&mut canon, &lms, &mut cursor, stopped, false).await;
+        for e in [loading(LOADED), track_changed_event(LOADED), playing(LOADED)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "a session start after a Stopped is no change: {sent:?}");
+    }
+
+    /// 101.1-07 (A1-WR-07): the pure gate. A restart passes only outside a recovery and its settle window, with a cursor,
+    /// never replayed.
+    #[test]
+    fn a1_wr_07_restart_gate() {
+        assert!(same_file_restart_allowed(true, false, false, false, true));
+        assert!(!same_file_restart_allowed(false, false, false, false, true), "no restart");
+        assert!(!same_file_restart_allowed(true, true, false, false, true), "replayed");
+        assert!(!same_file_restart_allowed(true, false, true, false, true), "recovering");
+        assert!(!same_file_restart_allowed(true, false, false, true, true), "settle window");
+        assert!(!same_file_restart_allowed(true, false, false, false, false), "no cursor: a start");
+    }
+
+    /// 101.1-07 (A1-WR-07): the log line is the D-14a line plus the two queue ids.
+    #[test]
+    fn a1_wr_07_restart_line() {
+        assert_eq!(
+            same_file_restart_line(LOADED, Some(LOADED), SPIRC, A_REQ),
+            format!("[spoton/unified] playing forwarded as change: cursor={LOADED} id={LOADED} loaded={LOADED} recovering=false settle=false restart=same_file own={SPIRC} prev_own={A_REQ}")
+        );
+    }
+
+    /// 101.1-07 (A1-WR-07): the takeover of the SAME entry under its Spirc id inside a recovery is not a restart;
+    /// the same Playing outside one is (an advance to an entry of the same file).
+    #[tokio::test]
+    async fn a1_wr_07_takeover_inside_a_recovery_is_not_a_restart() {
+        let (fake, addr) = FakeLms::start().await;
+        let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
+        let (mut canon, mut cursor) = (LoadedId::default(), None);
+        for e in [loading(A_REQ), track_changed_event(LOADED), playing(A_REQ)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, false).await;
+        }
+        for e in [loading(SPIRC), track_changed_event(LOADED), playing(SPIRC)] {
+            dispatch(&mut canon, &lms, &mut cursor, e, true).await;
+        }
+        let sent = fake.drain(&lms).await;
+        assert!(!sent.iter().any(|l| l.starts_with("change ")), "a takeover is no change: {sent:?}");
+    }
+
+    /// 101.1-07 (A1-WR-07): a different file still goes the old way (`change <new> <old>`), no restart is flagged.
+    #[test]
+    fn a1_wr_07_a_different_file_is_no_restart() {
+        let mut canon = LoadedId::default();
+        for e in [loading(A_REQ), track_changed_event(LOADED), playing(A_REQ), loading(B), track_changed_event(B), playing(B)] {
+            canon.observe(&e);
+            assert!(canon.same_file_restart().is_none(), "{e:?}");
+        }
+        canon.observe(&loading(SPIRC));
+        canon.observe(&track_changed_event(B));
+        canon.observe(&playing(SPIRC));
+        assert_eq!(canon.same_file_restart(), Some(&(SPIRC.to_string(), B.to_string())), "another entry on the loaded file");
+    }
+}
+
+// -------------------------------------------------------------------------
+// 101.1-06: the skip credit of a PCM Next at the generation boundary (D-02, GH #251)
+// -------------------------------------------------------------------------
+//
+// After a PCM Next LMS flushes the player buffer, but the sink keeps the pacing it had: the
+// buffer restarts low. The sink grants the existing skip credit (re-based to exactly the cap)
+// at the first write of the new title, once per skip mark generation, for a Changed landing
+// only, after the old title's drop episode has ended and never in OGG passthrough.
+
+#[cfg(test)]
+mod pcm_skip_credit_tests {
+    use super::sink_test_support::*;
+    use super::*;
+
+    const CAP: u64 = BURST_CREDIT_FRAMES;
+    const PACKET_FRAMES: u64 = 2205;
+
+    fn pcm_packet(r: &mut Rig) {
+        let mut conv = Converter::new(None);
+        let samples = vec![0.0f64; PACKET_FRAMES as usize * NUM_CHANNELS as usize];
+        r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+    }
+
+    fn packets(r: &mut Rig, n: usize) {
+        for _ in 0..n {
+            pcm_packet(r);
+        }
+    }
+
+    fn forwarded(r: &mut Rig) -> usize {
+        let mut n = 0;
+        while let Ok(c) = r.rx.try_recv() {
+            n += c.len();
+        }
+        n
+    }
+
+    /// What a TrackChanged to a new id does in production: the generation moves, a title lands.
+    fn track_changed(r: &Rig) {
+        r.skip_mark.note_landing();
+        r.track_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A PCM sink 1x paced since start() (no session credit), two packets of the old title, then
+    /// a Next: the mark is armed, the old title's packets are held back, the new title lands.
+    /// Returns the mark generation; the new title's first packet has NOT been written yet.
+    fn next_pending(r: &mut Rig) -> u64 {
+        r.sink.start().unwrap();
+        packets(r, 2);
+        let gen = r.skip_mark.arm(0, Instant::now());
+        packets(r, 2);
+        track_changed(r);
+        gen
+    }
+
+    /// A Next at once followed by the new title's burst: the first packet of the new title and
+    /// enough packets to fill the cap (45 packets are 99225 frames), then the sink is at 1x.
+    fn next_and_burst(r: &mut Rig) -> u64 {
+        let gen = next_pending(r);
+        packets(r, 46);
+        gen
+    }
+
+    /// The first new-title write after the drop episode grants the skip credit: re-based to the
+    /// cap, one line, the generation line says what was granted.
+    #[test]
+    fn pcm_skip_credit_granted_at_the_boundary_after_the_drop_episode() {
+        let mut r = rig(256, 0, false);
+        let gen = next_pending(&mut r);
+        assert_eq!(r.sink.skip_credit_gen, 0, "nothing granted while the old title drops");
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.skip_credit_gen, gen, "the mark generation bought the credit");
+        assert_eq!(r.sink.skip_credit_lines, 1, "the skip credit line is written once per grant");
+        assert_eq!(r.sink.planned_lead(), CAP, "re-based to exactly the cap");
+        assert_eq!(r.sink.refund_frames, 0, "the re-base holds the whole lead");
+        let l = r.sink.last_generation_line.clone().expect("the generation line");
+        assert!(l.ends_with(&format!(" credit={CAP}")), "got {l}");
+        assert!(forwarded(&mut r) > 0, "the new title is forwarded");
+    }
+
+    /// The burst leaves faster than 1x: 400 ms of audio (9 packets) take far less than 400 ms.
+    #[test]
+    fn pcm_skip_credit_burst_leaves_faster_than_1x() {
+        let mut r = rig(256, 0, false);
+        let _ = next_pending(&mut r);
+        pcm_packet(&mut r); // the grant
+        let t = Instant::now();
+        packets(&mut r, 9);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(150), "400 ms of audio took {took:?}, still at 1x");
+    }
+
+    /// A second generation boundary under the same mark generation grants nothing (the line says
+    /// none); a new mark generation grants again.
+    #[test]
+    fn pcm_skip_credit_second_boundary_of_the_same_generation_grants_nothing() {
+        let mut r = rig(256, 0, false);
+        let gen = next_and_burst(&mut r);
+        assert_eq!(r.sink.skip_credit_lines, 1);
+        let credit_before = r.sink.credit_frames;
+        track_changed(&r);
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.skip_credit_gen, gen);
+        assert_eq!(r.sink.skip_credit_lines, 1, "no second skip credit line");
+        assert_eq!(r.sink.credit_frames, credit_before, "no new re-base");
+        let l = r.sink.last_generation_line.clone().expect("the generation line");
+        assert!(l.ends_with(" credit=none"), "got {l}");
+    }
+
+    #[test]
+    fn pcm_skip_credit_new_mark_generation_grants_again() {
+        let mut r = rig(256, 0, false);
+        let gen = next_and_burst(&mut r);
+        let gen2 = r.skip_mark.arm(0, Instant::now());
+        assert!(gen2 > gen);
+        packets(&mut r, 2);
+        track_changed(&r);
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.skip_credit_gen, gen2, "the new mark buys its own credit");
+        assert_eq!(r.sink.skip_credit_lines, 2);
+        assert_eq!(r.sink.planned_lead(), CAP);
+    }
+
+    /// A Previous as a seek lands as Seeked: no generation boundary, no credit.
+    #[test]
+    fn pcm_skip_credit_seeked_landing_grants_nothing() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        packets(&mut r, 2);
+        r.skip_mark.arm(0, Instant::now());
+        let seeked = PlayerEvent::Seeked {
+            play_request_id: 1,
+            track_id: librespot_core::SpotifyUri::from_uri("spotify:track:4uLU6hMCjMI75M1A2tKUQC").unwrap(),
+            position_ms: 0,
+        };
+        advance_connect_track_generation(&seeked, &mut Some("4uLU6hMCjMI75M1A2tKUQC".to_string()), &r.track_gen, &r.skip_mark);
+        packets(&mut r, 3);
+        assert_eq!(r.sink.skip_credit_gen, 0, "a Seeked landing buys no credit");
+        assert_eq!(r.sink.skip_credit_lines, 0);
+        assert_eq!(r.sink.credit_frames, 0);
+    }
+
+    /// While the old title's drop episode is open nothing is credited: a generation move without
+    /// a landing holds the decision; the first write after the landing grants.
+    #[test]
+    fn pcm_skip_credit_waits_for_the_drop_episode_to_end() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        packets(&mut r, 2);
+        let gen = r.skip_mark.arm(0, Instant::now());
+        r.track_gen.fetch_add(1, Ordering::AcqRel); // the generation moved, no landing yet
+        packets(&mut r, 2);
+        assert_eq!(r.sink.skip_credit_gen, 0, "drop episode open: no old-title byte is credited");
+        assert_eq!(r.sink.skip_credit_lines, 0);
+        assert_eq!(forwarded(&mut r), 2 * 2205 * NUM_CHANNELS as usize * 2, "only the two packets before the mark");
+        r.skip_mark.note_landing();
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.skip_credit_gen, gen, "the first write after the episode grants");
+        assert_eq!(r.sink.skip_credit_lines, 1);
+    }
+
+    /// A generation move with no skip mark (a natural advance) never grants.
+    #[test]
+    fn pcm_skip_credit_natural_advance_grants_nothing() {
+        let mut r = rig(256, 0, false);
+        r.sink.start().unwrap();
+        packets(&mut r, 2);
+        track_changed(&r);
+        packets(&mut r, 2);
+        assert_eq!(r.sink.skip_credit_gen, 0);
+        assert_eq!(r.sink.skip_credit_lines, 0);
+        assert_eq!(r.sink.credit_frames, 0);
+        assert!(!r.sink.pcm_next_pending, "the decision is closed, not held for later");
+    }
+
+    /// OGG passthrough never calls the PCM path: a mark and a generation move leave the
+    /// credit state alone.
+    #[test]
+    fn pcm_skip_credit_ogg_passthrough_never_grants() {
+        let mut r = rig(256, 0, true);
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, 0x5555, 30));
+        r.skip_mark.arm(0x5555, Instant::now());
+        track_changed(&r);
+        write_raw(&mut r.sink, ogg_page(8820, 0x5555, 30));
+        assert_eq!(r.sink.skip_credit_gen, 0);
+        assert_eq!(r.sink.skip_credit_lines, 0);
+        assert!(!r.sink.pcm_next_pending);
+    }
+
+    /// After the grant and its burst the lead model reads the cap (origin = the re-base point).
+    #[test]
+    fn pcm_skip_credit_model_reads_cap() {
+        let mut r = rig(256, 0, false);
+        let _ = next_and_burst(&mut r);
+        let lead = r.sink.current_lead().expect("a known lead after the PCM Next credit");
+        assert!(lead.abs_diff(CAP) <= 4_410, "the lead after the burst reads {lead}, expected the cap {CAP} within 4410");
+    }
+
+    /// A pause after the Next tops up by the drain only: held + topup stays inside the cap.
+    #[test]
+    fn pcm_skip_credit_pause_after_next_tops_up_by_the_drain() {
+        let mut r = rig(256, 0, false);
+        let _ = next_and_burst(&mut r);
+        r.skip_mark.note_pause();
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let topup = r.sink.credit_frames;
+        assert!(
+            topup.abs_diff(RESUME_DRAIN_EST_FRAMES) <= 4_410,
+            "the resume after the Next topped up {topup}, expected the drain {RESUME_DRAIN_EST_FRAMES} within 4410"
+        );
+        assert!(
+            r.sink.lead_carry_frames + r.sink.credit_frames + r.sink.refund_frames <= CAP,
+            "held + credit + refund above the cap"
+        );
+    }
+
+    /// The generation line ends with `credit=<frames>` after a grant and `credit=none` otherwise;
+    /// the text before is unchanged and carries no dash.
+    #[test]
+    fn pcm_skip_credit_generation_line_credit_field() {
+        let granted = track_generation_line(1, 2, 500, 0, 4096, Some(CAP), Some(CAP));
+        assert_eq!(
+            granted,
+            "[spoton/unified] Connect track generation 1 -> 2 mono_ms=500 old_track_bytes=0 dropped_bytes=4096 lead=2232ms credit=98440"
+        );
+        let none = track_generation_line(1, 2, 500, 0, 4096, None, None);
+        assert!(none.ends_with(" dropped_bytes=4096 lead=unknown credit=none"), "got {none}");
+        assert!(!granted.contains('\u{2014}') && !granted.contains('\u{2013}'));
+    }
+}
+
+/// 101.1-07 (D-17): cells of the Fable review findings of area A1, each from a probe of the
+/// review (`FINDING_1011` lines in 101.1-07-EVIDENCE.md).
+#[cfg(test)]
+mod review_1011_07 {
+    use super::sink_test_support::*;
+    use super::*;
+    use crate::connect::test_events::track_changed_event;
+
+    const SERIAL: u32 = 0x6601;
+    const STEP: i64 = 8820;
+    const TRACK: &str = "4uLU6hMCjMI75M1A2tKUQC";
+    const OTHER: &str = "7ouMYWpwJ422jRcDASZB7P";
+    const CAP: u64 = BURST_CREDIT_FRAMES;
+
+    fn uri(id: &str) -> librespot_core::SpotifyUri {
+        librespot_core::SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
+    }
+    fn paused_of(id: &str) -> PlayerEvent {
+        PlayerEvent::Paused { play_request_id: 1, track_id: uri(id), position_ms: 0 }
+    }
+    fn pause(r: &Rig) {
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&paused_of(TRACK), &mut cur, &r.track_gen, &r.skip_mark);
+    }
+    fn pcm_packet(r: &mut Rig) {
+        let mut conv = Converter::new(None);
+        let samples = vec![0.0f64; 2205 * NUM_CHANNELS as usize];
+        r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+    }
+    fn frames(d: Duration) -> i64 {
+        (d.as_nanos() * 44_100 / 1_000_000_000) as i64
+    }
+
+    /// A1-CR-01: PCM, a resume that LMS answers with a new /stream GET after the first write.
+    /// The top-up of the first write must give way to the arm: the arm gets the full credit.
+    #[test]
+    fn a1_cr_01_late_arm_after_topup_gets_full_credit_pcm() {
+        let mut r = rig(4096, 0, false);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        for _ in 0..50 {
+            pcm_packet(&mut r);
+        }
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        assert!(
+            r.sink.last_resume_line.as_deref().unwrap_or("").contains("reason=topup"),
+            "the first write of the resume decides the top-up, got {:?}",
+            r.sink.last_resume_line
+        );
+        r.burst.arm(); // LMS re-opened /stream after the resume notification
+        pcm_packet(&mut r);
+        assert!(r.burst.fresh_credit_granted(), "the late arm is a fresh credit");
+        assert!(
+            r.sink.credit_frames >= CAP,
+            "the arm replaces the top-up with the full credit, got {} frames",
+            r.sink.credit_frames
+        );
+        assert_eq!(r.sink.planned_lead(), CAP, "the model reads exactly the cap, never above");
+        assert!(r.sink.lead_known, "the model survives, a later pause can top up");
+        assert!(
+            r.sink.last_resume_line.as_deref().unwrap_or("").contains("reason=arm_after_topup"),
+            "the late arm writes a line, got {:?}",
+            r.sink.last_resume_line
+        );
+    }
+
+    /// A1-CR-01 in OGG passthrough.
+    #[test]
+    fn a1_cr_01_late_arm_after_topup_gets_full_credit_ogg() {
+        let mut r = rig(4096, 0, true);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        for k in 1..=14 {
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+        }
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(STEP * 15, SERIAL, 30));
+        assert!(r.sink.last_resume_line.as_deref().unwrap_or("").contains("reason=topup"));
+        r.burst.arm();
+        write_raw(&mut r.sink, ogg_page(STEP * 16, SERIAL, 30));
+        assert!(r.burst.fresh_credit_granted(), "the late arm is a fresh credit");
+        assert!(r.sink.credit_frames >= CAP, "got {} frames", r.sink.credit_frames);
+        assert_eq!(r.sink.planned_lead(), CAP);
+        assert!(r.sink.lead_known);
+    }
+
+    /// A1-WR-02: a PCM skip credit granted while the sink is behind wall time (a load gap before
+    /// the boundary) must leave the model reading the real lead, not the lead minus the deficit.
+    #[test]
+    fn a1_wr_02_skip_credit_behind_wall_time_keeps_the_model() {
+        let mut r = rig(8192, 0, false);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        for _ in 0..50 {
+            pcm_packet(&mut r);
+        }
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        for _ in 0..8 {
+            pcm_packet(&mut r);
+        }
+        let _gen = r.skip_mark.arm(0, Instant::now());
+        std::thread::sleep(Duration::from_millis(700)); // the load of the next title, no writes
+        r.skip_mark.note_landing();
+        r.track_gen.fetch_add(1, Ordering::AcqRel);
+        let b0 = Instant::now();
+        let mut delivered: i64 = 0;
+        for _ in 0..50 {
+            pcm_packet(&mut r);
+            delivered += 2205;
+        }
+        let real = delivered - frames(b0.elapsed());
+        let model = r.sink.current_lead().expect("the skip credit established the model") as i64;
+        assert!(
+            (real - model).abs() <= 4410,
+            "model {model} frames against a real lead of {real} frames after the skip burst"
+        );
+    }
+
+    fn playing_session(r: &mut Rig) {
+        r.burst.arm();
+        r.sink.start().unwrap();
+        for _ in 0..50 {
+            pcm_packet(r);
+        }
+    }
+
+    /// A1-WR-03 a: a skip while paused. TrackChanged(other) clears the pause flag, the paused load's
+    /// own Paused sets it again; the lead at stop belongs to the old title and must not top up.
+    #[test]
+    fn a1_wr_03_skip_while_paused_gets_no_topup() {
+        let mut r = rig(4096, 0, false);
+        playing_session(&mut r);
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&paused_of(TRACK), &mut cur, &r.track_gen, &r.skip_mark);
+        r.sink.stop().unwrap();
+        advance_connect_track_generation(&track_changed_event(OTHER), &mut cur, &r.track_gen, &r.skip_mark);
+        advance_connect_track_generation(&paused_of(OTHER), &mut cur, &r.track_gen, &r.skip_mark);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(line.contains("credit=none") && line.contains("reason=no_model"), "got {line}");
+        assert_eq!(r.sink.credit_frames, 0, "no top-up from the old title's buffer");
+    }
+
+    /// A1-WR-03 c: a new session. Stopped / SessionDisconnected clear the flag but the sink kept
+    /// `lead_at_stop`; a session that starts with a paused load sets the flag again.
+    #[test]
+    fn a1_wr_03_new_session_gets_no_topup_from_the_old_lead() {
+        let mut r = rig(4096, 0, false);
+        playing_session(&mut r);
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&paused_of(TRACK), &mut cur, &r.track_gen, &r.skip_mark);
+        r.sink.stop().unwrap();
+        let ended = PlayerEvent::SessionDisconnected { connection_id: "c".into(), user_name: "u".into() };
+        advance_connect_track_generation(&ended, &mut cur, &r.track_gen, &r.skip_mark);
+        advance_connect_track_generation(&paused_of(OTHER), &mut cur, &r.track_gen, &r.skip_mark);
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(line.contains("credit=none") && line.contains("reason=no_model"), "got {line}");
+        assert_eq!(r.sink.credit_frames, 0);
+    }
+
+    /// Control: an undisturbed pause/resume keeps its top-up.
+    #[test]
+    fn a1_wr_03_plain_pause_resume_still_tops_up() {
+        let mut r = rig(4096, 0, false);
+        playing_session(&mut r);
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(line.contains("reason=topup"), "got {line}");
+    }
+
+    /// A1-WR-04: PCM Next. The relay start of the skip is consumed in the boundary write, after the
+    /// boundary granted the credit: the model must survive (a later pause still tops up).
+    #[test]
+    fn a1_wr_04_arm_in_the_boundary_write_keeps_the_model() {
+        let mut r = rig(8192, 0, false);
+        playing_session(&mut r);
+        let _gen = r.skip_mark.arm(0, Instant::now()); // /control/next
+        r.burst.arm(); // LMS's new GET /stream, PCM arms plainly
+        r.skip_mark.note_landing();
+        r.track_gen.fetch_add(1, Ordering::AcqRel); // the new title lands
+        pcm_packet(&mut r); // first write of the new title: boundary credit and plain arm
+        assert!(
+            r.sink.last_generation_line.as_deref().unwrap_or("").contains("credit=98440"),
+            "the boundary granted the credit, got {:?}",
+            r.sink.last_generation_line
+        );
+        assert!(r.sink.lead_known, "the arm in the boundary write must not wipe the model");
+        for _ in 0..50 {
+            pcm_packet(&mut r);
+        }
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(line.contains("reason=topup"), "the pause after the Next tops up, got {line}");
+    }
+
+    /// A1-WR-01: OGG passthrough. The first audio page after every start() was off the pacing
+    /// timeline, so the real lead grew by one page per pause/resume while the model read the cap.
+    #[test]
+    fn a1_wr_01_ogg_lead_does_not_grow_per_pause_resume() {
+        let mut r = rig(8192, 0, true);
+        r.burst.arm();
+        let t0 = Instant::now();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        let mut k = 0i64;
+        let mut delivered: i64 = 0;
+        for _ in 0..16 {
+            k += 1;
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+            delivered += STEP;
+        }
+        let mut drained: i64 = 0;
+        let mut real_ms = 0i64;
+        for _ in 1..=6 {
+            pause(&r);
+            r.sink.stop().unwrap();
+            r.sink.start().unwrap();
+            drained += RESUME_DRAIN_EST_FRAMES as i64;
+            for _ in 0..4 {
+                k += 1;
+                write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+                delivered += STEP;
+            }
+            let real = delivered - frames(t0.elapsed()) - drained;
+            real_ms = real * 1000 / 44100;
+        }
+        // 2232 ms is the cap; the probe read 3631 ms after six cycles. One page (200 ms) of slack.
+        assert!(real_ms <= 2232 + 200, "real lead {real_ms} ms after six pause/resume cycles");
+    }
+
+    /// RR1-WR-01 helper: OGG, a pause/resume whose paused stream is gone at LMS. The resume's own
+    /// writes burst out (the top-up) while nobody reads /stream, then the GET of the re-entry keeps
+    /// those pages (`relay_start_backlog`) and arms. -> (frames the new connection holds above wall
+    /// time one second after the GET, the sink).
+    fn ogg_late_arm_lead(first_pages: i64) -> (i64, Rig) {
+        let mut r = rig(8192, 0, true);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        let mut k = 0i64;
+        for _ in 0..first_pages {
+            k += 1;
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+        }
+        while r.rx.try_recv().is_ok() {} // the old relay forwarded everything and went away
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        let t_start = Instant::now();
+        while t_start.elapsed() < Duration::from_millis(300) {
+            k += 1;
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+        }
+        assert!(
+            r.sink.last_resume_line.as_deref().unwrap_or("").contains("reason=topup"),
+            "the unread resume took a top-up, got {:?}",
+            r.sink.last_resume_line
+        );
+        let snapshot: Vec<Bytes> = r.header_buf.lock().unwrap().clone();
+        let t_relay = Instant::now();
+        let (kept, _) = relay_start_backlog(&mut r.rx, &r.overflow, true, &snapshot, None);
+        let kept_pages: usize = kept.iter().map(|c| ogg_pages(c).iter().filter(|p| p.granule > 0).count()).sum();
+        relay_start_arm_kept(&r.burst, None, true, kept_audio_frames(&kept));
+        let mut live_pages = 0usize;
+        while t_relay.elapsed() < Duration::from_millis(1000) {
+            k += 1;
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+        }
+        while let Ok(c) = r.rx.try_recv() {
+            live_pages += ogg_pages(&c).iter().filter(|p| p.granule > 0).count();
+        }
+        let got = (kept_pages + live_pages) as i64 * STEP;
+        (got - frames(t_relay.elapsed()), r)
+    }
+
+    /// RR1-WR-01: the pages the relay start keeps are part of the new connection's lead; the late
+    /// arm's credit is the cap MINUS them. A typical resume keeps three pages.
+    #[test]
+    fn rr1_wr_01_ogg_late_arm_counts_the_kept_pages_typical() {
+        let (real, r) = ogg_late_arm_lead(14);
+        assert!(real <= CAP as i64 + STEP, "the new connection holds {real} frames, cap {CAP}");
+        assert_eq!(r.sink.planned_lead(), CAP, "the model reads the cap");
+    }
+
+    /// RR1-WR-01 with a small lead at the stop: twelve pages are kept, the burst must not reach a second cap.
+    #[test]
+    fn rr1_wr_01_ogg_late_arm_counts_the_kept_pages_small_lead_at_stop() {
+        let (real, _r) = ogg_late_arm_lead(3);
+        // twelve pages are kept: the backlog window itself allows the cap plus one page, and the arm's own page comes on top
+        assert!(real <= CAP as i64 + 2 * STEP, "the new connection holds {real} frames, cap {CAP}");
+    }
+
+    /// RR2-IN-01: the kept frames travel with the arm: whoever consumes the arm reads them, there is no
+    /// moment between "armed" and "kept stored". Plain arm, skip arm, and a later plain arm clears them.
+    #[test]
+    fn rr2_in_01_the_kept_frames_come_with_the_arm() {
+        let b = BurstArm::new();
+        relay_start_arm_kept(&b, None, true, 26_460);
+        assert!(b.take(Duration::from_secs(1)).is_some(), "the arm is there");
+        assert_eq!(b.take_kept_frames(), 26_460);
+        relay_start_arm_kept(&b, Some((7, 3)), true, 13_230);
+        assert!(b.take(Duration::from_secs(1)).is_some());
+        assert_eq!(b.take_kept_frames(), 13_230, "the skip arm carries them too");
+        relay_start_arm_kept(&b, None, true, 5);
+        relay_start_arm(&b, None, true);
+        assert_eq!(b.take_kept_frames(), 0, "a later plain arm forgets the old value");
+    }
+
+    /// RR2-IN-02: the arm_after_topup line prints what the arm added and the frames it found kept.
+    #[test]
+    fn rr2_in_02_the_late_arm_line_prints_the_credit_after_the_kept_frames() {
+        let (_real, r) = ogg_late_arm_lead(14);
+        let l = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(l.contains("reason=arm_after_topup"), "{l}");
+        let num = |key: &str, unit: &str| -> i64 {
+            let at = l.find(key).unwrap_or_else(|| panic!("{key} in {l}")) + key.len();
+            l[at..].split(unit).next().unwrap().trim().parse().unwrap()
+        };
+        let credit = num("credit=", " frames");
+        let kept_ms = num(" kept=", "ms");
+        assert!(kept_ms > 0, "a typical resume keeps pages: {l}");
+        let kept_frames = kept_ms * 44_100 / 1000;
+        assert!((credit + kept_frames - CAP as i64).abs() <= 45, "credit {credit} + kept {kept_frames} is the cap {CAP}: {l}");
+    }
+
+    /// RR2-IN-02, PCM: nothing kept, the line prints the full cap and kept=0ms.
+    #[test]
+    fn rr2_in_02_pcm_line_prints_kept_zero() {
+        let mut r = rig(4096, 0, false);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        for _ in 0..50 {
+            pcm_packet(&mut r);
+        }
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        r.burst.arm();
+        pcm_packet(&mut r);
+        let l = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(l.contains(&format!("credit={CAP} frames")) && l.ends_with(" kept=0ms"), "{l}");
+    }
+
+    /// RR1-WR-02: OGG, a resume with no model (lead unknown after a mid-track relay restart). The first
+    /// page after start() leaves at once (it is captured as the offset), and nothing is held back.
+    #[test]
+    fn rr1_wr_02_ogg_no_model_resume_does_not_hold_the_first_page() {
+        let mut r = rig(8192, 0, true);
+        r.burst.arm();
+        let t0 = Instant::now();
+        r.sink.start().unwrap();
+        write_raw(&mut r.sink, ogg_page(0, SERIAL, 30));
+        let mut k = 0i64;
+        let mut delivered: i64 = 0;
+        for _ in 0..14 {
+            k += 1;
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+            delivered += STEP;
+        }
+        r.burst.arm(); // a mid-track relay restart: the model is unknown from here
+        k += 1;
+        write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+        delivered += STEP;
+        let mut drained: i64 = 0;
+        let mut worst_first_ms = 0u128;
+        let mut real_ms = 0i64;
+        for _ in 1..=5 {
+            pause(&r);
+            r.sink.stop().unwrap();
+            r.sink.start().unwrap();
+            drained += RESUME_DRAIN_EST_FRAMES as i64;
+            let t = Instant::now();
+            k += 1;
+            write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+            delivered += STEP;
+            worst_first_ms = worst_first_ms.max(t.elapsed().as_millis());
+            for _ in 0..3 {
+                k += 1;
+                write_raw(&mut r.sink, ogg_page(STEP * k, SERIAL, 30));
+                delivered += STEP;
+            }
+            real_ms = (delivered - frames(t0.elapsed()) - drained) * 1000 / 44100;
+        }
+        let line = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(line.contains("reason=no_model"), "the resumes read no_model, got {line}");
+        assert!(worst_first_ms < 100, "the first page after start() waited {worst_first_ms} ms");
+        assert!(real_ms >= 1800, "the real lead fell to {real_ms} ms after five no-model resumes");
+    }
+
+    /// RR1-IN-01: Pause, play (top-up), Next within the window: the boundary grants the skip credit and
+    /// the skip's own plain arm takes the A1-WR-04 branch, not the late-arm-after-top-up branch: no second
+    /// resume line for a skip.
+    #[test]
+    fn rr1_in_01_skip_credit_clears_the_held_topup() {
+        let mut r = rig(8192, 0, false);
+        playing_session(&mut r);
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        for _ in 0..10 {
+            pcm_packet(&mut r);
+        }
+        let line_before = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert!(line_before.contains("reason=topup"), "got {line_before}");
+        let _gen = r.skip_mark.arm(0, Instant::now()); // /control/next
+        r.skip_mark.note_landing();
+        r.track_gen.fetch_add(1, Ordering::AcqRel);
+        pcm_packet(&mut r); // the boundary write: skip credit
+        assert!(r.sink.topup_held.is_none(), "the skip credit replaced the top-up");
+        for _ in 0..5 {
+            pcm_packet(&mut r);
+        }
+        r.burst.arm(); // the skip's own GET, after the boundary
+        pcm_packet(&mut r);
+        let line_after = r.sink.last_resume_line.clone().unwrap_or_default();
+        assert_eq!(line_after, line_before, "no second resume line for a skip");
+        assert!(r.sink.skip_credit_at.is_none(), "the arm consumed the skip's own credit mark");
+    }
+
+    #[allow(dead_code)]
+    fn unused_for_later_cells() {
+        let _ = (OTHER, frames(Duration::ZERO), track_changed_event as fn(&str) -> PlayerEvent);
+    }
+}
+
+/// 101.1-08 (repair, GH #251): the resume lag stamp. An LMS-side resume unpauses the player (strm-u)
+/// first and posts `/control/play` after it; the helper starts later and the player plays unfed
+/// meanwhile (316 ms in run 2 pause 9 of the mixed10 runs, 2..7 ms normally). The stamp of the
+/// `/control/play` receipt lets the top-up charge that time against held, so it grows by it.
+#[cfg(test)]
+mod resume_lag_1011_08 {
+    use super::sink_test_support::*;
+    use super::*;
+
+    const TRACK: &str = "4uLU6hMCjMI75M1A2tKUQC";
+    const CAP: u64 = BURST_CREDIT_FRAMES;
+
+    fn ms(n: u64) -> u64 {
+        n * 44_100 / 1000
+    }
+
+    fn uri(id: &str) -> librespot_core::SpotifyUri {
+        librespot_core::SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap()
+    }
+
+    /// What the dispatcher does on PlayerEvent::Paused.
+    fn pause(r: &Rig) {
+        let ev = PlayerEvent::Paused { play_request_id: 1, track_id: uri(TRACK), position_ms: 0 };
+        let mut cur = Some(TRACK.to_string());
+        advance_connect_track_generation(&ev, &mut cur, &r.track_gen, &r.skip_mark);
+    }
+
+    fn pcm_packet(r: &mut Rig) {
+        let mut conv = Converter::new(None);
+        let samples = vec![0.0f64; 2205 * NUM_CHANNELS as usize];
+        r.sink.write(AudioPacket::Samples(samples), &mut conv).unwrap();
+    }
+
+    /// PCM sink, session start credit granted, `packets` packets of 2205 frames written back to
+    /// back: with 20 packets the sink is 1 s ahead of wall time.
+    fn pcm_ahead(packets: usize) -> Rig {
+        let mut r = rig(256, 0, false);
+        r.burst.arm();
+        r.sink.start().unwrap();
+        for _ in 0..packets {
+            pcm_packet(&mut r);
+        }
+        r
+    }
+
+    /// `age` ago, the receipt of a `/control/play`.
+    fn stamp_ago(age: Duration) -> Instant {
+        Instant::now().checked_sub(age).expect("monotonic clock far enough from its origin")
+    }
+
+    /// A pause, then (when `play_age` is set) the receipt of /control/play that old, then the
+    /// stop()/start() of the resume, `gap` of nothing (the first write comes late) and the first
+    /// write. Returns the rig and its resume line.
+    fn resumed_gap(packets: usize, play_age: Option<Duration>, gap: Duration) -> (Rig, String) {
+        let mut r = pcm_ahead(packets);
+        pause(&r);
+        r.sink.stop().unwrap();
+        if let Some(age) = play_age {
+            r.skip_mark.note_play_receipt(stamp_ago(age));
+        }
+        r.sink.start().unwrap();
+        if !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().expect("a resume line was written");
+        (r, line)
+    }
+
+    fn resumed(packets: usize, play_age: Option<Duration>) -> (Rig, String) {
+        resumed_gap(packets, play_age, Duration::ZERO)
+    }
+
+    /// The `lag=` field of a resume line: "none", "<ms>ms" or "0ms capped=<ms>ms".
+    fn lag_field(line: &str) -> String {
+        line.rsplit(" lag=").next().expect("a lag field").to_string()
+    }
+
+    /// The charged lag of the line in ms (0 for none and capped).
+    fn lag_ms(line: &str) -> u64 {
+        let f = lag_field(line);
+        if f == "none" || f.contains("capped") {
+            return 0;
+        }
+        f.trim_end_matches("ms").parse().unwrap_or_else(|_| panic!("lag field of {line}"))
+    }
+
+    #[test]
+    fn lag_table() {
+        assert_eq!(resume_lag(None), ResumeLag::NoStamp, "an app resume has no stamp");
+        assert_eq!(resume_lag(Some(Duration::ZERO)), ResumeLag::Charged(0));
+        let f = resume_lag(Some(Duration::from_millis(316))).frames();
+        assert!(f.abs_diff(ms(316)) <= 1, "316 ms read {f} frames");
+        assert_eq!(resume_lag(Some(RESUME_LAG_MAX)), ResumeLag::Charged(ms(1000)), "the bound itself still counts");
+        assert_eq!(
+            resume_lag(Some(RESUME_LAG_MAX + Duration::from_millis(1))),
+            ResumeLag::Capped(1001),
+            "a stale stamp grants nothing and is named"
+        );
+        assert_eq!(resume_lag(Some(Duration::from_secs(60))), ResumeLag::Capped(60_000));
+        assert_eq!(ResumeLag::Capped(60_000).frames(), 0);
+        assert_eq!(ResumeLag::NoStamp.frames(), 0);
+    }
+
+    #[test]
+    fn topup_lag_zero_is_the_old_topup() {
+        let grid = [0u64, 1, 4_410, 13_230, 44_100, CAP - 1, CAP, CAP + 1, 2 * CAP];
+        for &b in &grid {
+            for &d in &grid {
+                for &f in &grid {
+                    assert_eq!(resume_topup_lag(b, d, 0, f), resume_topup(b, d, f), "b={b} d={d} f={f}");
+                }
+            }
+        }
+    }
+
+    /// Run 2 pause 9: lead_at_stop 2232 ms, drain 290 ms, lag 316 ms. The top-up grows by the lag.
+    #[test]
+    fn topup_lag_316ms_grows_the_credit_by_the_lag() {
+        let b_stop = CAP;
+        let (held0, top0) = resume_topup_lag(b_stop, RESUME_DRAIN_EST_FRAMES, 0, 0);
+        let lag = ms(316);
+        let (held, top) = resume_topup_lag(b_stop, RESUME_DRAIN_EST_FRAMES, lag, 0);
+        assert_eq!(held, held0 - lag);
+        assert_eq!(top, top0 + lag, "the credit grows by 316 ms of frames");
+        assert_eq!(held + top, CAP, "held + credit stays at the cap");
+    }
+
+    #[test]
+    fn topup_lag_never_exceeds_the_cap() {
+        let grid = [0u64, 1, 4_410, 13_230, 44_100, CAP - 1, CAP, CAP + 1, 2 * CAP];
+        for &b in &grid {
+            for &d in &grid {
+                for &l in &grid {
+                    for &f in &grid {
+                        let (held, topup) = resume_topup_lag(b, d, l, f);
+                        assert_eq!(held, b.saturating_sub(d).saturating_sub(l), "b={b} d={d} l={l} f={f}");
+                        assert!(topup <= CAP, "topup {topup} above the cap: b={b} d={d} l={l} f={f}");
+                        if topup > 0 {
+                            assert_eq!(held + topup + f, CAP, "b={b} d={d} l={l} f={f}");
+                        }
+                    }
+                }
+            }
+        }
+        // a lag larger than the lead leaves held at 0 and the credit at the cap
+        assert_eq!(resume_topup_lag(ms(500), RESUME_DRAIN_EST_FRAMES, ms(900), 0), (0, CAP));
+    }
+
+    #[test]
+    fn resume_line_carries_the_lag_last() {
+        let l = resume_line(Some(80_000), "topup", Some(CAP), Some(CAP), ResumeLag::Charged(14_000));
+        assert_eq!(
+            l,
+            "[spoton/unified] resume: credit=80000 frames (1814ms) reason=topup lead=2232ms lead_at_stop=2232ms drain_est=290ms lag=317ms"
+        );
+        let none = resume_line(Some(80_000), "topup", Some(CAP), Some(CAP), ResumeLag::NoStamp);
+        assert!(none.ends_with(" drain_est=290ms lag=none"), "got {none}");
+        let capped = resume_line(Some(80_000), "topup", Some(CAP), Some(CAP), ResumeLag::Capped(1234));
+        assert!(capped.ends_with(" drain_est=290ms lag=0ms capped=1234ms"), "got {capped}");
+        for l in [&l, &none, &capped] {
+            assert!(!l.contains('\u{2014}') && !l.contains('\u{2013}'));
+        }
+    }
+
+    /// Lag none (an app resume, no stamp): the line and the credit are the old ones.
+    #[test]
+    fn no_stamp_no_lag() {
+        let (r, line) = resumed(20, None);
+        assert!(line.contains(" reason=topup "), "got {line}");
+        assert_eq!(lag_field(&line), "none", "got {line}");
+        let b_stop = r.sink.lead_at_stop.expect("lead at stop");
+        let (held, topup) = resume_topup(b_stop, RESUME_DRAIN_EST_FRAMES, 0);
+        assert_eq!(r.sink.lead_carry_frames, held);
+        assert_eq!(r.sink.credit_frames, topup);
+    }
+
+    /// The 316 ms case through the sink: held loses the lag, the credit gains it. The credit is
+    /// compared with the plain top-up (a lag ignored in the credit fails here).
+    #[test]
+    fn stamp_of_316ms_is_charged_against_held() {
+        let (r, line) = resumed(20, Some(Duration::from_millis(316)));
+        assert!(line.contains(" reason=topup "), "got {line}");
+        let b_stop = r.sink.lead_at_stop.expect("lead at stop");
+        let no_lag_held = b_stop - RESUME_DRAIN_EST_FRAMES;
+        let charged = no_lag_held - r.sink.lead_carry_frames;
+        assert!(
+            (ms(316)..=ms(450)).contains(&charged),
+            "held lost {charged} frames, expected 316..450 ms of frames"
+        );
+        assert!((315..=450).contains(&lag_ms(&line)), "the line names {}: {line}", lag_field(&line));
+        let (_, plain_topup) = resume_topup(b_stop, RESUME_DRAIN_EST_FRAMES, 0);
+        assert_eq!(r.sink.credit_frames, plain_topup + charged, "the credit grew by what held lost");
+        assert!(r.sink.credit_frames >= plain_topup + ms(316), "the credit grew by at least 316 ms");
+        assert_eq!(r.sink.credit_frames, CAP - r.sink.lead_carry_frames, "the credit fills to the cap");
+    }
+
+    /// WR-01: the time between start() and the first write is not lag, the pacing clock repays it.
+    /// A 300 ms stamp and a 400 ms gap charge 300 ms (the first version charged 700).
+    #[test]
+    fn a_gap_between_start_and_the_first_write_is_not_lag() {
+        let (r, line) = resumed_gap(20, Some(Duration::from_millis(300)), Duration::from_millis(400));
+        assert!(line.contains(" reason=topup "), "got {line}");
+        let l = lag_ms(&line);
+        assert!((299..=380).contains(&l), "the line names {l} ms for a 300 ms stamp and a 400 ms gap: {line}");
+        let b_stop = r.sink.lead_at_stop.expect("lead at stop");
+        let (_, plain) = resume_topup(b_stop, RESUME_DRAIN_EST_FRAMES, 0);
+        let extra = r.sink.credit_frames - plain;
+        assert!(extra < ms(380), "the credit grew by {extra} frames, the gap was charged too");
+        assert!(extra >= ms(299), "the credit grew by {extra} frames, less than the stamp");
+    }
+
+    /// A stamp above the bound grants nothing: credit as without a stamp, the line names it.
+    #[test]
+    fn stamp_above_the_bound_grants_nothing() {
+        let (r, line) = resumed(20, Some(Duration::from_millis(1500)));
+        let f = lag_field(&line);
+        assert!(f.starts_with("0ms capped=15"), "the dropped stamp is named: {line}");
+        let b_stop = r.sink.lead_at_stop.expect("lead at stop");
+        let (held, topup) = resume_topup(b_stop, RESUME_DRAIN_EST_FRAMES, 0);
+        assert_eq!(r.sink.lead_carry_frames, held);
+        assert_eq!(r.sink.credit_frames, topup);
+    }
+
+    /// A Paused event clears the stamp: a /control/play that no resume answered (the player was
+    /// already playing) cannot leak into the next pause.
+    #[test]
+    fn a_paused_event_clears_the_stamp() {
+        let mut r = pcm_ahead(20);
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        pause(&r);
+        assert!(r.skip_mark.take_play_stamp().is_none(), "the Paused event dropped the stamp");
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().expect("a resume line");
+        assert_eq!(lag_field(&line), "none", "got {line}");
+    }
+
+    /// IN-01: the flag is set last, so a stamp is never found next to a flag that is newer.
+    #[test]
+    fn note_pause_clears_the_stamp_before_it_sets_the_flag() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let i = production.find("fn note_pause(&self) {").expect("note_pause");
+        let body = &production[i..];
+        let body = &body[..body.find("\n    }\n").expect("end of note_pause")];
+        let clear = body.find("self.clear_play_stamp();").expect("clears the stamp");
+        let flag = body.find("self.pause.store(true").expect("sets the flag");
+        assert!(clear < flag, "the stamp goes first");
+    }
+
+    /// The end of a pause for good (Stopped) drops the stamp too.
+    #[test]
+    fn the_end_of_a_pause_clears_the_stamp() {
+        let r = pcm_ahead(1);
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        r.skip_mark.clear_pause();
+        assert!(r.skip_mark.take_play_stamp().is_none());
+    }
+
+    /// The stamp is taken by start(): the next resume without a /control/play has no lag.
+    #[test]
+    fn the_stamp_is_used_once() {
+        let mut r = pcm_ahead(20);
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        assert!(lag_ms(&r.sink.last_resume_line.clone().unwrap()) >= 299);
+        assert!(r.skip_mark.take_play_stamp().is_none(), "start() took the stamp");
+        for _ in 0..4 {
+            pcm_packet(&mut r);
+        }
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        assert_eq!(lag_field(&r.sink.last_resume_line.clone().unwrap()), "none", "second resume: no stamp, no lag");
+    }
+
+    /// A resume without a pause flag grants nothing and takes the stamp away: it cannot reach
+    /// a later resume.
+    #[test]
+    fn stamp_without_pause_flag_is_taken_and_charges_nothing() {
+        let mut r = pcm_ahead(20);
+        r.sink.stop().unwrap();
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        r.sink.start().unwrap();
+        assert_eq!(r.sink.resume_lag, ResumeLag::NoStamp, "no pause flag, the stamp is not used");
+        assert!(r.skip_mark.take_play_stamp().is_none(), "start() took the stamp all the same");
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().expect("a resume line");
+        assert!(line.contains("reason=no_pause"), "got {line}");
+        assert_eq!(lag_field(&line), "none", "got {line}");
+        assert_eq!(r.sink.credit_frames, 0);
+    }
+
+    /// A landing while paused (a skip, a new session) leaves the lead of the stop() with other
+    /// audio: no model, no top-up, the stamp charges nothing.
+    #[test]
+    fn stamp_with_a_landing_while_paused_charges_nothing() {
+        let mut r = pcm_ahead(20);
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.skip_mark.invalidate_lead();
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        r.sink.start().unwrap();
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().expect("a resume line");
+        assert!(line.contains("reason=no_model"), "got {line}");
+        assert_eq!(lag_field(&line), "none", "got {line}");
+        assert_eq!(r.sink.credit_frames, 0);
+    }
+
+    /// A relay arm at the first write wins over the top-up; the stamp is not charged.
+    #[test]
+    fn stamp_with_a_relay_arm_charges_nothing() {
+        let mut r = pcm_ahead(20);
+        pause(&r);
+        r.sink.stop().unwrap();
+        r.skip_mark.note_play_receipt(stamp_ago(Duration::from_millis(300)));
+        r.sink.start().unwrap();
+        r.burst.arm(); // LMS re-opened /stream for the resume
+        pcm_packet(&mut r);
+        let line = r.sink.last_resume_line.clone().expect("a resume line");
+        assert!(line.contains("reason=arm"), "got {line}");
+        assert_eq!(lag_field(&line), "none", "got {line}");
+    }
+
+    /// The cap bounds the credit: a lead at stop above the drain but below drain + lag leaves held
+    /// at 0 and the credit at the cap, never above it. Without the lag held would be above 0.
+    #[test]
+    fn cap_bounds_the_credit_with_a_large_lag() {
+        let (r, line) = resumed(10, Some(Duration::from_millis(900)));
+        assert!(line.contains(" reason=topup "), "got {line}");
+        let b_stop = r.sink.lead_at_stop.expect("lead at stop");
+        assert!(b_stop > RESUME_DRAIN_EST_FRAMES, "without the lag held would be {}", b_stop.saturating_sub(RESUME_DRAIN_EST_FRAMES));
+        assert!(b_stop < RESUME_DRAIN_EST_FRAMES + ms(900), "the lag is larger than what is left of the lead");
+        assert_eq!(r.sink.lead_carry_frames, 0, "held is floored at 0");
+        assert_eq!(r.sink.credit_frames, CAP, "the credit is the cap, not above it");
+    }
+
+    /// Wiring guard: the control handler stamps the receipt of /control/play inside the play arm,
+    /// before it dispatches, with the instant taken before the dispatch call.
+    #[test]
+    fn the_control_handler_stamps_the_play_receipt() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        assert_eq!(production.matches("skip_mark.note_play_receipt(").count(), 1, "one stamp site in the control handler");
+        let i = production.find("\"play\" => {\n").expect("play arm");
+        let arm = &production[i..];
+        let arm = &arm[..arm.find("\"next\" =>").expect("next arm")];
+        let stamp = arm.find("skip_mark.note_play_receipt(play_received)").expect("the play arm stamps the receipt instant");
+        let send = arm.find("spirc.play()").expect("the play arm dispatches");
+        assert!(stamp < send, "stamp before the dispatch");
+        let recv = production.find("let play_received = Instant::now();").expect("receipt instant");
+        assert!(recv < production.find("dispatch_with_skip_mark(\n").expect("dispatch call"), "taken before the dispatch");
     }
 }

@@ -439,6 +439,13 @@ my @SRV_CATS = (
     # The seek/resume writers keep their own, unchanged adjust category above.
     { name => 'server.log: Connect startOffset write (mid-song connect / change reset; Connect.pm:685, :2106)',
       pat  => qr/(?:Stream mode mid-song connect|Stream mode change reset): startOffset=/, count => 1 },
+    # 101.1-01 (D-15, GH #252): the metadata line of Connect.pm (`Track metadata updated: <title> - <artist> track=<id>
+    #     duration=<s>`) names the id and the length the metadata fetch returned, so a relinked title (another loaded id, another
+    #     length) shows in server.log next to the change reset. The old form without `track=` and `duration=` is not matched
+    #     (no new information, and it stays an uncategorised remainder line). Absence reads "nicht gefunden im Fenster". The
+    #     title carries none of the literals the pattern matches.
+    { name => 'server.log: Connect track metadata with duration (Connect.pm; D-15)',
+      pat  => qr/Track metadata updated: .* track=\S+ duration=/, count => 1 },
     # 84-21 (F-20-LATCH live gate): the drift limit line (Control.pm _reconcile
     # Schritt 5) and the T1 line (Control.pm _t1Fire) had no category; a live
     # "drift_lines_in_window=0" would have read an uncategorised string (only
@@ -892,6 +899,9 @@ my @SRV_CATS = (
       pat  => qr/getNextTrack: soloist browse -> Control->requestTrack\(/,             count => 1 },
 );
 
+# 101.1-07 (A4-IN-01): a pre-release helper (`v4.2.0-beta.1`) writes the same line; the suffix is part of the version
+my $HELPER_VER_PAT = qr/\[spoton\] helper v[0-9]+\.[0-9]+\.[0-9]+\S* unified/;
+
 my @DMN_CATS = (
     { name => 'Daemon-Log: client-attach / client-close / flush-disconnect',
       pat  => qr/client-attach: new \/stream client fd=|client-close:|flush-disconnect:|client-request: |client-dup: /, count => 0 },
@@ -1042,8 +1052,10 @@ my @DMN_CATS = (
     # a `marking .. as unavailable` line that is NOT followed by `finished filling up next_tracks` and a new `Loading <`
     # line is a skip that did not happen. Before this entry the lines were only counted, never printed (rule 4). The title
     # carries none of the literals the pattern matches (an empty block prints the title too).
+    # 101.1-05 (D-07a): the fork's `Same file after relink: requested <spotify:track:X> resolves to the loaded <spotify:track:Y>` line (INFO, librespot_playback::player)
+    #     is the answer of a load that did NOT reload the file; it belongs next to the `] Loading <` line it replaces.
     { name => 'Daemon-Log: phase-89 Connect skip chain (context setup after a handover, title load and give-up, unavailable mark, event dispatch failure, reported play status; librespot_connect, librespot_playback)',
-      pat  => qr/couldn't load context info because|found initial track <|Requesting \S+\/context-resolve\/v1\/|handling next context |updated context \w+ to <|finishing state setup|active track is <|set track to: |finished filling up next_tracks|\] Loading <|Starting passthrough track|Skipping to next track, unable to|marking \S+ as unavailable|could not dispatch player event|Not playing next track because|updated connect play status/, count => 1 },
+      pat  => qr/couldn't load context info because|found initial track <|Requesting \S+\/context-resolve\/v1\/|handling next context |updated context \w+ to <|finishing state setup|active track is <|set track to: |finished filling up next_tracks|\] Loading <|Same file after relink: requested <|Starting passthrough track|Skipping to next track, unable to|marking \S+ as unavailable|could not dispatch player event|Not playing next track because|updated connect play status/, count => 1 },
     # debug 89-connect-refused-no-skip (2026-11-19): every device push the helper receives names the device Spotify holds
     # as the playing one (`cluster update: <reason> from <sender ids>, active device: <id>`, fork connect/src/spirc.rs
     # handle_cluster_update) and a new play session shows as `session update: <..>`. These lines, read in a BYSTANDER
@@ -1194,6 +1206,30 @@ my @DMN_CATS = (
     #     a denied refund does not read as "no refund report came"; at INFO they are absent by design.
     { name => 'Daemon-Log: 101 skip credit of a skip-driven relay start and its refund, granted or denied (helper; D-13)',
       pat  => qr/\[spoton\/unified\] skip-driven relay start: burst credit |\[spoton\/unified\] skip refund: \d+ frames |\[spoton\/unified\] skip refund dropped: |\[spoton\/unified\] skip-driven relay start: no burst credit/, count => 1 },
+    # 101.1-01 (D-13): the helper's report of the burst credit after a PAUSE (the resume side of the skip credit above):
+    #     the helper writes `resume: credit=<frames> frames (<ms>ms) reason=topup|arm_after_topup lead=<ms>ms lead_at_stop=<ms>ms drain_est=<ms>ms lag=<lag>`
+    #     for a granted credit (arm_after_topup appends ` kept=<ms>ms` after it) and `resume: credit=none reason=<no_pause|no_model|held|arm|cap> lead=<ms>ms|unknown lead_at_stop=.. drain_est=..ms lag=<lag>`
+    #     for none (librespot-spoton unified.rs, write_resume_line; there is no `credit=granted` form). <lag> (101.1-08) is
+    #     `<ms>ms` (the lag of an LMS-side resume the top-up charged), `none` (no /control/play stamp) or `0ms capped=<ms>ms` (a stamp
+    #     older than the bound, charged nothing). Granted and none
+    #     are one category on purpose: a pause that got no credit must read as `credit=none`, not as an empty section. Absence
+    #     reads "nicht gefunden im Fenster", never "no credit was needed". The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 101.1 resume credit after a pause (helper; D-13)',
+      pat  => qr/\[spoton\/unified\] resume: credit=/, count => 1 },
+    # 101.1-01 (D-14, GH #252): the helper's three lines about a relinked title. `[spoton/unified] relink: requested=<id> loaded=<id> ..`
+    #     (the Spirc track id and the loaded URI differ: one line naming both), `[spoton/unified] playing forwarded as change: ..`
+    #     (a Playing forwarded as change because its id differs from the cursor: cursor, id, loaded URI, recovery window) and
+    #     `[spoton/unified] reload after recovery: ..` (why it reloads, the last position of the old serial next to the new start).
+    #     Absence reads "nicht gefunden im Fenster". The title carries none of the literals the pattern matches (it says
+    #     "Playing forwarded as change," with a capital P and a comma).
+    { name => 'Daemon-Log: 101.1 relinked title ids, Playing forwarded as change, reload after recovery (helper; D-14)',
+      pat  => qr/\[spoton\/unified\] relink: requested=|\[spoton\/unified\] playing forwarded as change: |\[spoton\/unified\] reload after recovery: /, count => 1 },
+    # 101.1-01 (D-16): the helper's version line at start (`[spoton] helper v<major>.<minor>.<patch>[-pre] unified`), so a run names the
+    #     helper build it ran with from its own log. Absence reads "nicht gefunden im Fenster": the helper writes the line ONCE at its
+    #     start, usually long before the window, so 101.1-07 (A4-WR-01) adds the section of emit_helper_version() that prints the last
+    #     such line at or before the window end from the whole-file pass. The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 101.1 helper version at start (helper; D-16)',
+      pat  => $HELPER_VER_PAT, count => 1 },
     # 95-04 (D-95-03, CONN-03, GH #236): the helper's old-serial drop after a skip-driven relay start, four INFO lines
     # (`[spoton/unified]`, message text only): `/control/next|prev: skip mark armed gen=.. s0=.. ttl_ms=3000` (a next/prev that
     # reached a live Spirc left the mark), `/stream: skip filter armed relay_gen=.. gen=.. s0=.. at=start|loop` (the relay now drops
@@ -1735,6 +1771,7 @@ sub scan_log {
     # 96.2-02: `[fakepulse] dup: window_ms=.. source=..` (stream repeat window) is the third untimed startup line.
     my @pending;
     $agg{untimed} = [];
+    $agg{helper_ver} = [];
 
     while (defined(my $line = <$fh>)) {
         $agg{bytes} += length $line;
@@ -1763,6 +1800,8 @@ sub scan_log {
         }
 
         $agg{timestamped}++;
+        push @{ $agg{helper_ver} }, { lineno => $agg{lines}, raw => $line, stamp => $r->{stamp}, day => $r->{day}, epoch => $r->{epoch} }
+            if $a{source} eq 'daemon' && $line =~ $HELPER_VER_PAT;
         $agg{lenient_ts}++ if $r->{ts_lenient};
         $agg{first} = $r->{stamp} unless defined $agg{first};
         $agg{last}  = $r->{stamp};
@@ -1813,6 +1852,28 @@ sub scan_log {
 # after it is listed too, flagged. The gate gap_eval.py `shim` reads this section: the governing start is the LAST
 # vsink line, and its early-end line (if any) lies between the previous timed line and that vsink line.
 # ---------------------------------------------------------------------------
+# 101.1-07 (A4-WR-01, D-16): the helper writes its version line ONCE at its start, so a run that began minutes or hours later has none inside the
+# window and the category above reads "nicht gefunden". This section prints the last version line of the daemon log at or before the window end
+# (whole-file pass, like the shim startup lines), so the build of the run is named from its own log; "nicht gefunden vor dem Fensterende" when
+# the log holds none (an older helper). Several helper starts: only the last one that began before the window end.
+sub emit_helper_version {
+    my (%a) = @_;
+    my $out = $a{out};
+    push @$out, '--- Daemon-Log: helper version line last at or before the window end (D-16, whole-file pass; the window itself is not used) ---';
+    my $last;
+    for my $v (@{ $a{agg}{helper_ver} || [] }) {
+        my $cmp = ($a{date_short} && $v->{day} ne '?') ? (daykey($v->{day}) cmp daykey($a{date_short})) : 0;
+        next unless $cmp < 0 || ($cmp == 0 && $v->{epoch} <= $a{win_end});
+        # the latest by day and time wins (a later line of the file on a tie): the file order is not chronological after a restart
+        $last = $v if !$last || (daykey($v->{day}) cmp daykey($last->{day})) > 0
+                    || (daykey($v->{day}) eq daykey($last->{day}) && $v->{epoch} >= $last->{epoch});
+    }
+    if ($last) { push @$out, sprintf('L%d %s [ABGELEITET: Zeile mit Zeitstempel @%s]', $last->{lineno}, $last->{raw}, $last->{stamp}); }
+    else       { push @$out, 'nicht gefunden vor dem Fensterende'; }
+    push @$out, '';
+    return $last ? 1 : 0;
+}
+
 sub emit_shim_startup {
     my (%a) = @_;
     my $out = $a{out};
@@ -3408,6 +3469,7 @@ sub main {
                         t1 => $t1s, win_start => $win_start, win_end => $win_end,
                         mac_note => 0, mark_day => $mark_day);
         emit_shim_startup(out => \@out, agg => $dmn_agg, win_end => $win_end, date_short => $date_short);
+        emit_helper_version(out => \@out, agg => $dmn_agg, win_end => $win_end, date_short => $date_short);
         $uf_count = emit_underflow(\@out, $dmn_win, $o{full}, $mark_day);
         $ws_count = emit_write_summary(out => \@out, recs => $dmn_win, t0 => $t0s,
                                       t1 => $t1s, full => $o{full}, mark_day => $mark_day);

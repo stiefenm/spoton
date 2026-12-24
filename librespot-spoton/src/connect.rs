@@ -515,6 +515,37 @@ impl LMS {
         self.handle_player_event(event, current_track).await;
     }
 
+    /// 101.1-07 (A1-WR-07): a `Playing` of another queue entry that resolved to the file already
+    /// loaded (the canonical id equals the cursor, so `handle_player_event` would see a no-op). LMS
+    /// must hear a change of title: its clock restarts at 0 and the new entry's metadata is fetched.
+    /// The ids of a `change` are the same file twice. Like the different-id branch of a Playing:
+    /// the pause that is still pending resumes, a pending session-start position sync is honoured.
+    pub async fn handle_same_file_restart(&self, event: &PlayerEvent, current_track: &mut Option<String>) {
+        let PlayerEvent::Playing { track_id, position_ms, .. } = event else {
+            return self.handle_player_event(event, current_track).await;
+        };
+        if !self.is_configured() {
+            return;
+        }
+        let id = track_id.to_id();
+        log::debug!("[spoton] Playing: same-file restart track_id={id}, position_ms={position_ms}");
+        self.cancel_paused_start();
+        self.set_anchor(*position_ms, true);
+        let resumed = self.was_paused.swap(false, Ordering::AcqRel);
+        *current_track = Some(id.clone());
+        self.notify("change", &id, &id, "").await;
+        if resumed {
+            let secs = f64::from(*position_ms) / 1000.0;
+            self.notify("resume", &id, &format!("{secs:.3}"), "").await;
+        }
+        if self.needs_position_sync.swap(false, Ordering::AcqRel) {
+            let secs = f64::from(*position_ms) / 1000.0;
+            if secs > 1.0 {
+                self.notify("seek", &format!("{secs:.3}"), "", "").await;
+            }
+        }
+    }
+
     /// Session end (the body of the SessionDisconnected arm): `stop inactive
     /// <counter> [<marker>]` and the cursor reset, only when a cursor exists.
     /// Answers true exactly when it sent the notify, so a caller can log a
@@ -861,6 +892,28 @@ mod event_translation_tests {
         let (fake, addr) = FakeLms::start().await;
         let lms = LMS::new(Some(addr), Some("aa:bb:cc:dd:ee:ff".into()), None, None);
         (fake, lms, Some(TRACK_A.to_owned()))
+    }
+
+    /// 101.1-07 (A1-WR-07): the restart of the title through an adjacent entry of the same file: `change <id> <id>`,
+    /// the cursor stays, a pending pause resumes right after it, a position sync of a session start is honoured once.
+    #[tokio::test]
+    async fn same_file_restart_sends_change_with_the_same_id_and_resumes_a_pending_pause() {
+        let (fake, lms, mut cur) = session_on_a().await;
+        lms.handle_player_event(&paused(TRACK_A, 84_858), &mut cur).await;
+        lms.handle_same_file_restart(&playing(TRACK_A, 0), &mut cur).await;
+        assert_eq!(
+            fake.drain(&lms).await,
+            vec!["stop".to_owned(), format!("change {TRACK_A} {TRACK_A}"), format!("resume {TRACK_A} 0.000")]
+        );
+        assert_eq!(cur.as_deref(), Some(TRACK_A));
+    }
+
+    /// A restart without a pause sends the change alone.
+    #[tokio::test]
+    async fn same_file_restart_without_a_pause_sends_the_change_alone() {
+        let (fake, lms, mut cur) = session_on_a().await;
+        lms.handle_same_file_restart(&playing(TRACK_A, 0), &mut cur).await;
+        assert_eq!(fake.drain(&lms).await, vec![format!("change {TRACK_A} {TRACK_A}")]);
     }
 
     /// GH #201 core (different track): pause, then a tap in the app. Spirc
