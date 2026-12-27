@@ -81,11 +81,12 @@ sub import {
 sub logger { return bless {}, 'Slim::Utils::Log' }
 our @INFO;
 sub info  { shift; push @INFO, join('', @_); }   # 92-06: info lines recorded (read only while $main::INFO_ON)
-sub warn  { }
+our (@WARN, @DEBUG);
+sub warn  { shift; push @WARN, join('', @_); }   # 98-08: warn lines recorded (cells reset the array)
 sub error { }
-sub debug { }
+sub debug { shift; push @DEBUG, join('', @_); }  # 98-08: debug lines recorded (read only while $main::DEBUG_ON)
 sub is_info  { 1 }
-sub is_debug { 0 }
+sub is_debug { $main::DEBUG_ON ? 1 : 0 }
 sub is_warn  { 1 }
 sub AUTOLOAD { }
 sub can { 1 }
@@ -288,7 +289,7 @@ BEGIN {
     # 92-06: INFOLOG is off unless a cell sets $main::INFO_ON (a non-constant body, so it is not
     # inlined at compile time); only the cells that assert an info line switch it on
     *main::INFOLOG     = sub () { $main::INFO_ON };
-    *main::DEBUGLOG    = sub () { 0 };
+    *main::DEBUGLOG    = sub () { $main::DEBUG_ON };   # 98-08: off unless a cell sets $main::DEBUG_ON
     *main::PERFMON     = sub () { 0 };
     *main::ISWINDOWS   = sub () { 0 };
     *main::ISMAC       = sub () { 0 };
@@ -1707,7 +1708,7 @@ sub gh250_lit_hits {
 }
 # the predicate through can(): at RED the sub is absent and the cells fail on their assertion (-1), not on a die
 sub gh250_own { my $f = Plugins::SpotOn::Connect->can('_isOwnLiveConnectEntry'); return $f ? $f->($C) : -1; }
-sub gh250_info_has { my ($lit) = @_; return scalar grep { index($_, $lit) >= 0 } @Slim::Utils::Log::INFO; }
+sub gh250_info_has { my ($lit) = @_; return scalar grep { index($_, $lit) >= 0 } @Slim::Utils::Log::INFO, @Slim::Utils::Log::WARN; }   # 98-08: INFO or WARN (the spurious resume line is WARN)
 # LMS's playmode as Slim::Player::Source reports it (the D-16 block reads it)
 sub gh250_playmode { my ($c) = @_; return $c->isStopped ? 'stop' : $c->isPaused ? 'pause' : 'play'; }
 # the #250 state: app pause (source-marked pause 1 applied, its echo delivered), then the re-fetch
@@ -1742,7 +1743,7 @@ sub gh250_paused_refetched {
     gh250_paused_refetched();
     Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
     gh219_reset_wire();
-    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Log::INFO = (); @Slim::Utils::Log::WARN = ();
     ev('resume', 'TRK250', '12.000');
     my @c = cmds();
     is(gh250_info_has('Dropping spurious resume'), 0, 'GH250-2: the resume on the own entry without metadata is not dropped');
@@ -1754,7 +1755,7 @@ sub gh250_paused_refetched {
     Plugins::SpotOn::Connect::_onPause(pause_req('stop', undef));
     $LMS->stop;
     gh219_reset_wire();
-    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Log::INFO = (); @Slim::Utils::Log::WARN = ();
     ev('resume', 'TRK250', '12.000');
     @c = cmds();
     is(gh250_info_has('Dropping spurious resume'), 0, 'GH250-2: LMS stopped on the own entry: the resume is not dropped either');
@@ -1769,7 +1770,7 @@ sub gh250_paused_refetched {
     $Slim::Utils::Cache::STORE{ 'spoton_meta_' . md5_hex($old) } = { spotifyUri => 'spotify:track:OLD' };
     $LMS->{song} = MockSong->new(url => $old, info => undef);
     gh219_reset_wire();
-    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Log::INFO = (); @Slim::Utils::Log::WARN = ();
     ev('resume', 'TRK203', '3.0');
     is_deeply([ cmds() ], [], 'GH250-3: a genuine history entry (other URL, cached spotifyUri) is still dropped, nothing sent');
     is(gh250_info_has('Dropping spurious resume for dead history URL'), 1, 'GH250-3: ... with the dead-history line');
@@ -1783,7 +1784,7 @@ sub gh250_paused_refetched {
     $CONNECT->releaseConnectClaim($C, 'test');
     is(gh250_own(), 0, 'GH250-4: own URL with the claim released: not the own live entry');
     gh219_reset_wire();
-    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Log::INFO = (); @Slim::Utils::Log::WARN = ();
     ev('resume', 'TRK250', '12.000');
     is(gh250_info_has('Dropping spurious resume for dead history URL'), 1, 'GH250-4: ... the resume is dropped as before');
 }
@@ -5082,6 +5083,213 @@ unless ($ENV{SPOTON_T56_M9_CHILD}) {
         '96.4 D-01 M9: with the stale gate neutralized G1a fails (the gate is load-bearing)');
     unlike($tap, qr/^not ok \d+ - 96\.4 D-01 G1b/m,
         '96.4 D-01 M9: ... while G1b still passes (the mutant only removes the stale forward)');
+}
+
+# ============================================================
+# 98-04 (HARD-02): Connect::_connectItem anchors the spotify: form AND the bare id with \z, so an
+# item string with a newline directly after the id yields no item.
+# ============================================================
+{
+    my $f  = Plugins::SpotOn::Connect->can('_connectItem');
+    my $id = 'e' x 22;
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+    ok($f, 'HARD-02 Connect: _connectItem is there');
+    my $row = sub { my @r = $f ? $f->($_[0]) : ('no-sub'); return \@r };
+    is_deeply($row->("spotify:track:$id"), [ 'track', $id, 1 ], 'HARD-02 Connect: a plain spotify:track: item is accepted');
+    is_deeply($row->($id), [ 'track', $id, 0 ], 'HARD-02 Connect: a plain bare id is accepted');
+    is_deeply($row->("spotify:track:$id\n"), [], 'HARD-02 Connect: a spotify:track: item with a newline directly after the id gives no item');
+    is_deeply($row->("spotify:episode:$id\n"), [], 'HARD-02 Connect: a spotify:episode: item with a trailing newline gives no item');
+    is_deeply($row->("$id\n"), [], 'HARD-02 Connect: a bare id with a trailing newline gives no item');
+    is_deeply($row->(''), [], 'HARD-02 Connect: the empty item gives no item');
+    is_deeply($row->(undef), [], 'HARD-02 Connect: an undef item gives no item');
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 Connect: no uninitialized-value warning') or diag(join('', @w));
+}
+
+# ============================================================
+# 98-08 (D-09, GH #237): the ignored-stop lines say how far into the start grace the stop came.
+# since_start_ms / grace_left_ms are appended at the END of the INFO line and of both [DIAG] stop forms
+# (grace_left_ms=0 outside the grace); the seam is connectStartTime (CONNECT_START_GRACE is 12 s).
+# ============================================================
+sub d09_stop {
+    my (%a) = @_;
+    fresh(playing => 1, strict => 0, song => MockSong->new(url => 'spoton://connect-9', info => 1));
+    $CONNECT->bindConnectClaim($C, 'test');
+    $C->pluginData(connectStartTime => $a{start});
+    local $main::INFO_ON = 1;
+    local $Slim::Utils::Prefs::FAKE{diagnosticMode} = 1;
+    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Log::WARN = ();
+    ev('stop');
+    return;
+}
+sub d09_line {
+    my ($lit, @lines) = @_;
+    return (grep { index($_, $lit) >= 0 } @lines)[0] // '';
+}
+{
+    d09_stop(start => Time::HiRes::time() - 1.2);
+    my $info = d09_line('Ignoring spurious stop during Connect session setup grace period', @Slim::Utils::Log::INFO);
+    my ($since, $left) = $info =~ /grace period since_start_ms=(\d+) grace_left_ms=(\d+)$/ ? ($1, $2) : (-1, -1);
+    ok($since >= 1200 && $since < 2500, "D-09 grace: the INFO line ends with since_start_ms of a stop 1.2 s into the grace ($since)")
+        or diag("INFO: $info");
+    is($left, 12000 - $since, 'D-09 grace: ... and grace_left_ms is the rest of the 12 s window');
+    my $diag = d09_line('stop: player=' . $C->id, @Slim::Utils::Log::WARN);
+    like($diag, qr/ gracePeriod=1 elapsed=-?\d+\.\d+ since_start_ms=\d+ grace_left_ms=[1-9]\d*$/,
+        'D-09 grace: the [DIAG] gracePeriod=1 line ends with both fields, grace_left_ms above 0');
+}
+{
+    d09_stop(start => 1);
+    my $diag = d09_line('stop: player=' . $C->id, @Slim::Utils::Log::WARN);
+    like($diag, qr/ gracePeriod=0 elapsed=-?\d+\.\d+ since_start_ms=\d+ grace_left_ms=0$/,
+        'D-09 grace: after the grace the [DIAG] gracePeriod=0 line ends with grace_left_ms=0');
+    is(d09_line('Ignoring spurious stop', @Slim::Utils::Log::INFO), '', 'D-09 grace: ... and no ignored-stop INFO line');
+}
+
+# ============================================================
+# 98-08 (D-10, Perl side): single-line diagnostics of the 2026-12-19 candidates. Cells are named `D-10 ...`.
+# ============================================================
+sub d10_lines { my ($lit, @lines) = @_; return grep { index($_, $lit) >= 0 } @lines; }
+
+# D-10 spurious resume: the dead-history drop is a WARN (the GH250-3 shape)
+{
+    local $main::INFO_ON = 1;
+    gh250_setup();
+    my $old = 'spoton://connect-77';
+    $Slim::Utils::Cache::STORE{ 'spoton_meta_' . md5_hex($old) } = { spotifyUri => 'spotify:track:OLD' };
+    $LMS->{song} = MockSong->new(url => $old, info => undef);
+    gh219_reset_wire();
+    @Slim::Utils::Log::INFO = ();
+    @Slim::Utils::Log::WARN = ();
+    ev('resume', 'TRK203', '3.0');
+    is(scalar(d10_lines('Dropping spurious resume for dead history URL', @Slim::Utils::Log::WARN)), 1,
+        'D-10 spurious resume: the dead-history drop is logged once as WARN');
+    is(scalar(d10_lines('Dropping spurious resume for dead history URL', @Slim::Utils::Log::INFO)), 0,
+        'D-10 spurious resume: ... and no longer as INFO');
+}
+
+# D-10 no claim: a daemon change / seek event dropped by the connect-guard logs ONE INFO per player and title
+{
+    local $main::INFO_ON = 1;
+    my $ida = 'a' x 22;
+    my $idb = 'b' x 22;
+    fresh(playing => 1, song => MockSong->new(url => 'spoton://track:BRW', info => undef));
+    @Slim::Utils::Log::INFO = ();
+    ev('change', $ida, '', '');
+    ev('change', $ida, '', '');
+    my $mac = $C->id;
+    my @h = d10_lines('daemon change event ignored without a claim', @Slim::Utils::Log::INFO);
+    is(scalar(@h), 1, 'D-10 no claim: two change events for the same player and title give one INFO line');
+    is($h[0] // '', "SpotOn Connect: daemon change event ignored without a claim (mac=$mac title=$ida)",
+        'D-10 no claim: ... naming the player and the title, nothing else');
+    ev('change', $idb, '', '');
+    is(scalar(d10_lines('daemon change event ignored without a claim', @Slim::Utils::Log::INFO)), 2,
+        'D-10 no claim: another title gives one more line');
+    @Slim::Utils::Log::INFO = ();
+    $C->pluginData(eventTrackUri => "spotify:track:$ida");
+    ev('seek', '30.5');
+    ev('seek', '31.5');
+    my @s = d10_lines('daemon seek event ignored without a claim', @Slim::Utils::Log::INFO);
+    is(scalar(@s), 1, 'D-10 no claim: two seek events for the same player and title give one INFO line');
+    is($s[0] // '', "SpotOn Connect: daemon seek event ignored without a claim (mac=$mac title=$ida)",
+        'D-10 no claim: ... the seek line names the player and the title');
+}
+
+# D-10 _onSeek: one DEBUG decision line per LMS seek
+{
+    local $main::DEBUG_ON = 1;
+    connect_player();
+    @Slim::Utils::Log::DEBUG = ();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(42));
+    my @d = d10_lines('_onSeek: ', @Slim::Utils::Log::DEBUG);
+    is(scalar(@d), 1, 'D-10 _onSeek: a claimed seek logs one decision line');
+    is($d[0] // '', '_onSeek: target_ms=42000 claimed=1 connectSessionPaused=0 pausedStreamGone=0 pausedSeek=0',
+        'D-10 _onSeek: ... with target, claim, session pause, stream gone and the paused-seek mark');
+    fresh(playing => 1, song => MockSong->new(url => 'spoton://connect-9', info => { live => 1 }));
+    @Slim::Utils::Log::DEBUG = ();
+    Plugins::SpotOn::Connect::_onSeek(seek_req(7));
+    is_deeply([ d10_lines('_onSeek: ', @Slim::Utils::Log::DEBUG) ], ['_onSeek: no claim - seek not forwarded target_ms=7000'],
+        'D-10 _onSeek: a seek without a claim logs the no-claim form');
+}
+
+# D-10 unpause of a changed title: the plain unpause of a paused title that differs from the one the app resumes
+{
+    my $ta = 'a' x 22;
+    my $tb = 'b' x 22;
+    my $run = sub {
+        my ($resume_id) = @_;
+        gh219_setup();
+        $C->pluginData(eventTrackUri => "spotify:track:$ta");
+        ev('stop');
+        gh219_apply_sent();
+        gh219_deliver();
+        gh219_reset_wire();
+        @Slim::Utils::Log::WARN = ();
+        ev('resume', $resume_id, '5.000');
+        return d10_lines('unpause resumes buffered data of a changed title', @Slim::Utils::Log::WARN);
+    };
+    my @w = $run->($tb);
+    my $mac = $C->id;
+    is(scalar(@w), 1, 'D-10 unpause: a resume of another title than the paused one logs one WARN');
+    is($w[0] // '', "SpotOn Connect: unpause resumes buffered data of a changed title (mac=$mac paused_title=$ta current_title=$tb)",
+        'D-10 unpause: ... with both title ids and the player');
+    is(scalar($run->($ta)), 0, 'D-10 unpause: a resume of the paused title logs nothing');
+}
+
+# D-10 _onPlaylistJump: an index the chain does not handle logs one DEBUG line
+{
+    local $main::DEBUG_ON = 1;
+    connect_player();
+    @Slim::Utils::Log::DEBUG = ();
+    Plugins::SpotOn::Connect::_onPlaylistJump(jump_req('+2'));
+    my $mac = $C->id;
+    is_deeply([ d10_lines('_onPlaylistJump: index', @Slim::Utils::Log::DEBUG) ], ["_onPlaylistJump: index +2 not handled (mac=$mac)"],
+        'D-10 playlist jump: index +2 logs the not-handled line');
+    for my $idx ('+1', '-1') {
+        connect_player();
+        @Slim::Utils::Log::DEBUG = ();
+        Plugins::SpotOn::Connect::_onPlaylistJump(jump_req($idx));
+        is(scalar(d10_lines('not handled', @Slim::Utils::Log::DEBUG)), 0, "D-10 playlist jump: index $idx logs no not-handled line");
+    }
+}
+
+# D-10 _onLmsPlay: the not-forwarded line carries the four state fields
+{
+    local $main::DEBUG_ON = 1;
+    gh219_setup();
+    ev('stop');
+    gh219_apply_sent();
+    gh219_deliver();
+    @Slim::Utils::Log::DEBUG = ();
+    my $mac = $C->id;
+    gh247_play(gh247_req('play'), 'none');
+    is_deeply([ d10_lines('not forwarded', @Slim::Utils::Log::DEBUG) ],
+        ["LMS play on paused Connect session - not forwarded: no_paused_seek ($mac) connectSessionPaused=1 connectPausedStart=0 connectPausedSeek=0 isStopped=0"],
+        'D-10 not forwarded: the line ends with connectSessionPaused, connectPausedStart, connectPausedSeek and isStopped');
+}
+
+# D-10 Stream mode seek: the line carries songTime and the status push result
+{
+    local $main::INFO_ON = 1;
+    local $Slim::Player::Source::SONGTIME = 29.5;
+    my $song = MockSong->new(url => 'spoton://connect-9', info => 1);
+    fresh(playing => 1, elapsed => 3, song => $song);
+    $CONNECT->bindConnectClaim($C, 'test');
+    @Slim::Utils::Log::INFO = ();
+    ev('seek', '30.5');
+    is_deeply([ d10_lines('Stream mode seek: adjusted startOffset', @Slim::Utils::Log::INFO) ],
+        ['Stream mode seek: adjusted startOffset to 27.5 songTime=29.500 status_push=ok'],
+        'D-10 stream seek: the line ends with songTime and status_push=ok');
+    {
+        no warnings 'redefine';
+        local *Slim::Control::Request::notifyFromArray = sub { die "push down\n" };
+        fresh(playing => 1, elapsed => 3, song => MockSong->new(url => 'spoton://connect-9', info => 1));
+        $CONNECT->bindConnectClaim($C, 'test');
+        @Slim::Utils::Log::INFO = ();
+        eval { ev('seek', '30.5'); 1 };   # RED: the push dies through the handler
+        like((d10_lines('Stream mode seek: adjusted startOffset', @Slim::Utils::Log::INFO))[0] // '', qr/ status_push=failed$/,
+            'D-10 stream seek: a status push that dies reads status_push=failed');
+    }
 }
 
 done_testing();

@@ -255,7 +255,8 @@ is($run_rc, 0, 'harness exits 0') or diag($out);
 like($out, qr/^All fake-libpulse HTTP mode tests passed$/m, 'harness reports all tests passed');
 # 97.1-10 (GH #245, D-11 rank 1): four more checks, SH-1..SH-4 (flush_age_ms in the /boundary reply).
 # 100-03 A4-IN-02: the floor is the counted value (159 `ok:` lines on 2026-12-18, SH-5 of 97.1-14 included), no slack.
-cmp_ok(scalar(@ok), '>=', 159, 'harness ran at least the 159 known checks') or diag($out);
+# 98-10 D-16: three more cells (a number field needs a terminator, the raw= trace, the near-end garbage): 159 + 3 = 162.
+cmp_ok(scalar(@ok), '>=', 162, 'harness ran at least the 162 known checks') or diag($out);
 note("harness main run took ${elapsed}s (wrapper timeout ${limit}s)");
 if ($timeout) {
     cmp_ok($elapsed, '<=', $limit - 15, 'harness main run leaves at least 15 s under the wrapper timeout')
@@ -431,6 +432,10 @@ for my $want (
     qr/^ok: connect top-up: a stream younger than EARLY_END_MIN_STREAM_MS is refused \(refused reason=young_stream\), the sink keeps its audio/m,
     qr/^ok: connect top-up: without an attached client the request is refused \(refused reason=no_client\)/m,
     qr/^ok: connect top-up: a missing, empty, non-numeric, zero or negative ff is refused \(refused reason=bad_request\), the sink is untouched/m,
+    # 98-10 D-16 (95-15 IN-03, 95.1 IN-06 b): number fields need a terminator, the trace shows raw=, no blank BOUNDARY line
+    qr/^ok: connect top-up: a number field needs a terminator \(ff=5abc, ff= 5, ff=\+5 are refused as bad_request; ff=5, ff=5&x=1 are applied\)/m,
+    qr/^ok: connect top-up: the trace line shows the uncapped ff as raw=<n> \(ff=99999 asked=10000 raw=99999\), the reply body has no raw=, the BOUNDARY line has no blank line after it/m,
+    qr/^ok: early-end: a near-end number field needs a terminator \(ms=9999x is absent so the mark arms, ff=5000x is absent so ff_ms=0, ff=5000 is read\)/m,
 ) {
     like($out, $want, "regression check present: $want");
 }

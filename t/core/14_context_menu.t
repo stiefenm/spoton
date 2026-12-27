@@ -126,13 +126,19 @@ sub set {
 
 sub client {
     my (\$self, \$client) = \@_;
-    my \$client_id = ref \$client ? "\$client" : (\$client // 'default');
+    my \$client_id = ref \$client ? \$client->id : (\$client // 'default');
     return bless { _ns => \$self->{_ns} . '_client_' . \$client_id }, 'Slim::Utils::Prefs';
 }
 
 sub remove {
     my (\$self, \$key) = \@_;
     delete \$_store{ \$self->{_ns} }{\$key};
+}
+
+# reset_store: wipe every namespace, put the seeded server namespace back to its seed (98-01, D-21)
+sub reset_store {
+    %_store = ();
+    %_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
 }
 
 sub setChange { }
@@ -2868,6 +2874,54 @@ require Slim::Control::XMLBrowser;
     Plugins::SpotOn::Plugin::_radioFeed($client, sub { $feed = shift }, {}, { seed => "spotify:playlist:$PL" });
     is($feed->{items}[0]{name}, 'PLUGIN_SPOTON_RADIO_UNAVAILABLE', 'RADIO-11: an empty station -> the "no radio" line');
     $SPS->reset_calls();
+}
+
+# ============================================================
+# 98-04 (HARD-02): Plugin.pm anchors its spotify: checks with \z. SpotOnManageLike/Follow refuse a
+# uri with a newline directly after the id before any cache or API access; the plain uri goes on;
+# the cache-key helpers capture the id only from a clean uri.
+# ============================================================
+{
+    no warnings 'redefine', 'once';
+    my @api;
+    local *Plugins::SpotOn::API::SpClient::checkTracks = sub { my ($c, $acc, $uris, $cb) = @_; push @api, $uris->[0]; $cb->([1]); };
+    local *Plugins::SpotOn::API::SpClient::checkShows  = sub { my ($c, $acc, $uris, $cb) = @_; push @api, $uris->[0]; $cb->([1]); };
+    my $id = 'f' x 22;
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+    my $client = bless {}, 'Test::Client98';
+    my @got;
+    my $cb = sub { push @got, $_[0] };
+
+    Plugins::SpotOn::Plugin::SpotOnManageLike($client, $cb, {}, { trackUri => "spotify:track:$id", accountId => 'acc98a' });
+    is(scalar(@api), 1, 'HARD-02 Plugin: SpotOnManageLike asks the API for a plain track uri');
+    is(scalar(@got), 1, 'HARD-02 Plugin: SpotOnManageLike builds the menu for a plain track uri');
+
+    @api = (); @got = ();
+    Plugins::SpotOn::Plugin::SpotOnManageLike($client, $cb, {}, { trackUri => "spotify:track:$id\n", accountId => 'acc98b' });
+    is(scalar(@api) + scalar(@got), 0, 'HARD-02 Plugin: SpotOnManageLike refuses a track uri with a newline directly after the id');
+    @api = (); @got = ();
+    Plugins::SpotOn::Plugin::SpotOnManageLike($client, $cb, {}, { trackUri => '', accountId => 'acc98c' });
+    Plugins::SpotOn::Plugin::SpotOnManageLike($client, $cb, {}, {});
+    is(scalar(@api) + scalar(@got), 0, 'HARD-02 Plugin: SpotOnManageLike refuses an empty and a missing track uri');
+
+    @api = (); @got = ();
+    Plugins::SpotOn::Plugin::SpotOnManageFollow($client, $cb, {}, { showUri => "spotify:show:$id\n", accountId => 'acc98d' });
+    Plugins::SpotOn::Plugin::SpotOnManageFollow($client, $cb, {}, { showUri => '', accountId => 'acc98d' });
+    is(scalar(@api) + scalar(@got), 0, 'HARD-02 Plugin: SpotOnManageFollow refuses a show uri with a trailing newline and an empty one');
+
+    is(Plugins::SpotOn::Plugin::_likedCacheKey('acc', "spotify:track:$id"), "spoton_liked_acc_$id",
+        'HARD-02 Plugin: _likedCacheKey takes the id of a plain uri');
+    {
+        local $SIG{__WARN__} = sub { };    # the undef id of a refused uri is the point of the cell
+        is(Plugins::SpotOn::Plugin::_likedCacheKey('acc', "spotify:track:$id\n"), 'spoton_liked_acc_',
+            'HARD-02 Plugin: _likedCacheKey takes no id from a uri with a trailing newline');
+        is(Plugins::SpotOn::Plugin::_followCacheKey('acc', "spotify:show:$id\n"), 'spoton_followed_acc_',
+            'HARD-02 Plugin: _followCacheKey takes no id from a uri with a trailing newline');
+    }
+    is(Plugins::SpotOn::Plugin::_followCacheKey('acc', "spotify:show:$id"), "spoton_followed_acc_$id",
+        'HARD-02 Plugin: _followCacheKey takes the id of a plain uri');
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 Plugin: no uninitialized-value warning on the refusal paths') or diag(join('', @w));
 }
 
 done_testing();

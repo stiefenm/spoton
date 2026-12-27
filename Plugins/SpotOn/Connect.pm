@@ -324,6 +324,24 @@ sub _notePausedAt {
     return;
 }
 
+# _noteNoClaim($client, $what, $titleId) -- 98-08 (D-10): one INFO line when a daemon `change` or `seek` event is dropped
+# because the player holds no Connect claim (the connect-guard of _connectEvent). Once per player, event kind and title:
+# the hash keeps the last title noted per player and kind, so a new title writes one more line and a repeat of the same
+# title none (T-98-22). Names only the player mac and the title id (T-50-01).
+my %_noClaimNoted;
+sub _noteNoClaim {
+    my ($client, $what, $titleId) = @_;
+    return unless $client;
+    my $mac   = $client->id // '?';
+    my $title = (defined $titleId && length $titleId) ? $titleId : '-';
+    return if (($_noClaimNoted{$mac}{$what} // '') eq $title);
+    $_noClaimNoted{$mac}{$what} = $title;
+    main::INFOLOG && $log->is_info && $log->info(
+        "SpotOn Connect: daemon $what event ignored without a claim (mac=$mac title=$title)"
+    );
+    return;
+}
+
 # _pausedForChangeMark($client) -- 101-08 RR2-WR-A1-1 (D-11): the seek and the change handler set the mark while the
 # session is paused, or within CHANGED_UNPAUSE_CARRY_S of the LMS unpause of the paused session (_onPause stamps
 # connectChangedLmsUnpauseTs for every such unpause, mark or not): a Play in Material can come before the daemon's
@@ -2428,6 +2446,10 @@ sub _onLmsPlay {
     if (defined $notFwd) {
         main::DEBUGLOG && $log->is_debug && $log->debug(
             "LMS play on paused Connect session - not forwarded: $notFwd (" . ($client->id // '?') . ")"
+            . " connectSessionPaused=" . ((($client->pluginData('connectSessionPaused') // 0) == 1) ? 1 : 0)   # 98-08 (D-10)
+            . " connectPausedStart=" . ($client->pluginData('connectPausedStart') // 0)
+            . " connectPausedSeek=" . ($client->pluginData('connectPausedSeek') // 0)
+            . " isStopped=" . ($client->isStopped ? 1 : 0)
         );
         return;
     }
@@ -2549,6 +2571,10 @@ sub _onSeek {
                     $client->pluginData(connectPausedSeek => 1) if _pausedStreamGone($client);   # 101-04 moved-away mark
                 }
             }
+            # 98-08 (D-10): the seek goes nowhere (a remembered one waits for the pull-back, nothing is forwarded now)
+            main::DEBUGLOG && $log->is_debug && $log->debug(
+                "_onSeek: no claim - seek not forwarded target_ms=" . int(_seekPositionFromRequest($client, $request) * 1000)
+            );
             return;
         }
         return unless $be->capabilities->{connectSeekViaControl};
@@ -2557,6 +2583,14 @@ sub _onSeek {
         $client->pluginData(connectPausedSeek => ((($client->pluginData('connectSessionPaused') // 0) == 1 && _pausedStreamGone($client)) ? 1 : 0));
 
         my $position = _seekPositionFromRequest($client, $request);
+        # 98-08 (D-10): one decision line per forwarded seek (the paused-seek mark is read after it was set above). The key carries
+        # the `connect` prefix: t/core/37 and t/soloist/44 pin the bare legacy session flag names out of this file.
+        main::DEBUGLOG && $log->is_debug && $log->debug(
+            "_onSeek: target_ms=" . int($position * 1000) . " claimed=1"
+            . " connectSessionPaused=" . ((($client->pluginData('connectSessionPaused') // 0) == 1) ? 1 : 0)
+            . " pausedStreamGone=" . (_pausedStreamGone($client) ? 1 : 0)
+            . " pausedSeek=" . ($client->pluginData('connectPausedSeek') // 0)
+        );
         Slim::Utils::Timers::killTimers($client, \&_forwardLibrespotSeek);
         Slim::Utils::Timers::setTimer($client, Time::HiRes::time() + SEEK_DEBOUNCE, \&_forwardLibrespotSeek, int($position * 1000));
         return;
@@ -2777,6 +2811,12 @@ sub _onPlaylistJump {
         $client->pluginData(connectPrevSentTs => Time::HiRes::time())
             if $gate && !$staleEject && ($sentOutcome // '') eq 'ok';
     }
+    else {
+        # 98-08 (D-10): an index the chain above does not route (+2, an absolute index nothing forwarded) fell through silently
+        main::DEBUGLOG && $log->is_debug && $log->debug(
+            "_onPlaylistJump: index " . ($index // 'undef') . " not handled (mac=" . ($client->id // '?') . ")"
+        );
+    }
 
     # Outcome line of the stale pass-through (review IN-04 rule: logged only after control() really ran).
     main::INFOLOG && $staleEject && defined $sentVerb && $log->is_info && $log->info(
@@ -2809,8 +2849,8 @@ sub _liveCaps {
 sub _connectItem {
     my ($raw) = @_;
     return () unless defined $raw;
-    return ($1, $2, 1) if $raw =~ /^spotify:(track|episode):([A-Za-z0-9]{1,64})$/;
-    return ('track', $1, 0) if $raw =~ /^([A-Za-z0-9]{1,64})$/;
+    return ($1, $2, 1) if $raw =~ /^spotify:(track|episode):([A-Za-z0-9]{1,64})\z/;
+    return ('track', $1, 0) if $raw =~ /^([A-Za-z0-9]{1,64})\z/;
     return ();
 }
 
@@ -3028,6 +3068,7 @@ sub _connectEvent {
         unless ($browseSeek || __PACKAGE__->isSpotifyConnect($client) || $client->pluginData('pendingConnect')) {
             main::DEBUGLOG && $log->is_debug && $log->debug(
                 "Dropping Connect seek event for non-Connect player " . $client->id . " (connect-guard)");
+            _noteNoClaim($client, 'seek', _itemId($client->pluginData('eventTrackUri')));   # 98-08 (D-10)
             return;
         }
 
@@ -3090,9 +3131,12 @@ sub _connectEvent {
                 if ($song) {
                     my $elapsed = _streamElapsedSeconds($client);
                     $song->startOffset($position - $elapsed);
-                    Slim::Control::Request::notifyFromArray($client, ['newmetadata']);
+                    # 98-08 (D-10): songTime after the adjust and whether the status push went out (a push that dies reads `failed`)
+                    my $statusPush = eval { Slim::Control::Request::notifyFromArray($client, ['newmetadata']); 1 } ? 'ok' : 'failed';
                     main::INFOLOG && $log->is_info && $log->info(
                         "Stream mode seek: adjusted startOffset to " . $song->startOffset()
+                        . " songTime=" . sprintf('%.3f', eval { Slim::Player::Source::songTime($client) } || 0)
+                        . " status_push=$statusPush"
                     );
                     # 101-07 (GH #236, D-15): the seek of a forwarded Previous is announced once more when the
                     # offset is final; a later seek inside the window moves the one re-announce (killTimers).
@@ -3225,7 +3269,8 @@ sub _connectEvent {
             # resume event is spurious — drop it and let getNextTrack do the translation.
             if ($currentUrl =~ m{spoton://connect-}
                 && !$hasLiveMetadata && _isDeadHistoryUrl($currentUrl) && !_isOwnLiveConnectEntry($client)) {
-                main::INFOLOG && $log->is_info && $log->info(
+                # 98-08 (D-10): WARN, not INFO - a resume the app sent that nobody acted on must be visible at the default level
+                $log->warn(
                     "Dropping spurious resume for dead history URL - Browse pipeline handles playback"
                 );
 
@@ -3394,6 +3439,18 @@ sub _connectEvent {
         my $elapsedBeforeUnpause;
         if (defined $position && $position ne '' && !$jumped && $client->playingSong()) {
             $elapsedBeforeUnpause = _streamElapsedSeconds($client);
+        }
+
+        # 98-08 (D-10, GH #247): the plain unpause below plays the buffer of the stream LMS holds PAUSED. When the title the
+        # app resumes is not the one paused (connectPausedAt, set at the pause) and no changed-while-paused mark made this
+        # resume restart the stream (that case returned above), the listener hears the old title's audio. One WARN with both
+        # ids; a stream already gone (PAUSED-IDLE) re-opens fresh data and does not count.
+        if (!$jumped && $trackId && $client->isPaused && !_pausedStreamGone($client)) {
+            my $pausedTitle = ref $pausedAt ? _itemId($pausedAt->{track}) : '';
+            $log->warn(
+                "SpotOn Connect: unpause resumes buffered data of a changed title (mac=" . $client->id
+                . " paused_title=$pausedTitle current_title=$trackId)"
+            ) if length $pausedTitle && $pausedTitle ne $trackId;
         }
 
         my $unPauseReq = Slim::Control::Request->new($client->id, ['pause', 0]);
@@ -3715,6 +3772,10 @@ sub _connectEvent {
         unless (__PACKAGE__->isSpotifyConnect($client) || $client->pluginData('pendingConnect')) {
             main::DEBUGLOG && $log->is_debug && $log->debug(
                 "Dropping Connect change event for non-Connect player " . $client->id . " (connect-guard)");
+            {
+                my (undef, $ncId) = _requestItem($request);   # 98-08 (D-10): the title the daemon announced
+                _noteNoClaim($client, 'change', $ncId);
+            }
             return;
         }
 
@@ -4168,6 +4229,12 @@ sub _connectEvent {
         my $needsStartGrace = $evBe ? ($evBe->capabilities->{connectClaimGate} ? 1 : 0) : 1;
         my $inStartGrace = $needsStartGrace
             && (Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0)) < CONNECT_START_GRACE;
+        # 98-08 (D-09, GH #237): how far into the start grace the stop came; appended at the end of the three
+        # ignored-stop lines below (grace_left_ms=0 outside the grace or on a role without the grace)
+        my $sinceStartMs = int((Time::HiRes::time() - ($client->pluginData('connectStartTime') || 0)) * 1000);
+        my $graceLeftMs  = $inStartGrace ? (CONNECT_START_GRACE * 1000 - $sinceStartMs) : 0;
+        $graceLeftMs = 0 if $graceLeftMs < 0;
+        my $graceFields  = " since_start_ms=$sinceStartMs grace_left_ms=$graceLeftMs";
         if ($inStartGrace && $client->isPlaying(1) && __PACKAGE__->isSpotifyConnect($client)) {
             main::INFOLOG && $log->is_info && $log->info(
                 "GH #230: stop inside the start grace while LMS really plays - honouring the app pause: " . $client->id
@@ -4176,7 +4243,7 @@ sub _connectEvent {
         elsif ($inStartGrace)
         {
             main::INFOLOG && $log->is_info && $log->info(
-                "Ignoring spurious stop during Connect session setup grace period"
+                "Ignoring spurious stop during Connect session setup grace period" . $graceFields
             );
 
             # 88-10 (D-19, #219 residual IN-03): only the echo forwarding is spurious here. The app
@@ -4194,6 +4261,7 @@ sub _connectEvent {
                 . " isPlaying=" . ($client->isPlaying ? 1 : 0)
                 . " gracePeriod=1"
                 . " elapsed=" . sprintf('%.3f', Time::HiRes::time() - $diagTs)
+                . $graceFields
             ) if $diagMode;
 
             return;
@@ -4244,6 +4312,7 @@ sub _connectEvent {
             . " isPlaying=" . ($client->isPlaying ? 1 : 0)
             . " gracePeriod=0"
             . " elapsed=" . sprintf('%.3f', Time::HiRes::time() - $diagTs)
+            . $graceFields
         ) if $diagMode;
 
         return;

@@ -4263,4 +4263,22 @@ sub pf71_ops { return map { pf_vars($_)->{operationName} } pf_reqs() }
         '#233-5: a value stamped 2 is a miss for the track cache while TRACK_META_FORMAT answers 2 (the two markers are separate)');
 }
 
+# ============================================================
+# 98-04 (HARD-02): SpClient anchors its spotify: captures with \z. _normalizePlaylistMeta takes the
+# playlist id only from a clean uri; a newline directly after the id yields no id, an empty row id
+# yields no playlist, without an uninitialized-value warning.
+# ============================================================
+{
+    my $id = 'g' x 22;
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+    my $plain = $SP->_normalizePlaylistMeta(pb_enc(1, 2, "spotify:playlist:$id"));
+    is($plain && $plain->{id}, $id, 'HARD-02 SpClient: _normalizePlaylistMeta takes the id of a plain playlist uri');
+    my $nl = $SP->_normalizePlaylistMeta(pb_enc(1, 2, "spotify:playlist:$id\n"));
+    ok(!($nl && defined $nl->{id}), 'HARD-02 SpClient: _normalizePlaylistMeta takes no id from a playlist uri with a newline directly after the id');
+    my $empty = $SP->_normalizePlaylistMeta(pb_enc(1, 2, ''));
+    ok(!defined $empty, 'HARD-02 SpClient: an empty row id yields no playlist');
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 SpClient: no uninitialized-value warning') or diag(join('', @w));
+}
+
 done_testing();

@@ -163,6 +163,17 @@ sub write_log { my ($mode, $data) = @_; open(my $fh, $mode, $logf) or die $!; pr
     is_deeply(scalar eval { $M->deliveredFor($MAC, $ROSANNA) }, $first, 'repeated noteSongStart for the same uri keeps the record');
 }
 
+# 98-06: noteSongStart hands back the previous noted uri when it opens a new window
+# (FormatGuard judges that title), undef for the first title and for a repeat.
+{
+    eval { $M->_reset };
+    write_log('>', '');
+    is(scalar eval { $M->noteSongStart($MAC, $ROSANNA) }, undef, 'noteSongStart: the first title has no previous uri');
+    is(scalar eval { $M->noteSongStart($MAC, $FLAC14) }, $ROSANNA, 'noteSongStart: a new window returns the previous uri');
+    is(scalar eval { $M->noteSongStart($MAC, $FLAC14) }, undef, 'noteSongStart: the same uri again returns undef');
+    is(scalar eval { $M->noteSongStart($MAC, 'spotify:show:abc') }, undef, 'noteSongStart: a refused uri returns undef');
+}
+
 # memo bound: at most MEMO_MAX windows
 {
     eval { $M->_reset };

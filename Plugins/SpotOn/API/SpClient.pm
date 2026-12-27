@@ -159,6 +159,11 @@ use constant OWNER_FIXED_NAMES    => { spotify => 'Spotify' };
 #                     value { at => epoch of _libClock }, kept 24 h; it keeps the playlist from asking libraryV3 again. It
 #                     carries no images key, so it is never read as a negative entry ("Spotify has nothing"). It is bound
 #                     to the account on purpose (PL_META carries the account too since GH #209, see _plMetaKey)
+#   LIBV3_CAPSTAMP_KEY 98-07 (D-14 pt4): per account, the clock of the capped run that started the current marker window.
+#                     A marker is valid only while this stamp is younger than LIBV3_CAPPED_TTL (the marker's own `at` is
+#                     not read); a capped run sets the stamp only when no valid stamp exists, never inside its TTL. So all
+#                     markers of an account expire together, at most one marker run per account per TTL window, and no
+#                     marker holds a retry back longer than the TTL
 use constant LIBRARY_LIST_KEY     => 'spoton_spclient_libpl_';
 use constant LIBRARY_LIST_TTL     => 60;
 use constant PL_META_KEY          => 'spoton_plmeta_';
@@ -175,6 +180,7 @@ use constant LIBV3_BUDGET         => 10;
 use constant LIBV3_WARN_INTERVAL  => 3600;   # at most one "libraryV3 answered HTTP 400" warning per hour
 use constant LIBV3_CAPPED_KEY     => 'spoton_libv3_capped_';
 use constant LIBV3_CAPPED_TTL     => 86400;
+use constant LIBV3_CAPSTAMP_KEY   => 'spoton_libv3_capstamp_';
 use constant PLAYLIST_ENVELOPE_TTL => 300;   # CLAUDE.md: playlist tracks = 300s tier
 
 # Page limits (85-09, D-12): fixed values replace the Web-API endpoint probe.
@@ -1912,7 +1918,7 @@ sub _searchContextTracks {
 
         # Window 6 (WINDOWS.md #6): filter BEFORE the count guard -- the slice
         # below operates on the track-filtered list.
-        my @trackIds = map { /^spotify:track:(.+)$/ ? $1 : () } @uris;
+        my @trackIds = map { /^spotify:track:(.+)\z/ ? $1 : () } @uris;
 
         if ($offset >= scalar(@trackIds)) {
             $cb->({ items => [], total => scalar(@trackIds), limit => $limit, offset => $offset });
@@ -2124,7 +2130,7 @@ sub _enrichCollectionSlice {
 
     for my $i (0 .. $#$slice) {
         my $entry = $slice->[$i];
-        my ($id)  = ($entry->{uri} // '') =~ /^spotify:\Q$metaType\E:(.+)$/;
+        my ($id)  = ($entry->{uri} // '') =~ /^spotify:\Q$metaType\E:(.+)\z/;
         my $hexId = $id ? $class->idToHex($id) : undef;
 
         # CR-01: substitute a minimal stub (re-paired with the original
@@ -2252,7 +2258,7 @@ sub getFollowedArtists {
         $end = $#$list if $end > $#$list;
         my @slice = ($startIdx <= $end && $startIdx < scalar(@$list)) ? @$list[$startIdx .. $end] : ();
 
-        my @artistIds = map { /^spotify:artist:(.+)$/ ? $1 : () } map { $_->{uri} } @slice;
+        my @artistIds = map { /^spotify:artist:(.+)\z/ ? $1 : () } map { $_->{uri} } @slice;
 
         $class->_enrichMeta($accountId, \@artistIds, 'artist', '_normalizeArtist', sub {
             my ($artists) = @_;
@@ -2260,7 +2266,7 @@ sub getFollowedArtists {
             my $hasMore = ($startIdx + scalar(@slice)) < scalar(@$list);
             my $afterCursor;
             if ($hasMore && @slice) {
-                ($afterCursor) = (($slice[-1]{uri} // '')) =~ /^spotify:artist:(.+)$/;
+                ($afterCursor) = (($slice[-1]{uri} // '')) =~ /^spotify:artist:(.+)\z/;
             }
 
             $cb->({
@@ -2317,7 +2323,7 @@ sub getSavedShows {
         my $remaining = scalar @$slice;
         for my $i (0 .. $#$slice) {
             my $entry = $slice->[$i];
-            my ($id)  = ($entry->{uri} // '') =~ /^spotify:show:(.+)$/;
+            my ($id)  = ($entry->{uri} // '') =~ /^spotify:show:(.+)\z/;
             my $stub  = { id => $id, uri => ($entry->{uri} // 'spotify:show:'), name => undef };
             my $finish = sub {
                 my ($show) = @_;
@@ -2419,7 +2425,7 @@ sub getSavedTracks {
         }
 
         my ($slice, $total) = $class->_sliceAsPage($uris, $offset, $limit);
-        my @trackIds = map { /^spotify:track:(.+)$/ ? $1 : () } @$slice;
+        my @trackIds = map { /^spotify:track:(.+)\z/ ? $1 : () } @$slice;
 
         $class->_enrichTracks($accountId, \@trackIds, sub {
             my ($tracks) = @_;
@@ -2521,7 +2527,7 @@ sub getRecentlyPlayed {
 
         for my $i (0 .. $#sliceUris) {
             my $uri   = $sliceUris[$i];
-            my ($id)  = $uri =~ /^spotify:track:(.+)$/;
+            my ($id)  = $uri =~ /^spotify:track:(.+)\z/;
             my $hexId = $id ? $class->idToHex($id) : undef;
 
             my $finish = sub {
@@ -2648,7 +2654,7 @@ sub _parseRootlist {
         next unless $itemFields;
 
         my $uri = Plugins::SpotOn::API::ProtobufLite::field_first($itemFields, 1);
-        next unless defined $uri && $uri =~ /^spotify:playlist:(.+)$/;
+        next unless defined $uri && $uri =~ /^spotify:playlist:(.+)\z/;
         my $id = $1;
 
         my ($name, $ownerUsername, $trackCount, $picture, $revision, @pictureSizes);
@@ -2761,7 +2767,7 @@ sub _normalizePlaylistMeta {
         $uri = "spotify:playlist:$rowId";
     }
 
-    my ($id) = $uri =~ /^spotify:playlist:(.+)$/;
+    my ($id) = $uri =~ /^spotify:playlist:(.+)\z/;
 
     return {
         id     => $id,
@@ -2872,6 +2878,16 @@ sub _libraryPlaylists {
 # _libCapKey($class, $accountId, $playlistId): the page-limit marker key (the only place that builds it)
 sub _libCapKey { my ($class, $accountId, $id) = @_; return LIBV3_CAPPED_KEY . $accountId . '_' . $id; }
 
+# _libCapStampKey($class, $accountId): the account's capped-run stamp key (the only place that builds it)
+sub _libCapStampKey { my ($class, $accountId) = @_; return LIBV3_CAPSTAMP_KEY . $accountId; }
+
+# _libCapStampValid($class, $accountId, $now): 1 while the account's capped-run stamp is younger than LIBV3_CAPPED_TTL
+sub _libCapStampValid {
+    my ($class, $accountId, $now) = @_;
+    my $st = $cache->get($class->_libCapStampKey($accountId));
+    return (ref($st) eq 'HASH' && defined($st->{at}) && ($now - $st->{at}) < LIBV3_CAPPED_TTL) ? 1 : 0;
+}
+
 # _plMetaKey($class, $accountId, $id, $revision): the per-playlist metadata key (the only place that builds it).
 # GH #209: it carries the account id, so a cover or a negative entry one account wrote is never read by another
 # account on the same server. Older unkeyed entries are simply not read any more and expire through PL_META_TTL.
@@ -2901,6 +2917,8 @@ sub _libraryMerge {
     my $self = $class->_username($accountId);
     $self = '' unless defined $self;
     my $now = $class->_libClock();
+
+    my $stampOk = $class->_libCapStampValid($accountId, $now);
 
     my @out;       # the copies, in rootlist order
     my %need;      # playlist id -> [ index in @out ] of the playlists that need libraryV3
@@ -2934,7 +2952,9 @@ sub _libraryMerge {
         # marker (24 h) and stays out of %need; the marker is read only when libraryV3 would be asked otherwise
         my $wantsLib = ((!@{ $c{images} } && !$meta) || ($kind eq 'foreign' && !$owner && !$meta)) ? 1 : 0;
         my $capMark  = $wantsLib ? $cache->get($class->_libCapKey($accountId, $pl->{id})) : undef;
-        my $capOk = ref($capMark) eq 'HASH' && defined($capMark->{at}) && ($now - $capMark->{at}) < LIBV3_CAPPED_TTL;
+        # 98-07 (D-14 pt4): valid only while the account's stamp is young; the marker's own `at` is not read, so all
+        # markers of the account expire together and the runs they cause are bounded to one per TTL window
+        my $capOk = ref($capMark) eq 'HASH' && $stampOk;
         $capIdx{$#out} = 1 if $capOk;
         if ($wantsLib && !$capOk) {
             push @{ $need{ $pl->{id} } }, $#out;
@@ -2980,6 +3000,10 @@ sub _libraryMerge {
                     # the run stopped at LIBV3_MAX_PAGES and never asked for this playlist: no negative entry (Spotify may
                     # well have it), but a page-limit marker so the next open does not ask the same 10 pages again
                     $cache->set($class->_libCapKey($accountId, $id), { at => $class->_libClock() }, LIBV3_CAPPED_TTL);
+                    # 98-07 (D-14 pt4): the stamp starts the marker window; set only when no valid stamp exists, never refreshed
+                    unless ($class->_libCapStampValid($accountId, $class->_libClock())) {
+                        $cache->set($class->_libCapStampKey($accountId), { at => $class->_libClock() }, LIBV3_CAPPED_TTL);
+                    }
                     $capIdx{$idx} = 1;
                 }
                 elsif (!$failure && !$partial) {
@@ -3296,7 +3320,7 @@ sub getPlaylistItems {
         # play-all/explodePlaylist) depends on.
         my @trackUris = grep { /^spotify:track:/ } @uris;
         my ($sliceUris, $total) = $class->_sliceAsPage(\@trackUris, $offset, $limit);
-        my @trackIds = map { /^spotify:track:(.+)$/ ? $1 : () } @$sliceUris;
+        my @trackIds = map { /^spotify:track:(.+)\z/ ? $1 : () } @$sliceUris;
 
         $class->_enrichTracks($accountId, \@trackIds, sub {
             my ($tracks) = @_;

@@ -1210,7 +1210,7 @@ sub SpotOnManageLike {
     my ($client, $cb, $params, $args) = @_;
 
     my $trackUri  = $args->{trackUri} // '';
-    return unless $trackUri =~ /^spotify:track:[A-Za-z0-9]+$/;
+    return unless $trackUri =~ /^spotify:track:[A-Za-z0-9]+\z/;
     my $accountId = $args->{accountId};
 
     my $cacheKey = _likedCacheKey($accountId, $trackUri);
@@ -1253,7 +1253,7 @@ sub SpotOnUnlike {
 
 sub _likedCacheKey {
     my ($accountId, $trackUri) = @_;
-    my ($trackId) = $trackUri =~ /^spotify:track:(.+)$/;
+    my ($trackId) = $trackUri =~ /^spotify:track:(.+)\z/;
     return "spoton_liked_${accountId}_${trackId}";
 }
 
@@ -1305,7 +1305,7 @@ sub SpotOnManageFollow {
     my ($client, $cb, $params, $args) = @_;
 
     my $showUri   = $args->{showUri} // '';
-    return unless $showUri =~ /^spotify:show:[A-Za-z0-9]+$/;
+    return unless $showUri =~ /^spotify:show:[A-Za-z0-9]+\z/;
     my $accountId = $args->{accountId};
 
     my $cacheKey = _followCacheKey($accountId, $showUri);
@@ -1354,7 +1354,7 @@ sub SpotOnUnfollowShow {
 
 sub _followCacheKey {
     my ($accountId, $showUri) = @_;
-    my ($showId) = $showUri =~ /^spotify:show:(.+)$/;
+    my ($showId) = $showUri =~ /^spotify:show:(.+)\z/;
     return "spoton_followed_${accountId}_${showId}";
 }
 
@@ -1418,7 +1418,7 @@ sub SpotOnAddToPlaylist {
     my ($client, $cb, $params, $args) = @_;
 
     my $spotifyUri = $args->{spotifyUri} // '';
-    return unless $spotifyUri =~ /^spotify:(track|episode):[A-Za-z0-9]+$/;
+    return unless $spotifyUri =~ /^spotify:(track|episode):[A-Za-z0-9]+\z/;
     my $accountId = $args->{accountId};
 
     my $offset = $params->{index} || 0;
@@ -1706,7 +1706,7 @@ sub _trackItem {
     # bare: no actions in the Default-skin drill-down (see _radioItem)
     push @contextItems, _radioItems($client, _radioTrackId($track), ($track->{artists} && @{ $track->{artists} }) ? $track->{artists}[0]{id} : undef, 1);
 
-    if ($track->{uri} && $track->{uri} =~ /^spotify:track:[A-Za-z0-9]+$/) {
+    if ($track->{uri} && $track->{uri} =~ /^spotify:track:[A-Za-z0-9]+\z/) {
         my $accountId = _getAccountId($client);
         if ($accountId) {
             push @contextItems, {
@@ -1720,7 +1720,7 @@ sub _trackItem {
 
     # T-04.1-01: Extract path from Spotify URI to prevent double-prefix.
     # spotify:track:ID -> track:ID; fallback preserves original URI if no match.
-    my ($track_path) = ($track->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)$/;
+    my ($track_path) = ($track->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)\z/;
     $track_path //= ($track->{uri} // '');
     my $spoton_url = 'spoton://' . $track_path;
 
@@ -2887,7 +2887,7 @@ sub _showFeed {
     my $qty       = $args->{quantity} || 200;
 
     my $accountId = _getAccountId($client);
-    my $hasFollowItem = ($accountId && $showUri =~ /^spotify:show:[A-Za-z0-9]+$/) ? 1 : 0;
+    my $hasFollowItem = ($accountId && $showUri =~ /^spotify:show:[A-Za-z0-9]+\z/) ? 1 : 0;
 
     my $showCacheKey = "showEpisodes:$accountId:$showId";
 
@@ -3009,7 +3009,7 @@ sub _episodeItem {
 
     my $line2 = _formatEpisodeLine2($client, $duration, $date);
 
-    my ($ep_path) = ($episode->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)$/;
+    my ($ep_path) = ($episode->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)\z/;
     $ep_path //= ($episode->{uri} // '');
     my $spoton_url = 'spoton://' . $ep_path;
 
@@ -3037,7 +3037,7 @@ sub _episodeItem {
             type        => 'link',
         };
     }
-    if ($showUri =~ /^spotify:show:[A-Za-z0-9]+$/) {
+    if ($showUri =~ /^spotify:show:[A-Za-z0-9]+\z/) {
         my $accountId = _getAccountId($client);
         if ($accountId) {
             push @contextItems, {
@@ -3135,7 +3135,7 @@ sub _episodeInfoFeed {
             };
         }
 
-        if ($showCtx && ($showCtx->{uri} // '') =~ /^spotify:show:[A-Za-z0-9]+$/ && $accountId) {
+        if ($showCtx && ($showCtx->{uri} // '') =~ /^spotify:show:[A-Za-z0-9]+\z/ && $accountId) {
             push @items, {
                 name        => cstring($client, 'PLUGIN_SPOTON_MANAGE_FOLLOW'),
                 url         => \&SpotOnManageFollow,
@@ -4786,7 +4786,7 @@ sub _albumTrackItem {
 
     # T-04.1-01: Extract path from Spotify URI to prevent double-prefix.
     # spotify:track:ID -> track:ID; fallback preserves original URI if no match.
-    my ($track_path) = ($track->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)$/;
+    my ($track_path) = ($track->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)\z/;
     $track_path //= ($track->{uri} // '');
     my $spoton_url = 'spoton://' . $track_path;
 

@@ -343,6 +343,16 @@ BEGIN {
     *main::ISWINDOWS   = sub () { $main::FAKE_ISWINDOWS };
     *main::ISMAC       = sub () { $main::FAKE_ISMAC };
 }
+# 98-05 (HARD-03) time seam, test only: the module's time() calls (the halt stamp,
+# _noteLivePlayback's $helperLiveSince{$mac} //= time()) read $main::FAKE_NOW
+# when a cell sets it and the real clock otherwise. It must exist before the
+# module is compiled (require_ok below), hence the BEGIN block. Every cell that
+# sets it puts it back to undef at its end ($live_off).
+our $FAKE_NOW;
+BEGIN {
+    no warnings 'redefine';
+    *CORE::GLOBAL::time = sub () { defined $main::FAKE_NOW ? $main::FAKE_NOW : CORE::time() };
+}
 
 # ============================================================
 # 89-02 Task 1 (ACC-02 Browse half, ACC-03 player text): the fork's limit
@@ -421,12 +431,15 @@ our (@EVENTS, @WARNS);
     package FakeClient;
     sub new {
         my ($class, $mac, $name) = @_;
-        return bless { mac => $mac, name => $name, url => undef, exec => [], brief => [] }, $class;
+        return bless { mac => $mac, name => $name, url => undef, exec => [], brief => [], playing => 0 }, $class;
     }
     sub id            { return $_[0]{mac} }
     sub name          { return $_[0]{name} }
     sub streamingSong { return $_[0]{url} ? FakeSong->new($_[0]{url}, $_[0]{stream}) : undef }
-    sub playingSong   { return undef }
+    # 98-05: isPlaying / playingSong are live only when a cell sets {playing};
+    # default 0 / undef, so every earlier cell keeps _isLivePlayback = 0.
+    sub isPlaying     { return $_[0]{playing} ? 1 : 0 }
+    sub playingSong   { return $_[0]{playing} ? FakeSong->new('spoton://track:4uLU6hMCjMI75M1A2tKUQC', undef) : undef }
     sub execute       { my ($s, $cmd) = @_; push @{ $s->{exec} }, $cmd; push @main::EVENTS, 'exec:' . join(' ', @$cmd); }
     sub showBriefly   { my ($s, @a) = @_; push @{ $s->{brief} }, [@a]; push @main::EVENTS, 'brief'; }
 }
@@ -500,7 +513,18 @@ sub marker {
     my $client = FakeClient->new($mac, 'Kitchen');
     $Slim::Player::Client::BY_MAC{$mac} = $client;
 
-    my $reset = sub { @EVENTS = (); @WARNS = (); $client->{exec} = []; $client->{brief} = []; @Slim::Utils::Timers::KILL_CALLS = (); };
+    # 98-05 (HARD-03): $events clears only the event logs; $reset adds the halted
+    # state of the helper (and nothing else, NEVER _clearAudioKeyMarks: the
+    # line dedupe %audioKeyLastHalt must survive it, same_tail_again_does_nothing
+    # depends on that). A no-op until the seam exists, so the RED run reaches the cells.
+    my $events = sub { @EVENTS = (); @WARNS = (); $client->{exec} = []; $client->{brief} = []; @Slim::Utils::Timers::KILL_CALLS = (); };
+    my $reset = sub {
+        ok(!$client->{playing} && !defined $main::FAKE_NOW, 'hygiene: no cell left playing set or FAKE_NOW defined');
+        $client->{playing} = 0; $main::FAKE_NOW = undef;
+        $events->();
+        my $unhalt = Plugins::SpotOn::Unified::DaemonManager->can('_clearAudioKeyHalted');
+        $unhalt->($mac) if $unhalt;
+    };
     my $poll  = sub {
         my ($tail) = @_;
         local $Plugins::SpotOn::Unified::Daemon::TAIL = $tail;
@@ -508,6 +532,11 @@ sub marker {
         return;
     };
     my $stops = sub { scalar grep { $_ eq 'exec:stop' } @EVENTS };
+    # $live_off: end of every cell that made the client live or set FAKE_NOW:
+    # playing 0, FAKE_NOW undef, one empty poll so _noteLivePlayback deletes %helperLiveSince.
+    my $live_off = sub { $client->{playing} = 0; $main::FAKE_NOW = undef; $poll->(''); };
+    # $acts: stops / popups / warns since the last $events, as one string.
+    my $acts = sub { join('/', $stops->(), scalar @{ $client->{brief} }, scalar(grep { /refused audio keys/ } @WARNS)) };
     my @haltWarns = (sub { grep { /refused audio keys/ } @WARNS });
 
     # browse_stops_once_per_marker
@@ -541,12 +570,100 @@ sub marker {
     is(scalar @{ $client->{brief} }, 0, 'same_tail_again_does_nothing: no popup');
     is(scalar(grep { /refused audio keys/ } @WARNS), 0, 'same_tail_again_does_nothing: no warn');
 
-    # new_marker_acts_again
+    # second_marker_while_halted (98-05, HARD-03): one halt, one notice. The first
+    # marker acts once; a further marker with a new count and stamp, no live start
+    # in between, does nothing.
     $reset->();
     $poll->($m1 . marker('10:00:12', 5));
-    is($stops->(), 1, 'new_marker_acts_again: one more stop');
-    is(scalar @{ $client->{brief} }, 1, 'new_marker_acts_again: one more popup');
-    is(scalar(grep { /refused audio keys/ } @WARNS), 1, 'new_marker_acts_again: one more warn');
+    is($stops->(), 1, 'second_marker_while_halted: the halting poll stops once');
+    is(scalar @{ $client->{brief} }, 1, 'second_marker_while_halted: the halting poll shows one popup');
+    is(scalar(grep { /refused audio keys/ } @WARNS), 1, 'second_marker_while_halted: the halting poll logs one warn');
+    $events->();
+    $poll->($m1 . marker('10:00:12', 5) . marker('10:00:24', 6));
+    is($stops->(), 0, 'second_marker_while_halted: no further stop');
+    is(scalar @{ $client->{brief} }, 0, 'second_marker_while_halted: no further popup');
+    is(scalar(grep { /refused audio keys/ } @WARNS), 0, 'second_marker_while_halted: no further warn');
+
+    # halted_reset_seam_exists
+    ok(Plugins::SpotOn::Unified::DaemonManager->can('_clearAudioKeyHalted'), 'halted_reset_seam_exists: _clearAudioKeyHalted is there');
+
+    # new_play_halts_again (T-98-11): a live start a poll sees after the halt
+    # (strictly later than the halt time) ends the suppression.
+    $reset->();
+    $main::FAKE_NOW = 1_000_000;
+    my $mA = marker('10:20:00', 5);
+    $poll->($mA);
+    is($acts->(), '1/1/1', 'new_play_halts_again: the first marker acts once');
+    $events->();
+    $client->{playing} = 0;
+    $poll->($mA);
+    $main::FAKE_NOW = 1_000_002;
+    $client->{playing} = 1;
+    $poll->($mA);
+    is($acts->(), '0/0/0', 'new_play_halts_again: the live start itself acts on nothing (same tail)');
+    $poll->($mA . marker('10:20:09', 6));
+    is($acts->(), '1/1/1', 'new_play_halts_again: a further marker after the live start acts once more');
+    $live_off->();
+
+    # same_second_live_does_not_clear: a live start in the same second as the halt does not clear.
+    $reset->();
+    $main::FAKE_NOW = 1_000_000;
+    $poll->($mA);
+    is($acts->(), '1/1/1', 'same_second_live_does_not_clear: the first marker acts once');
+    $events->();
+    $client->{playing} = 1;
+    $poll->($mA);
+    $poll->($mA . marker('10:20:09', 6));
+    is($acts->(), '0/0/0', 'same_second_live_does_not_clear: a live start in the same second leaves the halt in place');
+    $live_off->();
+
+    # live_edge_without_new_marker: a marker line suppressed under the halt never acts later.
+    $reset->();
+    $main::FAKE_NOW = 1_000_000;
+    my ($mL1, $mL2, $mL3) = (marker('10:21:00', 5), marker('10:21:09', 6), marker('10:21:18', 7));
+    $poll->($mL1);
+    is($acts->(), '1/1/1', 'live_edge_without_new_marker: L1 acts once');
+    $events->();
+    $poll->($mL1 . $mL2);
+    is($acts->(), '0/0/0', 'live_edge_without_new_marker: L2 while halted acts 0 times');
+    $main::FAKE_NOW = 1_000_002;
+    $client->{playing} = 1;
+    $poll->($mL1 . $mL2);
+    is($acts->(), '0/0/0', 'live_edge_without_new_marker: the live edge with the same tail acts 0 times');
+    $poll->($mL1 . $mL2 . $mL3);
+    is($acts->(), '1/1/1', 'live_edge_without_new_marker: L3, first seen after the clear, acts once');
+    $live_off->();
+
+    # process_restart_clears: a helper start, stop or shutdown clears the halted state.
+    $reset->();
+    $poll->($mA);
+    is($acts->(), '1/1/1', 'process_restart_clears: the first marker acts once');
+    $events->();
+    Plugins::SpotOn::Unified::DaemonManager::_clearAudioKeyMarks($mac);
+    $poll->($mA . marker('10:20:09', 6));
+    is($acts->(), '1/1/1', 'process_restart_clears: the first marker after a restart acts once');
+
+    # empty_tail_while_halted: an empty tail or a tail without a marker leaves the halted state as it was.
+    $reset->();
+    $poll->($mA);
+    is($acts->(), '1/1/1', 'empty_tail_while_halted: the first marker acts once');
+    $events->();
+    $poll->('');
+    $poll->("noise\nmore noise\n");
+    is($acts->(), '0/0/0', 'empty_tail_while_halted: an empty tail and a tail without a marker act on nothing');
+    $poll->($mA . marker('10:20:09', 6));
+    is($acts->(), '0/0/0', 'empty_tail_while_halted: the halted state is unchanged, the next marker is still suppressed');
+
+    # stamp_variant_while_halted: suppression is keyed by player and halted state, not by the line bytes.
+    $reset->();
+    $poll->($mA);
+    is($acts->(), '1/1/1', 'stamp_variant_while_halted: the first marker acts once');
+    $events->();
+    my $msLine = "[2026-11-18T10:20:01.234Z WARN  librespot_core::audio_key] Spotify refused audio keys for 9 tracks in a row (code 1), playback is paused\n";
+    $poll->($mA . $msLine);
+    is($acts->(), '0/0/0', 'stamp_variant_while_halted: an ms-stamped marker with another count is suppressed');
+    $poll->($mA . $msLine . marker('10:20:30', 5));
+    is($acts->(), '0/0/0', 'stamp_variant_while_halted: a whole-second marker with the first count is suppressed too');
 
     # episode_url_is_browse
     $client->{url} = 'spoton://episode:1234567890abcdefABCDEF';
@@ -666,7 +783,22 @@ sub marker {
 # --- the fork's RUST_LOG lets the marker through --------------------------
 {
     my $daemon = do { local (@ARGV, $/) = ("$project_dir/Plugins/SpotOn/Unified/Daemon.pm"); <> };
-    like($daemon, qr/'spoton=info,librespot=warn'/, "rust_log_lets_the_marker_through: Daemon.pm keeps the 'spoton=info,librespot=warn' filter (89-03 pins the helper side)");
+    # 98-09 (D-08 point 5, D-20): the non-diagnostic filter opens ONE extra target, the fork's session-shutdown
+    # line (`Shutdown: Invalidating session reason=..`); the longest-prefix rule keeps every other librespot_core
+    # info line (`Authenticated as <user>`) out of a normal log.
+    my $rl = qr/'spoton=info,librespot=warn,librespot_core::session::shutdown=info'/;
+    like($daemon, $rl, "rust_log_lets_the_marker_through: Daemon.pm's normal filter is 'spoton=info,librespot=warn,librespot_core::session::shutdown=info' (89-03 pins the helper side)");
+    my ($normal) = $daemon =~ /\$diagMode \? '[^']*' : ('[^']*')/;
+    ok(defined $normal, 'rust_log_target_only: the non-diagnostic RUST_LOG literal is found');
+    unlike($normal // '', qr/librespot_core=|librespot_core,|librespot=(?:info|debug|trace)/, 'rust_log_target_only: no blanket librespot_core or librespot info/debug directive in a normal log (T-98-25)');
+    # D-08 point 2: the plugin version reaches the helper through an env var that exists only around the spawn.
+    like($daemon, qr/\$ENV\{SPOTON_PLUGIN_VERSION\}\s*=\s*\$Plugins::SpotOn::Plugin::VERSION\s*\/\/\s*'unknown'/, 'plugin_version_env: Daemon.pm sets SPOTON_PLUGIN_VERSION from the plugin $VERSION (unknown when unset)');
+    like($daemon, qr/delete \$ENV\{SPOTON_PLUGIN_VERSION\}/, 'plugin_version_env: and deletes it after the spawn');
+    my ($set_at) = $daemon =~ /^(.*?)\$ENV\{SPOTON_PLUGIN_VERSION\}\s*=/s;
+    my ($spawn_at) = $daemon =~ /^(.*?)Proc::Background->new/s;
+    my ($del_at) = $daemon =~ /^(.*?)delete \$ENV\{SPOTON_PLUGIN_VERSION\}/s;
+    ok(defined $set_at && defined $spawn_at && defined $del_at && length($set_at) < length($spawn_at) && length($spawn_at) < length($del_at),
+        'plugin_version_env: set before the spawn, deleted after it');
 }
 
 # --- player strings --------------------------------------------------------

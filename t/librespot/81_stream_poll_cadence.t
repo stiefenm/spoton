@@ -575,6 +575,10 @@ my @halt1 = grep { $_->[1] =~ /refused audio keys/ } @WARN_AT;
 # --- scenario 2: the morning retry. A new marker line 7.7 s before the next watchdog (W0+180).
 my $W3 = $W0 + 180;
 run_until($W3 - 7.7);
+# 98-05 (HARD-03): the first halt suppresses further markers until a fresh live start
+# is seen. The morning retry is a new play of the user, so end the halted state of
+# this helper here (this test pins the poll cadence, not the halted state; 79 pins that).
+Plugins::SpotOn::Unified::DaemonManager::_clearAudioKeyHalted($REFUSED);
 $TAIL_OF{$REFUSED} = "noise\n$marker_line" . marker('09:39:05', 5);
 my $marker2_at = $main::NOW;
 run_until($W0 + 200);

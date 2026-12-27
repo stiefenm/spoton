@@ -41,6 +41,10 @@
 mod connect;  // connect.rs: the LMS event notifier used by unified.rs
 mod browse;   // browse.rs: BrowseHttpSink + serve_track_request used by unified.rs
 mod unified;  // Phase 29: unified Browse+Connect daemon (one process, one port)
+// D-08 (98-09): parser of the librespot-core pin; build.rs includes the same file, the binary
+// itself only reads the result (`SPOTON_FORK_REV`), so `parse` is dead code here on purpose.
+#[allow(dead_code)]
+mod fork_rev;
 
 use std::env;
 use std::process;
@@ -63,6 +67,13 @@ fn helper_version_line(version: &str) -> String {
     format!("[spoton] helper v{} unified", version)
 }
 
+/// 98-09 (D-08 point 1): every log line of the helper carries a millisecond timestamp, so a
+/// report can order helper lines against the plugin's and the rig's clocks. One function for
+/// all three logger branches of `main`, so they cannot drift apart.
+fn configure_logger(b: &mut env_logger::Builder) {
+    b.format_timestamp_millis();
+}
+
 #[derive(Debug, PartialEq)]
 enum Mode {
     Check,
@@ -81,17 +92,21 @@ async fn main() {
         use std::fs::OpenOptions;
         match OpenOptions::new().create(true).append(true).open(&log_path) {
             Ok(file) => {
-                env_logger::Builder::from_default_env()
-                    .target(env_logger::Target::Pipe(Box::new(file)))
-                    .init();
+                let mut b = env_logger::Builder::from_default_env();
+                configure_logger(&mut b);
+                b.target(env_logger::Target::Pipe(Box::new(file))).init();
             }
             Err(e) => {
-                env_logger::init();
+                let mut b = env_logger::Builder::from_default_env();
+                configure_logger(&mut b);
+                b.init();
                 log::warn!("Cannot open SPOTON_LOG_FILE '{}': {} — falling back to stderr", log_path, e);
             }
         }
     } else {
-        env_logger::init();
+        let mut b = env_logger::Builder::from_default_env();
+        configure_logger(&mut b);
+        b.init();
     }
     let args: Vec<String> = env::args().collect();
 
@@ -666,5 +681,87 @@ mod d16_tests {
         let call = production.find("log::info!(\"{}\", helper_version_line(VERSION));").expect("the log call");
         let guard = production[arm..].find("if cache_dir.is_empty()").expect("the cache check") + arm;
         assert!(arm < call && call < guard, "the call sits at the top of the unified arm");
+    }
+}
+
+#[cfg(test)]
+mod d08_logger_tests {
+    use super::*;
+    use log::Log;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The stamp of the first line: `[<date>T<hh:mm:ss.mmm>Z ...`; returns the text between `[` and
+    /// the first space.
+    fn first_stamp(out: &str) -> String {
+        let line = out.lines().next().expect("one log line");
+        let rest = line.strip_prefix('[').expect("the line starts with [");
+        rest.split(' ').next().expect("a stamp").to_string()
+    }
+
+    #[test]
+    fn d08_configured_logger_writes_millisecond_stamps() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut b = env_logger::Builder::new();
+        b.filter_level(log::LevelFilter::Info)
+            .write_style(env_logger::WriteStyle::Never)
+            .target(env_logger::Target::Pipe(Box::new(Sink(buf.clone()))));
+        configure_logger(&mut b);
+        let logger = b.build();
+        logger.log(
+            &log::Record::builder()
+                .args(format_args!("hello"))
+                .level(log::Level::Info)
+                .target("spoton")
+                .build(),
+        );
+        logger.flush();
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let stamp = first_stamp(&out);
+        // 2026-12-25T18:56:06.123Z
+        let b = stamp.as_bytes();
+        assert!(stamp.ends_with('Z'), "stamp {stamp:?} ends with Z");
+        assert_eq!(b[b.len() - 5], b'.', "stamp {stamp:?} has a dot before the millis");
+        assert!(
+            b[b.len() - 4..b.len() - 1].iter().all(|c| c.is_ascii_digit()),
+            "stamp {stamp:?} has three millisecond digits"
+        );
+        assert_eq!(b[b.len() - 8], b':', "stamp {stamp:?} has seconds before the millis");
+    }
+
+    /// Wiring: all three logger branches of `main` go through `configure_logger`, and no plain
+    /// default-format initialiser is left.
+    #[test]
+    fn d08_all_three_logger_branches_use_configure_logger() {
+        let src = include_str!("main.rs");
+        let production = src.split("#[cfg(test)]").next().expect("production part");
+        assert_eq!(
+            production.matches("configure_logger(").count(),
+            4,
+            "the definition and one call per logger branch"
+        );
+        assert_eq!(
+            production.matches("env_logger::init()").count(),
+            0,
+            "no initialiser that skips configure_logger"
+        );
+    }
+
+    #[test]
+    fn d08_configure_logger_sets_millis_precision() {
+        let src = include_str!("main.rs");
+        let production = src.split("#[cfg(test)]").next().expect("production part");
+        assert!(production.contains("format_timestamp_millis()"));
     }
 }

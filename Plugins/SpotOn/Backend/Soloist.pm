@@ -319,11 +319,14 @@ sub _trackFromOnStream {
 
     # 79-60: open the delivered-format read window for this track (once per
     # track: a repeated onStream for the same title - seek, rewind - keeps it).
-    if ($url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)$}) {
+    if ($url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)\z}) {
         my $uri = "spotify:$1:$2";
         eval {
             require Plugins::SpotOn::Soloist::DeliveredFormat;
-            Plugins::SpotOn::Soloist::DeliveredFormat->noteSongStart($self->{mac}, $uri);
+            require Plugins::SpotOn::Soloist::FormatGuard;
+            my $prev = Plugins::SpotOn::Soloist::DeliveredFormat->noteSongStart($self->{mac}, $uri);
+            # 98-06 (HARD-04): the title that just ended is judged against the setting.
+            Plugins::SpotOn::Soloist::FormatGuard->observe($self->{mac}, $prev) if defined $prev;
             1;
         } or $log->warn("DeliveredFormat noteSongStart failed: $@");
     }
@@ -855,7 +858,7 @@ sub streamUrl {
     $client = $client->master if $client->can('master') && $client->master;
 
     if ($kind eq 'browse_proxy') {
-        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)$};
+        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)\z};
         my ($type, $id) = ($1, $2);
 
         require Plugins::SpotOn::Unified::DaemonManager;
@@ -880,7 +883,7 @@ sub streamUrl {
     }
 
     if ($kind eq 'browse_direct') {
-        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)$};
+        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)\z};
         my ($type, $id) = ($1, $2);
 
         require Plugins::SpotOn::Unified::DaemonManager;

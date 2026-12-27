@@ -5,6 +5,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.1-beta.4] - 2026-12-27
+
+**Installing this beta.** This is the fourth beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta4 as an update over 4.2.1beta3. Restart LMS after the update. Each entry below says which backend it is for.
+
+### Fixed
+- **librespot: when Spotify refuses audio keys, SpotOn now stops (or pauses, with Spotify Connect) and shows the message once per stop.** Before, further refused titles could bring the same stop and message again.
+- **Both backends: SpotOn no longer treats a Spotify address with a line break at its end as a valid one.**
+- **Soloist: cleaning up the audio cache no longer holds up LMS when a player's Soloist daemon starts.** It now runs in small steps after the daemon has stopped, and in one go when LMS shuts down.
+
+### Added
+- **Soloist: a warning in the LMS log when Spotify keeps delivering below the player's quality setting.** It comes after three titles in a row, once per start of the player's daemon, and only for titles started from LMS, not from the Spotify app. If Spotify still has the same setting stored, SpotOn sends it once more. Nothing is shown on the player.
+- **More log lines to diagnose problems such as https://github.com/stiefenm/spoton/issues/237.** With librespot, the daemon log now has millisecond time stamps, names the plugin, helper and librespot versions at start, says why a Spotify session ended and how long a refused stream request had waited. With Spotify Connect, the LMS log also records more about pause, seek and title changes.
+
+### Changed
+- **The librespot helper stays version 4.2.1, but it is a new build.** It writes the log lines described above.
+
+### Known issues
+- **librespot: a new try right after such a stop can, in rare cases, go without a new stop and message.** They come with a later try, or after the helper restarts.
+- The known issues of 4.2.1-beta.2 below still apply.
+
 ## [4.2.1-beta.3] - 2026-12-24
 
 **Installing this beta.** This is the third beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta3 as an update over 4.2.1beta2. Restart LMS after the update. The changes are in the Spotify menus and apply to both backends, librespot and Soloist.

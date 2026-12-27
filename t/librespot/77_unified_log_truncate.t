@@ -286,4 +286,34 @@ sub append_file {
         'T2: stderrTail still hides bytes from earlier runs below the start offset');
 }
 
+# T3 (98-11 A2-WR-2): a window that starts in the middle of a line. The poll keys
+# the refused-key marker on the whole line, so a cut line would read as a new one
+# and act a second time.
+{
+    my $file = "$spoton/t3.log";
+    write_file($file, '');
+    my $d = tail_daemon($file);    # start offset 0: this run's own output
+    my $marker = "[2026-12-25T10:00:00.000Z ERROR spoton::unified] [spoton/unified] refused audio keys for 5 tracks in a row\n";
+    my $later  = "[2026-12-25T10:00:01.000Z INFO  spoton::unified] " . ('x' x 60) . "\n";
+    my $filler = ('y' x 99) . "\n";
+    # the window of 8192 bytes starts 20 bytes into the marker line
+    my $rest = 8192 - (length($marker) - 20) - length($later);
+    my $pad  = ($filler x int($rest / 100)) . ('z' x ($rest % 100 - 1)) . "\n";
+    append_file($file, "first line\n" . $marker . $pad . $later);
+    my $tail = $d->stderrTail(8192);
+    unlike($tail, qr/refused audio keys/, 'T3: the cut marker line is not returned');
+    is($tail, $pad . $later, 'T3: the tail starts at the next whole line');
+}
+
+# T4 (98-11 A2-WR-2): a window that starts exactly at a line start keeps that line
+{
+    my $file = "$spoton/t4.log";
+    write_file($file, '');
+    my $d = tail_daemon($file);
+    my $line = ('k' x 99) . "\n";
+    append_file($file, ("j" x 9) . "\n" . $line x 3);
+    is($d->stderrTail(300), $line x 3, 'T4: a whole first line is kept');
+    is($d->stderrTail(299), $line x 2, 'T4: one byte less drops the cut line');
+}
+
 done_testing();

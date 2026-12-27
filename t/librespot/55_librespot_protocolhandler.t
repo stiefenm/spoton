@@ -783,4 +783,70 @@ PERL
         "_backendPrereqState('bogus-value') eq 'librespot' (fail-safe fallback)");
 }
 
+# ============================================================
+# 98-04 (HARD-02): URL checks anchor with \z, so a URL with a newline directly after the id is
+# not accepted as a clean SpotOn URL. ProtocolHandler::canDirectStream holds the :391 site,
+# Backend::Librespot::streamUrl the browse_direct site.
+# ============================================================
+{
+    reset_state();
+    my $client = MockClient->new();
+    $Plugins::SpotOn::Unified::DaemonManager::HELPER = MockHelper->new(port => 4242);
+
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+
+    my $plain = 'spoton://track:' . ('a' x 22);
+    is($pkg->canDirectStream($client, $plain), 'http://192.0.2.7:4242/track/' . ('a' x 22),
+        'HARD-02 ProtocolHandler: plain Browse URL is accepted (direct stream URL)');
+    is($pkg->canDirectStream($client, "$plain\n"), 0,
+        'HARD-02 ProtocolHandler: Browse URL with a newline directly after the id is refused');
+    is($pkg->canDirectStream($client, "spoton://episode:ep9\n"), 0,
+        'HARD-02 ProtocolHandler: episode URL with a trailing newline is refused');
+    is($pkg->canDirectStream($client, ''), 0,
+        'HARD-02 ProtocolHandler: empty URL takes the not-a-SpotOn-URL branch');
+    is($pkg->canDirectStream($client, undef), 0,
+        'HARD-02 ProtocolHandler: undef URL takes the not-a-SpotOn-URL branch');
+
+    my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
+    is($be->streamUrl($client, $plain, 'browse_direct'), 'http://192.0.2.7:4242/track/' . ('a' x 22),
+        'HARD-02 Backend::Librespot: plain Browse URL is accepted by browse_direct');
+    is($be->streamUrl($client, "$plain\n", 'browse_direct'), undef,
+        'HARD-02 Backend::Librespot: browse_direct refuses a URL with a newline directly after the id');
+    is($be->streamUrl($client, '', 'browse_direct'), undef,
+        'HARD-02 Backend::Librespot: browse_direct refuses an empty URL');
+    is($be->streamUrl($client, "$plain\n", 'browse_proxy'), undef,
+        'HARD-02 Backend::Librespot: browse_proxy refuses a URL with a newline directly after the id');
+    is(scalar(grep { /uninitialized/ } @w), 0,
+        'HARD-02 ProtocolHandler: no uninitialized-value warning for the empty/undef URL cells')
+        or diag(join('', @w));
+}
+
+# 98-04 (HARD-02), second ProtocolHandler entry point: canDirectStream's own :391 check is shadowed
+# by the backend's browse_direct check (both must refuse), so the mutation proof of the module uses
+# onStream, whose url check is the only gate in front of the role's control('track', ...).
+{
+    reset_state();
+    require Plugins::SpotOn::Backend::Librespot;
+    my $client = MockClient->new();
+    my @ctl;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Backend::Librespot::control = sub { my $self = shift; push @ctl, [@_]; return };
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+
+    my $plain = 'spoton://track:' . ('h' x 22);
+    for my $case ([ "$plain",                  1, 'plain Browse URL reaches the role'],
+                  [ "$plain\n",                0, 'URL with a newline directly after the id does not reach the role'],
+                  [ "spoton://episode:ep9\n",  0, 'episode URL with a trailing newline does not reach the role'],
+                  [ '',                        0, 'empty URL does not reach the role']) {
+        my ($u, $want, $name) = @$case;
+        @ctl = ();
+        my $song = MockSong->new(client => $client, track => MockTrack->new(url => $u));
+        $pkg->onStream($client, $song);
+        is(scalar(@ctl), $want, "HARD-02 ProtocolHandler: onStream - $name");
+    }
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 ProtocolHandler: onStream raises no uninitialized-value warning') or diag(join('', @w));
+}
+
 done_testing();

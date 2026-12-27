@@ -73,7 +73,7 @@ What SpotOn does: after 5 titles in a row that Spotify refused, it stops (Browse
 - A Squeezebox with a screen: on its screen.
 - Default skin with a player without a screen, for example squeezelite: no message anywhere. Check the SpotOn status page, which lists the refusal (see below).
 
-Pressing play tries once more; if that title is refused again, SpotOn stops again at once. On a Spotify Connect player, resume playback from the Spotify app: Play on the LMS side does nothing there. The SpotOn status page shows:
+Pressing play tries once more; if that title is refused again, SpotOn normally stops again at once. On a Spotify Connect player, resume playback from the Spotify app: Play on the LMS side does nothing there. The SpotOn status page shows:
 
 > Account abcd**** cannot play with librespot: Spotify refuses its audio keys. Select the Soloist backend in the SpotOn settings. (AesKeyError 0x0001)
 

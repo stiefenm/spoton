@@ -2287,5 +2287,31 @@ sub rr_handed_off {
     unlike($src, qr/\$isSoloist\s*&&\s*\$class->_lazyIdleHelper/, 'IN-01: the dead-branch drop has no backend-name test');
 }
 
+# ============================================================
+# 98-04 (HARD-02): the lazyResume record of the idle stop is written only for a Browse title whose url
+# anchors with \z; a url with a newline directly after the id leaves the record at 0 (a stopped
+# controller asks for nothing), a plain url keeps the hash, an empty url writes no record at all.
+# ============================================================
+{
+    my $mac = 'aa:98:04:00:00:01';
+    my $c = cr01_world($mac, url => "$CR_URL\n");
+    cr01_idle_stop();
+    ok($c->isStopped, 'HARD-02 DaemonManager setup: the idle stop ran (owner stopped)');
+    my $rec = $c->pluginData('lazyResume');
+    ok(defined $rec && !ref $rec && $rec == 0,
+        'HARD-02 DaemonManager: a url with a newline directly after the id leaves lazyResume at 0');
+
+    $mac = 'aa:98:04:00:00:02';
+    $c = cr01_world($mac);
+    cr01_idle_stop();
+    is(ref($c->pluginData('lazyResume')), 'HASH', 'HARD-02 DaemonManager: the plain url keeps the lazyResume record');
+
+    $mac = 'aa:98:04:00:00:03';
+    $c = cr01_world($mac, url => '');
+    cr01_idle_stop();
+    ok(!$c->pluginData('lazyResume'), 'HARD-02 DaemonManager: an empty url takes the not-a-SpotOn-title branch (no record)');
+    is(scalar(@Slim::Utils::Log::WARNS), 0, 'HARD-02 DaemonManager: no warning for the empty url') or diag(join(' | ', @Slim::Utils::Log::WARNS));
+}
+
 clear_world();
 done_testing();

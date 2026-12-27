@@ -266,7 +266,7 @@ sub control {
         # direct (strm pcmsamplesize) paths.
         my $url  = $args{url} // '';
         my $song = $args{song};
-        if ($song && $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+        if ($song && $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z}) {
             my $track = $song->track;
             if ($track) {
                 $track->samplesize(16) if $track->can('samplesize');
@@ -326,7 +326,7 @@ sub streamUrl {
     my $port   = ($helper && $helper->alive) ? $helper->_streamPort : undef;
 
     if ($kind eq 'browse_direct') {
-        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)$};
+        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)\z};
         my ($contentType, $trackId) = ($1, $2);
         return undef unless $port;
         if ($client->isSynced()) {
@@ -368,7 +368,7 @@ sub streamUrl {
     }
 
     if ($kind eq 'browse_proxy') {
-        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)$};
+        return undef unless $url && $url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)\z};
         my ($contentType, $trackId) = ($1, $2);
         # No daemon/port -> undef; ProtocolHandler::new logs the
         # "Browse URL but no active unified daemon" line once (84-08).

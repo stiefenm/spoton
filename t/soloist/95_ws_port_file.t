@@ -53,6 +53,17 @@ is_deeply([ $W->can('readPort')->($file) ], [], 'readPort: non-decimal content -
 put($file, '');
 is_deeply([ $W->can('readPort')->($file) ], [], 'readPort: empty file -> empty list');
 
+# 98-07 (release IN-02): Time::HiRes::stat can answer the empty list for a handle (a platform or filesystem without
+# the sub-second variant); the core stat decides then, not "no port file"
+{
+    put($file, "45678\n");
+    no warnings 'redefine';
+    local *Time::HiRes::stat = sub { () };
+    my ($p, $i) = $W->can('readPort')->($file);
+    is($p, 45678, 'readPort: an empty Time::HiRes::stat falls back to the core stat and still returns the port');
+    like($i // '', qr/\A\d+:\d+:6:\d+:45678\z/, 'readPort: and the identity is built from the core stat (integer mtime)');
+}
+
 {
     my $sub = catfile($dir, 'adir');
     mkdir $sub or die $!;

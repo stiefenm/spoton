@@ -1672,6 +1672,12 @@ sub _fire_last_timer {
         is($daemon->stderrTail(8192), "fresh line\n",
             '74b-04: stderrTail returns the new content after a truncate (offset clamped to the file size)');
 
+        # 98-11 RR1-IN-4: same window rule as Unified::Daemon's copy
+        $daemon->_stderrStartOffset(0);
+        open($o, '>', $file) or die; print $o "first line\nsecond line\n"; close($o);
+        is($daemon->stderrTail(15), "second line\n", '98-11 RR1-IN-4: a window that starts mid-line drops that partial line');
+        is($daemon->stderrTail(12), "second line\n", '98-11 RR1-IN-4: a window at a line start keeps its line');
+
         # _parseExpiryDays shares the clamp
         no warnings 'once';
         *Plugins::SpotOn::Plugin::SPOTON_CACHE_VERSION = sub { 1 };
@@ -2330,7 +2336,7 @@ sub _fire_last_timer {
     sub new   { bless { alive => 1, sig => [] }, shift }
     sub alive { $_[0]{alive} }
     sub pid   { 99999 }
-    sub die   { my $s = shift; push @{ $s->{sig} }, @_ ? @_ : 'DEFAULT'; return 0; }
+    sub die   { my $s = shift; push @{ $s->{sig} }, @_ ? @_ : 'DEFAULT'; $s->{alive} = 0 if $s->{dies}; return 0; }
     sub autoterminate { 0 }
     sub write_handle { undef }
 }
@@ -2468,7 +2474,9 @@ sub _fire_last_timer {
         $mk->($_, 100, $now - 500) for @strict;
         my %keep = (
             C1 => [ "$root/ab/" . $pid->('ab', 3) . '.tmp', "$root/ab/" . $pid->('ab', 4) ],
-            C2 => [ "$root/ab/" . uc($pid->('ab', 255)) . '.file' ],
+            C2 => [ "$root/ab/" . uc($pid->('ab', 255)) . '.file',
+                    # 98-07 (D-14 pt6, mutant C2): a lower-case prefix with an UPPER-case tail
+                    "$root/ab/ab" . uc(substr($pid->('ab', 255), 2)) . '.file' ],
             C3 => [ "$root/ab/" . substr($pid->('ab', 5), 1) . '.file', "$root/ab/" . $pid->('ab', 6) . '0.file' ],
             C4 => [ "$root/ab/" . $pf->('cd', 5) ],
             C5 => [ "$root/zz/" . $pf->('ab', 6), "$root/abc/" . $pf->('ab', 7) ],
@@ -2481,7 +2489,7 @@ sub _fire_last_timer {
         is_deeply(\@r, [ 2, 200, 0 ], 'j58 prune: C0 exactly the two strict files are deleted, limit 1');
         my %why = (
             C1 => 'a .tmp name and a bare 40-hex name survive',
-            C2 => 'an upper-case id survives',
+            C2 => 'an upper-case id, and an upper-case tail after a lower-case prefix, survive',
             C3 => 'a 39-hex and a 41-hex .file name survive',
             C4 => 'a name whose prefix differs from its dir survives',
             C5 => 'files in a non-hex dir and in a 3-char dir survive',
@@ -2587,20 +2595,321 @@ sub _fire_last_timer {
             'j58 prune: G4 budget gone at the first check still deletes exactly the oldest file');
     }
 
-    # ---- F: wiring in start(), source pins
+    # ---- H: 98-07 (D-14 pt1/pt2): one summary WARN for failed unlinks, one line for a symlinked root
+    {
+        no warnings 'redefine';
+        my ($player, $pc, $root) = $fresh->();
+        my @f = map { "$root/ab/" . $pf->('ab', $_) } 1 .. 5;
+        $mk->($f[$_], $K, $now - 500 + $_ * 10) for 0 .. 4;
+        @Slim::Utils::Log::logged = ();
+        my @r;
+        {
+            local *Plugins::SpotOn::Unified::SoloistDaemon::_unlinkFile = sub { $! = 13; return 0 };
+            @r = $call->($pc, 1);
+        }
+        my @sum  = grep { defined $_ && /cache prune could not delete 5 file\(s\)/ } @Slim::Utils::Log::logged;
+        my @each = grep { defined $_ && /cannot prune cache file/ } @Slim::Utils::Log::logged;
+        is_deeply(\@r, [ 0, 0, 1 ], 'j58 prune: H1 five failed unlinks: nothing deleted, incomplete is 1 (still over the limit)');
+        is(scalar(@sum), 1, 'j58 prune: H2 exactly one summary WARN with the count');
+        like($sum[0] // '', qr/under \Q$root\E .*first error: .*\S/, 'j58 prune: H3 the summary names the root and the first error text');
+        is(scalar(@each), 0, 'j58 prune: H4 no per-file WARN');
+        ok((scalar(grep { -e $_ } @f) == 5), 'j58 prune: H5 all five files are still there');
+
+        # a run that deletes everything logs no summary WARN
+        ($player, $pc, $root) = $fresh->();
+        $mk->("$root/ab/" . $pf->('ab', 1), $K, $now - 100);
+        @Slim::Utils::Log::logged = ();
+        @r = $call->($pc, 1);
+        is(scalar(grep { defined $_ && /could not delete/ } @Slim::Utils::Log::logged), 0, 'j58 prune: H6 a clean run logs no failure summary');
+
+        # symlinked root: one line, nothing deleted
+        my $pc2      = tempdir(CLEANUP => 1);
+        my $outside2 = tempdir(CLEANUP => 1);
+        my $victim   = "$outside2/ab/" . $pf->('ab', 4);
+        $mk->($victim, $K, $now - 800);
+        symlink($outside2, "$pc2/cache") or die "symlink: $!";
+        @Slim::Utils::Log::logged = ();
+        my @r2 = $call->($pc2, 1);
+        my @sl = grep { defined $_ && /cache prune skipped: .* is a symlink/ } @Slim::Utils::Log::logged;
+        is(scalar(@sl), 1, 'j58 prune: H7 a symlinked cache root logs exactly one skipped line');
+        like($sl[0] // '', qr/\Q$pc2\E\/cache/, 'j58 prune: H8 the line names the root');
+        ok(eq_array(\@r2, [ 0, 0, 0 ]) && -e $victim, 'j58 prune: H9 nothing behind the link is deleted');
+    }
+
+    # ---- I: 98-07 (D-14 pt3, release IN-01): the prune leaves the demand start
+    {
+        no warnings 'redefine';
+        my $MIB    = 1024 * 1024;
+        my $SLICE  = \&Plugins::SpotOn::Unified::SoloistDaemon::_pruneSlice;
+        my $isSlice = sub { grep { ref($_->[2]) eq 'CODE' && $_->[2] == $SLICE } @Slim::Utils::Timers::TIMERS };
+        my $mkd = sub {
+            my ($mac, $pc, $alive) = @_;
+            my $d = bless [], $CLS;
+            $d->mac($mac);
+            my $p = Test::SlowProc->new;
+            $p->{alive} = $alive ? 1 : 0;
+            $d->_proc($p);
+            $d->_pruneCacheDir($pc) if defined $pc && $d->can('_pruneCacheDir');
+            return ($d, $p);
+        };
+        # a player cache of N sparse files of 600 MiB (limit 1024 MiB: the oldest go first)
+        my $big = sub {
+            my ($n) = @_;
+            my ($player, $pc, $root) = $fresh->();
+            my @f = map { "$root/ab/" . $pf->('ab', $_) } 1 .. $n;
+            $mk->($f[$_ - 1], 600 * $MIB, $now - 1000 + $_ * 10) for 1 .. $n;
+            return ($player, $pc, \@f);
+        };
+        my $left = sub { scalar(grep { -e $_ } @{ $_[0] }) };
+
+        ok(defined &Plugins::SpotOn::Unified::SoloistDaemon::_pruneSlice, 'I0 _pruneSlice exists');
+        is($CLS->can('SOLOIST_PRUNE_SLICE_S') ? $CLS->SOLOIST_PRUNE_SLICE_S : undef, 0.25, 'I0 SOLOIST_PRUNE_SLICE_S is 0.25');
+
+        # ---- stop with SYNC unset: a slice timer once the process is gone, not before
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(3);
+            my ($d, $p) = $mkd->('aa:bb:cc:dd:98:01', $pc, 1);
+            my $cb = 0;
+            $d->stop(onGone => sub { $cb++ });
+            is(scalar($isSlice->()), 0, 'I1 no slice timer while the process still exits');
+            is($left->($f), 3, 'I1 nothing deleted while the process still exits');
+            $p->{alive} = 0;
+            Slim::Utils::Timers::fire_due(Time::HiRes::time() + 3);
+            is($cb, 1, 'I2 the caller onGone ran once');
+            is(scalar($isSlice->()), 1, 'I2 one slice timer is set once the process is gone');
+            is($left->($f), 3, 'I2 and nothing is deleted before that timer fires');
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+
+        # ---- the slice: bounded per slice by SOLOIST_PRUNE_SLICE_S, re-arms, ends at the run budget
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(5);
+            my ($d) = $mkd->('aa:bb:cc:dd:98:02', $pc, 0);
+            $d->stop;
+            is(scalar($isSlice->()), 1, 'stop_without_callback_prunes: a stop without callback sets a slice timer once the process is gone');
+            is($left->($f), 5, 'stop_without_callback_prunes: and nothing dies before that timer fires');
+            my $v = 0;
+            local *Time::HiRes::time = sub { return $v += 0.3 };
+            Slim::Utils::Timers::fire_due(1e12);
+            is($left->($f), 4, 'I3 the first slice deleted one file (a 0.25 s slice is over after the first unlink)');
+            is(scalar($isSlice->()), 1, 'I3 and re-armed itself');
+            my $n = 0;
+            while ($isSlice->() && $n++ < 20) { Slim::Utils::Timers::fire_due(1e12) }
+            ok($n < 20, 'I4 the re-arming ends (the run budget is used)');
+            ok($left->($f) >= 1 && $left->($f) < 4, 'I4 further slices deleted more, but the run stopped at the budget with files left');
+            is(scalar($isSlice->()), 0, 'I4 no slice timer left after the run');
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(3);
+            my ($d) = $mkd->('aa:bb:cc:dd:98:03', $pc, 0);
+            $d->stop;
+            my $n = 0;
+            while ($isSlice->() && $n++ < 20) { Slim::Utils::Timers::fire_due(1e12) }
+            is($left->($f), 1, 'I5 an ordinary clock: the slices bring the cache under the limit (one 600 MiB file of three left)');
+            is(scalar($isSlice->()), 0, 'I5 and stop re-arming once under the limit');
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+
+        # ---- 98-11 A2-IN-2: one summary line per run, not one per slice
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(5);
+            my ($d) = $mkd->('aa:bb:cc:dd:98:14', $pc, 0);
+            my @lines;    # one entry per summary line (INFOLOG is compiled out here)
+            local *Plugins::SpotOn::Unified::SoloistDaemon::_logPruned = sub { push @lines, [@_] if $_[1] || $_[3] };
+            $d->stop;
+            my $v = 0;
+            local *Time::HiRes::time = sub { return $v += 0.3 };
+            my $n = 0;
+            while ($isSlice->() && $n++ < 20) { Slim::Utils::Timers::fire_due(1e12) }
+            my $gone = 5 - $left->($f);
+            ok($gone >= 2, 'a2_in_2: the run took more than one slice');
+            is(scalar(@lines), 1, 'a2_in_2: a sliced run writes one summary line');
+            is_deeply([ @{ $lines[-1] || [] }[1 .. 3] ], [ $gone, $gone * 600 * $MIB, 1 ],
+                'a2_in_2: with the sum of files and bytes of the run, still over the limit');
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+
+        # ---- never under a live daemon
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(3);
+            my ($d) = $mkd->('aa:bb:cc:dd:98:04', $pc, 0);
+            $d->stop;
+            is(scalar($isSlice->()), 1, 'I6 a slice is pending');
+            local $Plugins::SpotOn::Unified::SoloistDaemon::liveCacheDir{$pc} = 4242;
+            Slim::Utils::Timers::fire_due(1e12);
+            is($left->($f), 3, 'I6 a slice that finds a live daemon for its cache dir deletes nothing');
+            is(scalar($isSlice->()), 0, 'I6 and does not re-arm');
+            # a stop while another daemon of that cache dir is alive sets no slice timer at all
+            my ($d2) = $mkd->('aa:bb:cc:dd:98:05', $pc, 0);
+            $d2->stop;
+            is(scalar($isSlice->()), 0, 'I7 a stop while another daemon of the cache dir is alive sets no slice timer');
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+
+        # ---- a start kills the pending slice (any object of that cache dir)
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(3);
+            my ($d) = $mkd->('aa:bb:cc:dd:98:06', $pc, 0);
+            $d->stop;
+            is(scalar($isSlice->()), 1, 'I8 a slice is pending');
+            my $cancel = $CLS->can('_cancelPruneSlice'); $cancel->($pc) if $cancel;
+            is(scalar($isSlice->()), 0, 'I8 _cancelPruneSlice (the start path) kills it');
+            Slim::Utils::Timers::fire_due(1e12);
+            is($left->($f), 3, 'I8 and nothing is deleted afterwards');
+        }
+
+        # ---- second stop: exactly one pending slice
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my ($player, $pc, $f) = $big->(3);
+            my ($d1) = $mkd->('aa:bb:cc:dd:98:07', $pc, 0);
+            my ($d2) = $mkd->('aa:bb:cc:dd:98:08', $pc, 0);
+            $d1->stop; $d2->stop;
+            is(scalar($isSlice->()), 1, 'second_stop_one_slice_timer: two stops of the same cache dir leave one pending slice');
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+
+        # ---- stop before any start: nothing
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 0;
+            my $calls = 0;
+            local *Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache = sub { $calls++; return (0, 0, 0) };
+            my ($d) = $mkd->('aa:bb:cc:dd:98:09', undef, 0);
+            my $cb = 0;
+            $d->stop(onGone => sub { $cb++ });
+            is($calls, 0, 'stop_before_start_prunes_nothing: no prune call');
+            is(scalar($isSlice->()), 0, 'stop_before_start_prunes_nothing: no slice timer');
+            is($cb, 1, 'stop_before_start_prunes_nothing: the caller onGone ran once');
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 1;
+            local $Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone;
+            my ($d2) = $mkd->('aa:bb:cc:dd:98:10', undef, 1);
+            $d2->stop;
+            is($calls, 0, 'stop_before_start_prunes_nothing: also under SYNC no prune call');
+            ok(!$Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone, 'stop_before_start_prunes_nothing: a no-op stop does not use up the once-per-process prune');
+        }
+
+        # ---- SYNC (permanent shutdown): one synchronous prune in onGone, before the caller's callback, no timer
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 1;
+            local $Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone;
+            my ($player, $pc, $f) = $big->(3);
+            my ($d, $p) = $mkd->('aa:bb:cc:dd:98:11', $pc, 1);
+            $p->{dies} = 1;    # the blocking die ends it
+            my $seen;
+            $d->stop(onGone => sub { $seen = $left->($f) });
+            is($seen, 1, 'I9 under SYNC the prune ran synchronously before the caller onGone (one 600 MiB file left of three)');
+            is(scalar($isSlice->()), 0, 'I9 under SYNC no slice timer is set');
+            ok($Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone, 'I9 the once-per-process flag is set');
+        }
+
+        # ---- once per LMS process: two players' stops at shutdown, one synchronous prune
+        {
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = 1;
+            local $Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone;
+            my ($pA, $pcA, $fA) = $big->(3);
+            my ($pB, $pcB, $fB) = $big->(3);
+            my $calls = 0;
+            my $orig = \&Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache;
+            local *Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache = sub { $calls++; return $orig->(@_) };
+            my ($dA, $qA) = $mkd->('aa:bb:cc:dd:98:12', $pcA, 1);
+            my ($dB, $qB) = $mkd->('aa:bb:cc:dd:98:13', $pcB, 1);
+            $_->{dies} = 1 for $qA, $qB;
+            $dA->stop; $dB->stop;
+            is($calls, 1, 'sync_prune_once_per_process: one synchronous prune call in total');
+            is($left->($fA), 1, 'sync_prune_once_per_process: the first cache was pruned');
+            is($left->($fB), 3, 'sync_prune_once_per_process: the second stays for the next ordinary stop');
+            is(scalar($isSlice->()), 0, 'sync_prune_once_per_process: no slice timer');
+        }
+    }
+
+    # ---- K: 98-11 A2-IN-3: the one shutdown prune is not used up by a player that needs none
+    {
+        my $MIB = 1024 * 1024;
+        @Slim::Utils::Timers::TIMERS = ();
+        local $Plugins::SpotOn::Unified::ProcStop::SYNC = 1;
+        local $Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone;
+        my ($pA, $pcA, $rootA) = $fresh->();
+        my @fA = ("$rootA/ab/" . $pf->('ab', 1));
+        $mk->($fA[0], 600 * $MIB, $now - 900);
+        my ($pB, $pcB, $rootB) = $fresh->();
+        my @fB = map { "$rootB/ab/" . $pf->('ab', $_) } 1 .. 3;
+        $mk->($fB[$_ - 1], 600 * $MIB, $now - 1000 + $_ * 10) for 1 .. 3;
+        for my $pair ([ 'aa:bb:cc:dd:13:01', $pcA ], [ 'aa:bb:cc:dd:13:02', $pcB ]) {
+            my $d = bless [], $CLS;
+            $d->mac($pair->[0]);
+            my $p = Test::SlowProc->new;
+            $p->{dies} = 1;
+            $d->_proc($p);
+            $d->_pruneCacheDir($pair->[1]);
+            $d->stop;
+        }
+        is(scalar(grep { -e $_ } @fA), 1, 'a2_in_3: the player under the limit keeps its file');
+        is(scalar(grep { -e $_ } @fB), 1, 'a2_in_3: the player over the limit is still pruned at this shutdown');
+        ok($Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone, 'a2_in_3: and now the one prune is used up');
+    }
+
+    # ---- J: 98-11 A2-IN-1: ProcStop runs onGone although the process still lives
+    {
+        no warnings 'redefine';
+        for my $sync (1, 0) {
+            my $how = $sync ? 'SYNC' : 'giving up';
+            @Slim::Utils::Timers::TIMERS = ();
+            local $Plugins::SpotOn::Unified::ProcStop::SYNC = $sync;
+            local $Plugins::SpotOn::Unified::SoloistDaemon::syncPruneDone;
+            my $calls = 0;
+            local *Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache = sub { $calls++; return (0, 0, 0) };
+            my $pc = "$cache_dir/a2in1-$sync";
+            my $d = bless [], $CLS;
+            $d->mac("aa:bb:cc:dd:11:0$sync");
+            my $p = Test::SlowProc->new;    # no signal ends it
+            $d->_proc($p);
+            $d->_pruneCacheDir($pc);
+            local $Plugins::SpotOn::Unified::SoloistDaemon::liveCacheDir{$pc} = Scalar::Util::refaddr($p);
+            my $cb = 0;
+            $d->stop(onGone => sub { $cb++ });
+            my $n = 0;
+            while (!$cb && @Slim::Utils::Timers::TIMERS && $n++ < 20) { Slim::Utils::Timers::fire_due(1e12) }
+            is($cb, 1, "a2_in_1 $how: onGone ran with the process still alive");
+            ok($Plugins::SpotOn::Unified::SoloistDaemon::liveCacheDir{$pc}, "a2_in_1 $how: the live mark of that process stays");
+            my $slices = grep { ref($_->[2]) eq 'CODE' && $_->[2] == \&Plugins::SpotOn::Unified::SoloistDaemon::_pruneSlice } @Slim::Utils::Timers::TIMERS;
+            is($calls + $slices, 0, "a2_in_1 $how: nothing is pruned under the live process");
+            @Slim::Utils::Timers::TIMERS = ();
+        }
+    }
+
+    # ---- F: wiring in start(), source pins (98-07: start no longer prunes)
     {
         open(my $fh, '<', "$project_dir/Plugins/SpotOn/Unified/SoloistDaemon.pm") or die $!;
         my $src = do { local $/; <$fh> };
         close($fh);
         my ($body) = $src =~ /(\nsub start \{.*?)(?=\n(?:# [^\n]*\n)*sub \w)/s;
+        ok(defined $body && $body !~ /_pruneSoloistCache\(/ && $body !~ /_pruneSlice\(/,
+            'j58 prune: F1 start() never calls the prune (D-14 pt3)');
         my $ok = 0;
-        if (defined $body && $body =~ /\$self->_pruneSoloistCache\(\s*\$cacheDir\s*,\s*SOLOIST_CACHE_LIMIT_MB\s*\*\s*1024\s*\*\s*1024\s*,\s*SOLOIST_PRUNE_BUDGET_S\s*\)/) {
+        if (defined $body && $body =~ /_cancelPruneSlice\(\s*\$cacheDir\s*\)/) {
             my $at = $-[0];
-            $ok = rindex(substr($body, 0, $at), 'eval {') >= 0
-               && index($body, 'cacheDirForClient(') >= 0 && index($body, 'cacheDirForClient(') < $at
-               && index($body, '_spawnArgs(') > $at ? 1 : 0;
+            $ok = index($body, '_spawnArgs(') > $at ? 1 : 0;
         }
-        ok($ok, 'j58 prune: F1 start() calls _pruneSoloistCache($cacheDir, limit in bytes, budget) inside an eval, after cacheDirForClient and before _spawnArgs');
+        ok($ok, 'j58 prune: F3 start() cancels a pending slice of its cache dir before the spawn');
+        ok(defined $body && $body =~ /_pruneCacheDir\(\s*\$cacheDir\s*\)/ && $body =~ /\$liveCacheDir\{\s*\$cacheDir\s*\}\s*=/,
+            'j58 prune: F4 start() records the cache dir and marks it live after the spawn');
 
         my ($sbody) = $src =~ /(\nsub smokeTest \{.*?\n\}\n)/s;
         ok(defined $sbody && $sbody =~ /_spawnArgs\(/ && $sbody !~ /_pruneSoloistCache/,

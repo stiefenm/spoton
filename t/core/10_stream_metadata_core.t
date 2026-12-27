@@ -143,8 +143,14 @@ sub set {
 
 sub client {
     my (\$self, \$client) = \@_;
-    my \$client_id = ref \$client ? "\$client" : (\$client // 'default');
+    my \$client_id = ref \$client ? \$client->id : (\$client // 'default');
     return bless { _ns => \$self->{_ns} . '_client_' . \$client_id }, 'Slim::Utils::Prefs';
+}
+
+# reset_store: wipe every namespace, put the seeded server namespace back to its seed (98-01, D-21)
+sub reset_store {
+    %_store = ();
+    %_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
 }
 
 sub setChange { }

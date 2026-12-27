@@ -2444,6 +2444,26 @@ static void _serve_seek_keep(pending_conn_t *p, int client_fd) {
     }
 }
 
+/* 98-10 D-16 (95-15 IN-03): a request number field. `start` is the first char after `ff=` / `ms=`. Returns 1 only when at
+ * least one digit starts right at `start` (no space, no sign) and the number ends at a space, `&`, CR, LF or the end of
+ * the buffer; `*out` is then the value (strtol saturates on overflow, the callers cap it). Anything else (`5abc`, ` 5`,
+ * `+5`, `-5`, `5.5`, an empty field) returns 0 and leaves `*out` alone. The model of a strict parse: _vsink_ms_src. */
+static int _parse_uint_field(const char *start, long *out) {
+    if (start == NULL || start[0] < '0' || start[0] > '9') {
+        return 0;
+    }
+    char *end = NULL;
+    long v = strtol(start, &end, 10);
+    if (end == start) {
+        return 0;
+    }
+    if (*end != ' ' && *end != '&' && *end != '\r' && *end != '\n' && *end != '\0') {
+        return 0;
+    }
+    *out = v;
+    return 1;
+}
+
 /* Serves the request in `p` if it is a complete control request; returns 1 if
  * it was one (served and closed), 0 otherwise (a stream request or an unread
  * head: untouched). The one classification the settle, the in-place newcomer
@@ -2470,9 +2490,9 @@ static void _serve_near_end(pending_conn_t *p, int client_fd) {
     {
         const char *eol = strstr(p->buf, "\r\n");
         const char *hit = strstr(p->buf, "ms=");
-        if (hit != NULL && (eol == NULL || hit < eol)) {
-            ms = strtol(hit + 3, NULL, 10);
-            if (ms < 0) ms = 0;
+        long v;
+        if (hit != NULL && (eol == NULL || hit < eol) && _parse_uint_field(hit + 3, &v)) {
+            ms = v;
             if (ms > 20000) ms = 20000;
         }
     }
@@ -2480,9 +2500,9 @@ static void _serve_near_end(pending_conn_t *p, int client_fd) {
     {
         const char *eol = strstr(p->buf, "\r\n");
         const char *hit = strstr(p->buf, "ff=");
-        if (hit != NULL && (eol == NULL || hit < eol)) {
-            ff = strtol(hit + 3, NULL, 10);
-            if (ff < 0) ff = 0;
+        long v;
+        if (hit != NULL && (eol == NULL || hit < eol) && _parse_uint_field(hit + 3, &v)) {
+            ff = v;
             if (ff > NEAR_END_FF_MS_MAX) ff = NEAR_END_FF_MS_MAX;
         }
     }
@@ -2541,7 +2561,8 @@ static void _serve_near_end(pending_conn_t *p, int client_fd) {
  * like /near-end; the sink is read and changed under g_ring.lock exactly as in _early_end_check.
  * Reply (one line, also the timed debug-trace line `[fakepulse <ts>] top-up: <body>` that extract-run and LEAD_95_15
  * read -- keep both word forms): `applied=<ms> asked=<ms>` or `refused reason=<young_stream|no_client|bad_request>
- * asked=<ms>`. A missing, empty, non-numeric, zero or negative ff is bad_request (asked=0). */
+ * asked=<ms>`. A missing, empty, non-numeric, zero or negative ff is bad_request (asked=0), and so is one with garbage
+ * around the digits (`5abc`, ` 5`, `+5`: 98-10 D-16, see _parse_uint_field). The trace line (not the reply) ends with ` raw=<ff as asked>`. */
 static void _serve_top_up(pending_conn_t *p, int client_fd) {
     if (!p->from_loopback) {
         static const char forbidden_resp[] =
@@ -2554,16 +2575,15 @@ static void _serve_top_up(pending_conn_t *p, int client_fd) {
         return;
     }
     long ff = 0;
+    long raw = 0;   /* the value as asked, before the cap: only the trace line shows it */
     {
         const char *eol = strstr(p->buf, "\r\n");
         const char *hit = strstr(p->buf, "ff=");
-        if (hit != NULL && (eol == NULL || hit < eol)) {
-            char *end = NULL;
-            long v = strtol(hit + 3, &end, 10);
-            if (end != hit + 3 && v > 0) {
-                ff = v;
-                if (ff > NEAR_END_FF_MS_MAX) ff = NEAR_END_FF_MS_MAX;
-            }
+        long v;
+        if (hit != NULL && (eol == NULL || hit < eol) && _parse_uint_field(hit + 3, &v) && v > 0) {
+            raw = v;
+            ff = v;
+            if (ff > NEAR_END_FF_MS_MAX) ff = NEAR_END_FF_MS_MAX;
         }
     }
     char body[120];
@@ -2606,11 +2626,17 @@ static void _serve_top_up(pending_conn_t *p, int client_fd) {
     close(p->fd);
     p->fd = -1;
     p->len = 0;
-    BOUNDARY("top_up: %s", body);
+    /* 98-10 D-16: the trace form is the reply line plus ` raw=<n>` (the uncapped ff), never the reply itself (Control parses
+     * the reply); 95.1 IN-06 b: no trailing newline in the BOUNDARY argument (the macro adds its own). */
+    char tline[160];
+    size_t tlen = strlen(body);
+    if (tlen > 0 && body[tlen - 1] == '\n') tlen--;
+    snprintf(tline, sizeof(tline), "%.*s raw=%ld", (int)tlen, body, raw);
+    BOUNDARY("top_up: %s", tline);
     if (g_debug_trace) {
         char _ts[32];
         _trace_ts(_ts, sizeof(_ts));
-        fprintf(stderr, "[fakepulse %s] top-up: %s", _ts, body);
+        fprintf(stderr, "[fakepulse %s] top-up: %s\n", _ts, tline);
     }
 }
 
@@ -8943,6 +8969,98 @@ static void _test_tu_bad_request(pa_stream *s, int port, int *failures) {
     _test_ee_cleanup(s, port);
 }
 
+/* 98-10 D-16 (95-15 IN-03): a number field of /top-up and /near-end must start right after `=` and end at a space, `&`,
+ * CR, LF or the end of the buffer. Garbage after the digits, a space or a sign before them is no number: /top-up
+ * refuses it as bad_request, /near-end treats the field as absent. The accepted forms keep working. */
+static void _test_tu_garbage(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: a number field needs a terminator (ff=5abc, ff= 5, ff=+5 are refused as bad_request; ff=5, ff=5&x=1 are applied)";
+    static const char *bad_paths[] = { "/top-up?ff=5abc", "/top-up?ff= 5", "/top-up?ff=+5", "/top-up?ff=5.5", "/top-up?ff=5x&ff=6" };
+    static const char *good_paths[] = { "/top-up?ff=5", "/top-up?ff=5&x=1" };
+    int gotA = 0, bad = 0;
+    char body[256], reason[24], facts[300];
+    facts[0] = '\0';
+    int fd = _test_ee_open(s, port, &gotA);
+    if (fd >= 0 && gotA) {
+        for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++) {
+            int posted = _test_post_control_body(port, bad_paths[i], body, sizeof(body));
+            _test_body_str(body, "reason=", reason, sizeof(reason));
+            if (!posted || strncmp(body, "refused ", 8) != 0 || strcmp(reason, "bad_request") != 0) {
+                bad++;
+                size_t used = strlen(facts);
+                snprintf(facts + used, sizeof(facts) - used, "'%s' -> '%.40s' ", bad_paths[i], body);
+            }
+        }
+        for (size_t i = 0; i < sizeof(good_paths) / sizeof(good_paths[0]); i++) {
+            int posted = _test_post_control_body(port, good_paths[i], body, sizeof(body));
+            if (!posted || strncmp(body, "applied=", 8) != 0 || strstr(body, " asked=5\n") == NULL) {
+                bad++;
+                size_t used = strlen(facts);
+                snprintf(facts + used, sizeof(facts) - used, "'%s' -> '%.40s' ", good_paths[i], body);
+            }
+        }
+    }
+    if (fd >= 0) close(fd);
+    if (!bad) snprintf(facts, sizeof(facts), "gotA=%d five garbage fields refused as bad_request, two terminated fields applied with asked=5", gotA);
+    _test_hold_verdict(failures, gotA && bad == 0, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
+/* 98-10 D-16 (95-15 IN-03, 95.1 IN-06 b): the trace line (and the BOUNDARY line) of a top-up carries the uncapped value
+ * as ` raw=<n>`; the reply body Control parses keeps its exact form (no raw= in it); the BOUNDARY line has no blank
+ * line after it (the body argument loses its trailing newline). */
+static void _test_tu_raw(pa_stream *s, int port, int *failures) {
+    const char *name = "connect top-up: the trace line shows the uncapped ff as raw=<n> (ff=99999 asked=10000 raw=99999), the reply body has no raw=, the BOUNDARY line has no blank line after it";
+    int gotA = 0;
+    char body[256], trace[4096], facts[400];
+    body[0] = trace[0] = '\0';
+    int fd = _test_ee_open(s, port, &gotA);
+    int posted = 0;
+    int old_spike = g_boundary_spike;
+    _test_trace_t tr;
+    int traced = (_test_trace_begin(&tr) == 0);
+    g_boundary_spike = 1;
+    if (fd >= 0 && gotA) {
+        posted = _test_post_control_body(port, "/top-up?ff=99999", body, sizeof(body));
+    }
+    if (traced) {
+        usleep(60000);
+        g_boundary_spike = old_spike;
+        _test_trace_end(&tr, trace, sizeof(trace));
+    }
+    g_boundary_spike = old_spike;
+    if (fd >= 0) close(fd);
+    int reply_form = (strncmp(body, "applied=", 8) == 0 && strstr(body, " asked=10000\n") != NULL && strstr(body, "raw=") == NULL);
+    int line_raw = (strstr(trace, "top-up: applied=") != NULL && strstr(trace, " asked=10000 raw=99999\n") != NULL);
+    int bnd_raw = (strstr(trace, "] top_up: applied=") != NULL && strstr(trace, " asked=10000 raw=99999\n[") != NULL);
+    int blank = (strstr(trace, "\n\n") != NULL);
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d traced=%d reply_form=%d (want 1) trace_line_raw=%d (want 1) boundary_line_raw=%d (want 1) blank_line=%d (want 0) body='%.60s'",
+             gotA, posted, traced, reply_form, line_raw, bnd_raw, blank, body);
+    _test_hold_verdict(failures, gotA && posted && traced && reply_form && line_raw && bnd_raw && !blank, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
+/* 98-10 D-16: /near-end reads ms= and ff= with the same rule; a field with garbage after the digits is absent (0). */
+static void _test_ne_garbage(pa_stream *s, int port, int *failures) {
+    const char *name = "early-end: a near-end number field needs a terminator (ms=9999x is absent so the mark arms, ff=5000x is absent so ff_ms=0, ff=5000 is read)";
+    int gotA = 0;
+    char b1[256], b2[256], s1[24], s2[24], facts[360];
+    b1[0] = b2[0] = s1[0] = s2[0] = '\0';
+    int fd = _test_ee_open(s, port, &gotA);
+    int p1 = 0, p2 = 0;
+    if (fd >= 0 && gotA) {
+        p1 = _test_post_control_body(port, "/near-end?ms=9999x&ff=5000x", b1, sizeof(b1));
+        _test_body_str(b1, "near_end=", s1, sizeof(s1));
+        p2 = _test_post_control_body(port, "/near-end?ms=2000&ff=5000", b2, sizeof(b2));
+        _test_body_str(b2, "near_end=", s2, sizeof(s2));
+    }
+    if (fd >= 0) close(fd);
+    int a1 = (strcmp(s1, "armed") == 0 && strstr(b1, " ff_ms=0\n") != NULL);
+    int a2 = (strcmp(s2, "armed") == 0 && strstr(b2, " ff_ms=5000\n") != NULL);
+    snprintf(facts, sizeof(facts), "gotA=%d posted=%d/%d garbage: '%.70s' (want armed, ff_ms=0) clean: '%.70s' (want armed, ff_ms=5000)", gotA, p1, p2, b1, b2);
+    _test_hold_verdict(failures, gotA && p1 && p2 && a1 && a2, name, facts);
+    _test_ee_cleanup(s, port);
+}
+
 /* Fable WR-06: POST /top-up from a non-loopback address is refused with 403 before any state is touched (the listener
  * binds INADDR_ANY by design, so this guard is all that stands between a host on the LAN and "take up to 10 s out of
  * the virtual sink per request"): the sink keeps its audio and the stream stays open. Like its sibling
@@ -9039,6 +9157,9 @@ static void _test_early_end_cases(pa_stream *s, int port, int *failures) {
     _test_tu_young(s, port, failures);
     _test_tu_no_client(s, port, failures);
     _test_tu_bad_request(s, port, failures);
+    _test_tu_garbage(s, port, failures);
+    _test_tu_raw(s, port, failures);
+    _test_ne_garbage(s, port, failures);
     _test_tu_off_loopback(s, port, failures);
     s->sample_spec.format = saved;
 }

@@ -114,8 +114,14 @@ sub set {
 
 sub client {
     my (\$self, \$client) = \@_;
-    my \$client_id = ref \$client ? "\$client" : (\$client // 'default');
+    my \$client_id = ref \$client ? \$client->id : (\$client // 'default');
     return bless { _ns => \$self->{_ns} . '_client_' . \$client_id }, 'Slim::Utils::Prefs';
+}
+
+# reset_store: wipe every namespace, put the seeded server namespace back to its seed (98-01, D-21)
+sub reset_store {
+    %_store = ();
+    %_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
 }
 
 sub setChange { }
@@ -329,6 +335,7 @@ sub b22 { sprintf('%022d', $_[0]) }
 my $URL = 'spoton://track:' . b22(1);
 
 sub reset_t {
+    Slim::Utils::Prefs::reset_store();   # 98-01 D-21: no per-client prefs survive a case boundary
     @Slim::Utils::Timers::pending   = ();
     @Slim::Utils::Timers::set_calls = ();
     @Slim::Control::Request::notified = ();

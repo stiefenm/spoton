@@ -125,8 +125,14 @@ sub set {
 
 sub client {
     my (\$self, \$client) = \@_;
-    my \$client_id = ref \$client ? "\$client" : (\$client // 'default');
+    my \$client_id = ref \$client ? \$client->id : (\$client // 'default');
     return bless { _ns => \$self->{_ns} . '_client_' . \$client_id }, 'Slim::Utils::Prefs';
+}
+
+# reset_store: wipe every namespace, put the seeded server namespace back to its seed (98-01, D-21)
+sub reset_store {
+    %_store = ();
+    %_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
 }
 
 sub setChange { }
@@ -740,6 +746,44 @@ SKIP: {
     is_deeply([ sort @new ], [ qw(streamFormatEffective streamFormatNote streamFormatReason) ],
         '74b-02: the template prints the three new params through the html filter');
     unlike($tpl, qr/pref_backend/, '74b-02 D-06: the player page gains no backend field');
+}
+
+# ============================================================
+# 98-04 (HARD-02): Backend::Soloist anchors its Browse URL checks with \z. streamUrl is the entry
+# point of the browse_proxy/browse_direct sites; the plain URL is accepted, a newline directly after
+# the id is refused, an empty URL takes the not-a-SpotOn-URL branch.
+# ============================================================
+{
+    no warnings 'redefine', 'once';
+    require Plugins::SpotOn::Backend::Soloist;
+    # no real Control here: the generation counter is the only thing browse_proxy asks of it
+    # (a failed earlier load leaves an undef %INC entry, so test truth, not existence)
+    my $ctl_inc_was = $INC{'Plugins/SpotOn/Soloist/Control.pm'};
+    unless ($ctl_inc_was) { delete $INC{'Plugins/SpotOn/Soloist/Control.pm'}; $INC{'Plugins/SpotOn/Soloist/Control.pm'} = 1 }
+    local *Plugins::SpotOn::Soloist::Control::for_client = sub { return undef };
+
+    my $be  = Plugins::SpotOn::Backend::Soloist->new('gate98a');
+    my $cl  = MockClient->new('gate98a');
+    my $id  = 'c' x 22;
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+
+    is($be->streamUrl($cl, undef, 'browse_proxy', url => "spoton://track:$id"),
+        "http://127.0.0.1:39755/stream?uri=spotify:track:$id&g=0",
+        'HARD-02 Backend::Soloist: browse_proxy accepts a plain Browse URL');
+    is($be->streamUrl($cl, undef, 'browse_proxy', url => "spoton://track:$id\n"), undef,
+        'HARD-02 Backend::Soloist: browse_proxy refuses a URL with a newline directly after the id');
+    # (a URL that passed the check would go on to resolveSoloistFormat, which this stub lacks: the
+    # eval keeps that a plain `not ok` instead of ending the file)
+    my $bd = eval { $be->streamUrl($cl, undef, 'browse_direct', url => "spoton://episode:$id\n") };
+    ok($@ eq '' && !defined $bd,
+        'HARD-02 Backend::Soloist: browse_direct refuses an episode URL with a trailing newline');
+    is($be->streamUrl($cl, undef, 'browse_proxy', url => ''), undef,
+        'HARD-02 Backend::Soloist: browse_proxy refuses an empty URL');
+    is($be->streamUrl($cl, undef, 'browse_direct', url => ''), undef,
+        'HARD-02 Backend::Soloist: browse_direct refuses an empty URL');
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 Backend::Soloist: no uninitialized-value warning') or diag(join('', @w));
+    unless ($ctl_inc_was) { delete $INC{'Plugins/SpotOn/Soloist/Control.pm'} }
 }
 
 done_testing();

@@ -8138,4 +8138,153 @@ my %p1011_lit = (
     ok(index($sec, $tail->($dl{ordinary})) < 0, 'extract-run-1011: an ordinary librespot line stays out of the skip chain category');
 }
 
+# 98-08 (D-09, GH #237): the ignored-stop lines now end with `since_start_ms=<n> grace_left_ms=<n>`. extract-run prints the INFO
+# line under its 90.1-09 category and both [DIAG] stop forms under the 79-42 stop category (fields appended at the END, so the
+# prefix patterns still match). Line forms: the frame of a real server.log line (`[YY-MM-DD HH:MM:SS.ffff] pkg::sub (n) text`)
+# with the texts Connect.pm writes after 98-08 (cell 56 pins the texts against the code).
+subtest 'extract-run-98-grace-fields' => sub {
+    my $mac = $p90_mac;
+    my $pfx = $p90_pfx;
+    my $con = _slurp("$project_dir/Plugins/SpotOn/Connect.pm");
+    ok(index($con, 'grace_left_ms=') >= 0, '98-08 grace: Connect.pm carries the grace_left_ms field');
+    my %sl = (
+        info  => "${pfx}1.0000] Plugins::SpotOn::Connect::_connectEvent (4179) Ignoring spurious stop during Connect session setup grace period since_start_ms=1200 grace_left_ms=10800",
+        diag1 => "${pfx}1.0100] Plugins::SpotOn::Connect::_connectEvent (4193) [DIAG] [1792656467.729] stop: player=$mac isPlaying=1 gracePeriod=1 elapsed=0.000 since_start_ms=1200 grace_left_ms=10800",
+        diag0 => "${pfx}2.0000] Plugins::SpotOn::Connect::_connectEvent (4243) [DIAG] [1792656468.829] stop: player=$mac isPlaying=0 gracePeriod=0 elapsed=0.000 since_start_ms=15000 grace_left_ms=0",
+        other => "${pfx}3.0000] Plugins::SpotOn::Connect::_connectEvent (3200) Connect event start for $mac",
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ map { $sl{$_} } qw(info diag1 diag0 other) ], daemon => []);
+    is($exit, 0, '98-08 grace: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $secI = $p90_section->($stdout, 'server.log: Connect app pause in the start window (#230 fix A honoured / spurious-stop grace / normal pause path; Connect.pm _connectEvent, phase 90.1-09)');
+    ok(index($secI, $sl{info}) >= 0, '98-08 grace: the INFO line with both fields is printed under its 90.1-09 category, verbatim');
+    my $secD = $p90_section->($stdout, $stopdiag_cat);
+    ok(index($secD, $sl{diag1}) >= 0, '98-08 grace: the [DIAG] gracePeriod=1 line with both fields is printed under the stop category');
+    ok(index($secD, $sl{diag0}) >= 0, '98-08 grace: the [DIAG] gracePeriod=0 line with grace_left_ms=0 is printed under the stop category');
+    ok(index($secD, $sl{other}) < 0 && index($secI, $sl{other}) < 0, '98-08 grace: an ordinary Connect line stays out of both');
+};
+
+# 98-08 (D-11): every new Perl line of phase 98 prints under its own extract-run category, so the rig eye check (98-12) and later
+# log proofs can quote it (rule 4: an uncategorised line is only counted). The literals are read from the sources (drift guard);
+# the line forms are real-shaped (server.log frame, the texts the code writes) and SYNTHETIC. One subtest per category.
+my $p98_cat = {
+    format  => 'server.log: 98 Soloist delivered-format guard and its read-back (HARD-04; FormatGuard.pm, Quality.pm)',
+    prune   => 'server.log: 98 Soloist cache prune summary, failures and symlinked root (D-14; SoloistDaemon.pm)',
+    connect => 'server.log: 98 Connect no-claim events, seek decisions and unhandled jumps (D-10; Connect.pm)',
+    unpause => 'server.log: 98 Connect unpause of a changed title (D-10; Connect.pm)',
+};
+my $p98_check = sub {
+    my ($key, $files, $lits, $lines, $other) = @_;
+    my $mac = $p90_mac;
+    for my $lit (@$lits) {
+        my $found = 0;
+        for my $f (@$files) { $found ||= (index(_slurp("$project_dir/$f"), $lit) >= 0) ? 1 : 0; }
+        ok($found, "98-08 $key: the sources still carry the literal `$lit`");
+    }
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ @$lines, $other ], daemon => []);
+    is($exit, 0, "98-08 $key: extract-run runs (exit 0)") or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $p98_cat->{$key});
+    for my $l (@$lines) {
+        ok(index($sec, $l) >= 0, "98-08 $key: printed under its category: " . substr($l, 0, 90));
+    }
+    ok(index($sec, $other) < 0, "98-08 $key: an ordinary line stays out of the category");
+    my ($e2, $o2) = $p90_run->(server => [], daemon => []);
+    like($o2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p98_cat->{$key}\E/, "98-08 $key: an empty window carries the not-found marker");
+};
+my $p98_other = "${p90_pfx}9.0000] Plugins::SpotOn::Connect::_connectEvent (3200) Connect event start for $p90_mac";
+
+subtest 'extract-run-98-format' => sub {
+    my $mac = $p90_mac;
+    $p98_check->('format', [ 'Plugins/SpotOn/Soloist/FormatGuard.pm', 'Plugins/SpotOn/Soloist/Quality.pm' ],
+        [ 'delivered format below setting: mac=', 'delivered format read-back: mac=', 'Soloist::Quality: FormatGuard reset failed: ' ],
+        [
+          "${p90_pfx}1.0000] Plugins::SpotOn::Soloist::FormatGuard::note (112) SpotOn Soloist delivered format below setting: mac=$mac level=Lossless streak=3 last=ogg/160",
+          "${p90_pfx}1.5000] Plugins::SpotOn::Soloist::Quality::__ANON__ (850) SpotOn Soloist delivered format read-back: mac=$mac outcome=confirmed readback=lossless",
+          # 98-11 A4-IN-1: without it a dead streak reset leaves only the remainder counter
+          "${p90_pfx}1.7000] Plugins::SpotOn::Soloist::Quality::onDaemonReady (909) Soloist::Quality: FormatGuard reset failed: boom at x line 1.",
+        ], $p98_other);
+};
+subtest 'extract-run-98-prune' => sub {
+    my $root = '/var/lib/squeezeboxserver/cache/spoton/soloist/cache';
+    $p98_check->('prune', [ 'Plugins/SpotOn/Unified/SoloistDaemon.pm' ],
+        [ 'cache prune skipped: ', 'cache prune could not delete ', 'cache prune of ', 'audio cache prune error: ', 'cache prune failed: ' ],
+        [
+          "${p90_pfx}1.0000] Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache (300) SpotOn Soloist daemon: cache prune skipped: $root is a symlink",
+          "${p90_pfx}1.1000] Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache (372) SpotOn Soloist daemon: cache prune could not delete 1600 file(s) under $root (first error: Permission denied)",
+          "${p90_pfx}1.2000] Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache (376) SpotOn Soloist daemon: audio cache prune error: boom at x line 1.",
+          "${p90_pfx}1.3000] Plugins::SpotOn::Unified::SoloistDaemon::_pruneSoloistCache (380) SpotOn Soloist daemon: cache prune of $root: 12 file(s), 345678 bytes freed",
+          "${p90_pfx}1.4000] Plugins::SpotOn::Unified::SoloistDaemon::stopPrune (1603) SpotOn Soloist daemon: cache prune failed: no space",
+        ], $p98_other);
+};
+subtest 'extract-run-98-connect-lines' => sub {
+    my $mac = $p90_mac;
+    $p98_check->('connect', [ 'Plugins/SpotOn/Connect.pm' ],
+        [ 'event ignored without a claim (mac=', '_onSeek: no claim - seek not forwarded target_ms=', '_onSeek: target_ms=', '_onPlaylistJump: index ' ],
+        [
+          "${p90_pfx}1.0000] Plugins::SpotOn::Connect::_noteNoClaim (3720) SpotOn Connect: daemon change event ignored without a claim (mac=$mac title=" . ('a' x 22) . ")",
+          "${p90_pfx}1.1000] Plugins::SpotOn::Connect::_noteNoClaim (3720) SpotOn Connect: daemon seek event ignored without a claim (mac=$mac title=-)",
+          "${p90_pfx}1.2000] Plugins::SpotOn::Connect::_onSeek (2590) _onSeek: target_ms=42000 claimed=1 connectSessionPaused=0 pausedStreamGone=0 pausedSeek=0",
+          "${p90_pfx}1.3000] Plugins::SpotOn::Connect::_onSeek (2570) _onSeek: no claim - seek not forwarded target_ms=7000",
+          "${p90_pfx}1.4000] Plugins::SpotOn::Connect::_onPlaylistJump (2820) _onPlaylistJump: index +2 not handled (mac=$mac)",
+        ], "${p90_pfx}9.0000] Plugins::SpotOn::Connect::_onPlaylistJump (2800) _onPlaylistJump: control(skip_next) -> ok for $mac (stale stream after session end, GH #159)");
+};
+subtest 'extract-run-98-unpause' => sub {
+    my $mac = $p90_mac;
+    $p98_check->('unpause', [ 'Plugins/SpotOn/Connect.pm' ],
+        [ 'unpause resumes buffered data of a changed title (mac=' ],
+        [
+          "${p90_pfx}1.0000] Plugins::SpotOn::Connect::_connectEvent (3450) SpotOn Connect: unpause resumes buffered data of a changed title (mac=$mac paused_title=" . ('a' x 22) . " current_title=" . ('b' x 22) . ")",
+        ], $p98_other);
+};
+
+# 98-09 (D-08, D-10, D-11): the new daemon lines print under their own extract-run categories, also with the millisecond stamp the
+# helper now writes (`[2026-11-20T11:00:03.123Z ..]`), and the lines that grew a field keep their category. The line forms are the
+# texts the fork (core/src/session.rs shutdown_line, log target librespot_core::session::shutdown) and unified.rs write; SYNTHETIC
+# (no rig run carries the new texts yet, 98-12 reads them on the rig). The literals the helper writes are read from unified.rs.
+my $p98d_cat = {
+    shut => 'Daemon-Log: 98 session invalidation with its reason (fork, D-08)',
+    wait => 'Daemon-Log: 98 relay wait while the session is paused (helper, D-10)',
+    ref  => 'Daemon-Log: 101 refused stream GET, the deselected-device refusal and a control command kept from a pending pull-back (helper; D-10, D-17)',
+    set  => 'Daemon-Log: 96.4 helper stream diag lines (late skip, cancelled resync, relay takeover, effective settings; plan 96.4-03)',
+};
+subtest 'extract-run-98-daemon' => sub {
+  SKIP: {
+        # the librespot amputation leg of CI removes the helper sources; the category checks below still run there
+        skip 'librespot-spoton/ amputated: no helper source to pin', 3 unless -d "$project_dir/librespot-spoton";
+        my $uni = _slurp("$project_dir/librespot-spoton/src/unified.rs");
+        ok(index($uni, 'relay waiting, session paused') >= 0, '98-09 daemon: unified.rs still carries `relay waiting, session paused`');
+        ok(index($uni, ' waited_ms={}') >= 0, '98-09 daemon: unified.rs still carries the ` waited_ms={}` field of the 503 line');
+        ok(index($uni, ' plugin={} helper={} fork={}') >= 0, '98-09 daemon: unified.rs still carries the version triple of the start line');
+    }
+    my %dl = (
+        shut_ms  => '[2026-11-20T11:00:03.123Z INFO  librespot_core::session::shutdown] Shutdown: Invalidating session reason=keep-alive timeout',
+        shut_s   => '[2026-11-20T11:00:04Z INFO  librespot_core::session::shutdown] Shutdown: Invalidating session reason=requested',
+        wait_ms  => '[2026-11-20T11:00:05.456Z INFO  spoton::unified] [spoton/unified] /stream: relay waiting, session paused',
+        wait_s   => '[2026-11-20T11:00:05Z INFO  spoton::unified] [spoton/unified] /stream: relay waiting, session paused',
+        ref_503  => '[2026-11-20T11:00:06.789Z INFO  spoton::unified] [spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms=93080 waited_ms=5000',
+        settings => '[2026-11-20T11:00:02.001Z INFO  spoton::unified] [spoton/unified] effective settings: passthrough=true bitrate=320 normalisation=off device_name="vm-flac" plugin=4.2.1 helper=4.2.1 fork=6861a4d',
+        # the same fork target at another level and the username line of librespot_core must stay out of both new categories
+        auth     => '[2026-11-20T11:00:07.000Z INFO  librespot_core::session] Authenticated as \'someone\' with token',
+        other    => '[2026-11-20T11:00:08.000Z INFO  spoton::unified] [spoton/unified] Bitrate: 320 kbps',
+    );
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [], daemon => [ @dl{qw(shut_ms shut_s wait_ms wait_s ref_503 settings auth other)} ]);
+    is($exit, 0, '98-09 daemon: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my %sec = map { $_ => $p90_section->($stdout, $p98d_cat->{$_}) } keys %$p98d_cat;
+    my $msg = sub { my ($l) = @_; $l =~ s/^\[[^\]]*\]\s*//; return $l; };
+    ok(index($sec{shut}, 'Shutdown: Invalidating session reason=keep-alive timeout') >= 0, '98-09 daemon: the ms-stamped shutdown line is categorised and printed with its reason');
+    ok(index($sec{shut}, 'Shutdown: Invalidating session reason=requested') >= 0, '98-09 daemon: the whole-second shutdown line is categorised too');
+    ok(index($sec{shut}, 'Authenticated as') < 0 && index($sec{shut}, 'Bitrate: 320') < 0, '98-09 daemon: the username line and an ordinary line stay out of the shutdown category');
+    my $nwait = () = $sec{wait} =~ /relay waiting, session paused/g;
+    is($nwait, 2, '98-09 daemon: the ms-stamped and the whole-second relay-waiting lines are both printed');
+    ok(index($sec{wait}, 'GET refused 503') < 0 && index($sec{wait}, 'Bitrate: 320') < 0, '98-09 daemon: other helper lines stay out of the relay-wait category');
+    ok(index($sec{ref}, $msg->($dl{ref_503})) >= 0 || index($sec{ref}, 'waited_ms=5000') >= 0, '98-09 daemon: the 503 line with waited_ms keeps its 101 refusal category');
+    ok(index($sec{set}, 'plugin=4.2.1 helper=4.2.1 fork=6861a4d') >= 0, '98-09 daemon: the start line with the version triple keeps its 96.4 category and prints the triple');
+    my ($e2, $o2) = $p90_run->(server => [], daemon => []);
+    for my $k (qw(shut wait)) {
+        like($o2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$p98d_cat->{$k}\E/, "98-09 daemon $k: an empty window carries the not-found marker");
+    }
+    # the category titles carry none of the literals their patterns match (an empty block prints the title too)
+    unlike($p98d_cat->{shut}, qr/Invalidating session reason=/, '98-09 daemon: the shutdown title does not carry its own pattern');
+    unlike($p98d_cat->{wait}, qr/relay waiting, session paused/, '98-09 daemon: the relay-wait title does not carry its own pattern');
+};
+
 done_testing();

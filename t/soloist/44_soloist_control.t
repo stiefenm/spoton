@@ -21449,6 +21449,19 @@ sub rw_run {
         $lb_case->('LB-28', sub {
             my $t = $lb_new->();
             is(eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_SINK_DEFAULT_MS() }, 3000, "95.1 LB-28: the default sink depth has a constant of its own, 3000");
+            # 98-10 D-16 (95.1 RR2-IN-02): the two defaults can no longer drift apart silently; the shim's side is read from its source
+            {
+                my $c_src = "$project_dir/Plugins/SpotOn/Bin/fake-libpulse/fake-libpulse.c";
+                my $c_default;
+                if (open(my $cfh, '<', $c_src)) {
+                    while (my $l = <$cfh>) {
+                        if ($l =~ /^\s*#\s*define\s+VSINK_MS_DEFAULT\s+(\d+)\b/) { $c_default = $1; last; }
+                    }
+                    close($cfh);
+                }
+                is($c_default, eval { Plugins::SpotOn::Soloist::Control::CONNECT_LEAD_SINK_DEFAULT_MS() },
+                   "98-10 D-16 RR2-IN-02: `#define VSINK_MS_DEFAULT` in fake-libpulse.c equals Control's CONNECT_LEAD_SINK_DEFAULT_MS()");
+            }
             my $sink = sub { local $ENV{SPOTON_FAKEPULSE_VSINK_MS} = $_[0]; return eval { $t->{ctl}->_connectLeadSinkMs }; };
             for my $row ([ ' 5000', 5000 ], [ "\t5000", 5000 ], [ "5000\n", 3000 ], [ '0', 0 ], [ '-0', 0 ], [ '+0', 0 ], [ '+5000', 5000 ], [ '1', 1 ],
                          [ '20000', 20000 ], [ '20001', 3000 ], [ '-5', 3000 ], [ '5000ms', 3000 ], [ '5000 ', 3000 ], [ '', 3000 ], [ ' ', 3000 ], [ 'junk', 3000 ]) {
@@ -21963,6 +21976,42 @@ sub rw_run {
         unlike($rr_seeks->($ws), qr/42500/, "96 RV-RR2-IN-01 N1 $name: a user seek on the same-title branch withdraws the parked seek (seeks: " . $rr_seeks->($ws) . ')');
         is($rr_seeks->($ws), '100000', "96 RV-RR2-IN-01 N1 $name: the user's seek is the only one");
     }
+}
+
+# ============================================================
+# 98-04 (HARD-02): Control's URL/URI checks anchor with \z. A uri or url with a newline directly
+# after the id is not accepted; the same without the newline is; empty and undef take the
+# no-match branch without an uninitialized-value warning.
+# ============================================================
+{
+    my $id = 'b' x 22;
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+    my $N = 'Plugins::SpotOn::Soloist::Control::_normalizeUri';
+    my $T = 'Plugins::SpotOn::Soloist::Control::_trackIdOf';
+    no strict 'refs';
+
+    is(&$N("spoton://track:$id"), "spotify:track:$id", 'HARD-02 Soloist::Control: _normalizeUri accepts a plain spoton:// track url');
+    is(&$N("spotify:episode:$id"), "spotify:episode:$id", 'HARD-02 Soloist::Control: _normalizeUri accepts a plain spotify: episode uri');
+    is(&$N("spoton://track:$id\n"), undef, 'HARD-02 Soloist::Control: _normalizeUri refuses a spoton:// url with a trailing newline');
+    is(&$N("spotify:track:$id\n"), undef, 'HARD-02 Soloist::Control: _normalizeUri refuses a spotify: uri with a trailing newline');
+    is(&$N(''), undef, 'HARD-02 Soloist::Control: _normalizeUri refuses an empty url');
+    is(&$N(undef), undef, 'HARD-02 Soloist::Control: _normalizeUri refuses undef');
+
+    is(&$T("spotify:track:$id"), $id, 'HARD-02 Soloist::Control: _trackIdOf returns the id of a plain uri');
+    is(&$T("spotify:track:$id\n"), undef, 'HARD-02 Soloist::Control: _trackIdOf refuses a uri with a trailing newline');
+    is(&$T(''), undef, 'HARD-02 Soloist::Control: _trackIdOf refuses an empty uri');
+    is(&$T(undef), undef, 'HARD-02 Soloist::Control: _trackIdOf refuses undef');
+
+    my ($ctl) = fresh_control(observed => { wsConnected => 1 });
+    $ctl->_noteItemKind("spotify:episode:$id\n");
+    ok(!exists(($ctl->observed->{itemKind} || {})->{$id}),
+        'HARD-02 Soloist::Control: _noteItemKind does not remember an episode uri with a trailing newline');
+    $ctl->_noteItemKind("spotify:episode:$id");
+    is(($ctl->observed->{itemKind} || {})->{$id}, 'episode',
+        'HARD-02 Soloist::Control: _noteItemKind remembers the plain episode uri');
+
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 Soloist::Control: no uninitialized-value warning') or diag(join('', @w));
 }
 
 done_testing();

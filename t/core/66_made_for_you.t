@@ -128,8 +128,14 @@ sub remove {
 
 sub client {
     my (\$self, \$client) = \@_;
-    my \$client_id = ref \$client ? "\$client" : (\$client // 'default');
+    my \$client_id = ref \$client ? \$client->id : (\$client // 'default');
     return bless { _ns => \$self->{_ns} . '_client_' . \$client_id }, 'Slim::Utils::Prefs';
+}
+
+# reset_store: wipe every namespace, put the seeded server namespace back to its seed (98-01, D-21)
+sub reset_store {
+    %_store = ();
+    %_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
 }
 
 sub setChange { }
@@ -346,6 +352,7 @@ our $max_inflight = 0;
 
 sub set_rule { my ($pat, $h) = @_; unshift @rules, [ $pat, $h ]; }
 sub reset {
+    Slim::Utils::Prefs::reset_store();   # 98-01 D-21: no per-client prefs survive a case boundary
     @requests = (); @rules = (); @held = ();
     $hold_re = undef; $inflight = 0; $max_inflight = 0;
 }
@@ -530,6 +537,7 @@ ok($pf_loaded, 'Pathfinder.pm loads') or diag $@;
 sub clone { $JSON->decode($JSON->encode($_[0])) }
 
 sub reset_all {
+    Slim::Utils::Prefs::reset_store();   # 98-01 D-21: first, before any stub state is rebuilt
     Slim::Networking::SimpleAsyncHTTP::reset();
     $CK->clear();
     @Slim::Utils::Log::LOG = ();
@@ -942,13 +950,13 @@ t_block('WR-13 healthy-empty vs error', sub {
 
 t_block('WR-13 menu text', sub {
     my $client = MockClient->new('player-wr13');
-    Slim::Utils::Prefs::preferences('plugin.spoton')->set('activeAccount', 'acct1');
     my $noPlaylists = clone($FX->{homeSection_mfy});
     $noPlaylists->{data}{homeSections}{sections}[0]{sectionItems}{items} = [];
     my $unrelated = rootlist_bytes(['spotify:playlist:0000000000000000000001', 'My own list']);
 
     # Pathfinder answered, the rootlist has no Spotify-made mix either: "No results"
     reset_all();
+    Slim::Utils::Prefs::preferences('plugin.spoton')->set('activeAccount', 'acct1');   # 98-01: reset_all wipes the prefs stub, set after it
     seed_hash('homeSection', $HASH_OLD);
     seed_hash('home', $HASH_OLD);    # 79-59: op home answers too (no rows)
     http_rule(qr{pathfinder/v2/query}, sub { return (200, $JSON->encode($noPlaylists)) });
@@ -961,6 +969,7 @@ t_block('WR-13 menu text', sub {
 
     # Pathfinder failed AND the rootlist has nothing: still "unreachable"
     reset_all();
+    Slim::Utils::Prefs::preferences('plugin.spoton')->set('activeAccount', 'acct1');   # 98-01: reset_all wipes the prefs stub, set after it
     seed_hash('homeSection', $HASH_OLD);
     http_rule(qr{pathfinder/v2/query}, sub { return (500, '') });
     http_rule(qr{/playlist/v2/user/.+/rootlist}, $unrelated);
@@ -2497,6 +2506,75 @@ t_block('k1b T2 page', sub {
     ok(scalar(pf_requests()) == 10 && $r5 && @{ $r5->{items}[1]{images} || [] } >= 1 && ref $m5 eq 'HASH' && @{ $m5->{images} || [] } >= 1
         && !defined $CK->get("spoton_libv3_capped_acct1_$sid"),
         'j57 cap: a hit on a page before the limit is still applied (cover in the list, positive entry, no marker)');
+});
+
+# ============================================================
+# 98-07 (D-14 pt4/pt5/pt6): page-limit markers of one account share one stamp
+# ============================================================
+# The rule: a marker is valid only while the account's capped-run stamp is younger than LIBV3_CAPPED_TTL (86400 s);
+# a capped run sets the stamp to its clock only when no valid stamp exists, never inside its TTL. The marker's own `at`
+# is not read for validity.
+t_block('98-07 D-14 marker bound', sub {
+    my $T0 = 1_700_400_000;
+    my $T  = $T0;
+    my $H  = 3600;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::API::SpClient::_libClock = sub { $T };
+    my $A  = +{ id => 'k1bMark00000000000000A', name => 'A', owner => 'testuser' };
+    my $B  = +{ id => 'k1bMark00000000000000B', name => 'B', owner => 'testuser' };
+    my ($MA, $MB, $SK) = ('spoton_libv3_capped_acct1_' . $A->{id}, 'spoton_libv3_capped_acct1_' . $B->{id}, 'spoton_libv3_capstamp_acct1');
+    my $cap  = sub { my ($e, $o) = @_; return (200, $JSON->encode(k1b_unrelated_page($o, 5000))) };
+    my $runs = sub { my $b = scalar(pf_requests()); k1b_drop_lists(); k1b_run(); return scalar(pf_requests()) - $b };
+    my $at   = sub { my $v = $CK->get($_[0]); return ref($v) eq 'HASH' ? ($v->{at} // 'noat') : 'none' };
+
+    # markers written before this change carry no account stamp: they count as expired, the first open runs once
+    k1b_setup(defs => [ $A ], all => $cap);
+    $CK->set($MA, { at => $T }, 86400);
+    is(scalar($runs->()), 10, 'pt4: a marker without an account stamp counts as expired: the open asks libraryV3 (10 pages)');
+    is($at->($SK), $T0, 'pt4: and that capped run writes the stamp');
+
+    # one stamp rule, from a cleared cache
+    k1b_setup(defs => [ $A ], all => $cap);
+    $T = $T0;
+    k1b_run();
+    is(join(',', $at->($MA), $at->($SK)), "$T0,$T0", 'pt4: run 1 (t=0) caps, marks A, stamp 0');
+    $T = $T0 + 10 * $H;
+    http_rule(qr{/playlist/v2/user/.+/rootlist}, k1b_rootlist_bytes($A, $B));
+    is(scalar($runs->()), 10, 'pt4: run 2 (t=10 h, B has no marker) is one run of 10 pages');
+    is(join(',', $at->($MA), $at->($MB), $at->($SK)), join(',', $T0, $T, $T0), 'pt4: run 2 marks B and leaves the stamp at 0 (never refreshed inside its TTL)');
+    $T = $T0 + 23 * $H;
+    is(scalar($runs->()), 0, 'pt4: t=23 h: no run (the stamp is 23 h old, both markers valid)');
+    $T = $T0 + 24 * $H + 1;
+    is(scalar($runs->()), 10, 'pt4: t=24 h + 1 s: exactly one run');
+    is(join(',', $at->($MA), $at->($MB), $at->($SK)), join(',', ($T) x 3), 'pt4: that run asked for A and B (both markers renewed) and set the stamp');
+    $T = $T0 + 34 * $H + 1;
+    is(scalar($runs->()), 0, 'pt4: t=34 h + 1 s: no run (the stamp is 10 h old, no marker holds a retry back longer than the TTL)');
+
+    # pt5: no totalCount and exactly 500 entries (10 full pages): a marker, no negative entry
+    $T = $T0;
+    k1b_setup(defs => [ $A ], all => sub { my ($e, $o) = @_; return (200, $JSON->encode(k1b_unrelated_page($o, undef))) });
+    my $n5 = $runs->();
+    is(join(',', $n5, ref($CK->get($MA)) eq 'HASH' ? 'marker' : 'none', defined($CK->get('spoton_plmeta_acct1_' . $A->{id} . '_norev')) ? 'negative' : 'no-negative'),
+        '10,marker,no-negative', 'pt5: without totalCount and with exactly 500 entries the run ends in a marker, not a negative entry');
+
+    # pt6: a marker that is valid but whose owner name a run resolved meanwhile: counted in missing? no; in skipped? no (subset of missing)
+    my $P = +{ id => 'k1bSub0000000000000P01', name => 'P', owner => 'zed', picture => pack('H*', 'ab67706c0000da84' . ('cc' x 12)) };
+    my $Q = +{ id => 'k1bSub0000000000000Q01', name => 'Q', owner => 'zed' };
+    my $page = sub {
+        my ($o) = @_;
+        my $d = { __typename => 'Playlist', uri => 'spotify:playlist:' . $Q->{id}, name => 'Q', revisionId => 'AAAA',
+            images => { items => [ { sources => [ { url => 'https://i.scdn.co/image/' . ('0' x 40), width => undef, height => undef } ] } ] },
+            ownerV2 => { data => { __typename => 'User', username => 'zed', name => 'Zed Name', uri => 'spotify:user:zed' } } };
+        my $it = +{ depth => 0, item => { __typename => 'PlaylistResponseWrapper', _uri => $d->{uri}, data => $d } };
+        return { data => { me => { libraryV3 => { __typename => 'LibraryPage', items => ($o == 0 ? [ $it ] : []), totalCount => 1, pagingInfo => { limit => 50, offset => $o } } } } };
+    };
+    k1b_setup(defs => [ $P, $Q ], all => sub { my ($e, $o) = @_; return (200, $JSON->encode($page->($o))) });
+    $CK->set('spoton_libv3_capped_acct1_' . $P->{id}, { at => $T }, 86400);
+    $CK->set($SK, { at => $T }, 86400);
+    k1b_run();
+    my $s6 = $SP->libraryMetaStatus() || {};
+    is(join(',', scalar(pf_requests()), $s6->{state} // '?', $s6->{missing} // '?', $s6->{skipped} // '?'), '1,ok,0,0',
+        'pt6: a playlist with a valid marker whose owner name the run resolved is neither missing nor skipped (skipped is a subset of missing)');
 });
 
 # 92-01 (GH #209): the per-playlist meta key carries the account

@@ -292,7 +292,7 @@ sub _readPort {
 sub sendCommand {
 	my ($self, $command, %params) = @_;
 
-	if (defined $params{uri} && $params{uri} !~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) {
+	if (defined $params{uri} && $params{uri} !~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/) {
 		$log->warn("SoloistWS: refusing to send '$command' with invalid uri (" . ($self->mac // '?') . "): " . $params{uri});
 		return 0;
 	}

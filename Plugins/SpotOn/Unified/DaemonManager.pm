@@ -400,6 +400,19 @@ sub _maskAccountId {
 # nothing about any later play (D-07: no fail-fast).
 my %audioKeyLastHalt;
 
+# 98-05 (HARD-03): per helper (keyed by player mac) the time() the poll acted on
+# a refused-key marker. While an entry exists, further marker lines of that
+# helper are recorded in %audioKeyLastHalt (so they never act later) but do not
+# act: one halt, one notice. The entry ends at the first poll that sees a fresh
+# live start (%helperLiveSince later than the entry) and in _clearAudioKeyMarks
+# (helper start, stop, shutdown). Recorded exceptions: (1) A6 - a Connect player
+# that stays LMS-live after the fork's pause gives no fresh live start; (2) a new
+# play no poll sees as a fresh live start after the halt (refused before the next
+# 5 s poll, or started inside the same 5 s poll interval as the halt's stop).
+# Neither is a suppression without end: the notice follows at the next fresh
+# live start a poll sees or at a helper restart.
+my %audioKeyHalted;
+
 # 89-02 (D-09): per helper the last "error audio key 0 1" line a /health
 # attribution was started for (one GET per new denial line), and the helpers
 # with such a GET in flight. Cleared with %audioKeyLastHalt.
@@ -438,6 +451,7 @@ my %helperLiveSince;
 sub _clearAudioKeyMarks {
     my ($mac) = @_;
     if (defined $mac) {
+        _clearAudioKeyHalted($mac);
         delete $audioKeyLastHalt{$mac};
         delete $audioKeyLastDenial{$mac};
         delete $audioKeyAttribPending{$mac};
@@ -446,12 +460,27 @@ sub _clearAudioKeyMarks {
         delete $helperLiveSince{$mac};
     }
     else {
+        _clearAudioKeyHalted();
         %audioKeyLastHalt = ();
         %audioKeyLastDenial = ();
         %audioKeyAttribPending = ();
         %audioKeyPairedDenial = ();
         %helperSessionUser = ();
         %helperLiveSince = ();
+    }
+    return;
+}
+
+# _clearAudioKeyHalted($mac) -- 98-05: forget only the halted state of one
+# player, or of all players when no mac is given. Touches nothing else (the
+# line dedupe %audioKeyLastHalt keeps its lines); the test reset uses this seam.
+sub _clearAudioKeyHalted {
+    my ($mac) = @_;
+    if (defined $mac) {
+        delete $audioKeyHalted{$mac};
+    }
+    else {
+        %audioKeyHalted = ();
     }
     return;
 }
@@ -801,7 +830,7 @@ sub _lazyIdleLmsStop {
         # but leaves no record, and clears an older unconsumed one.
         if ($owner->can('pluginData')) {
             $owner->pluginData(lazyResume =>
-                ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$})
+                ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z})
                     ? { index => $index, pos => $pos, url => $url, upd => $upd, at => time() }
                     : 0);
         }
@@ -2717,10 +2746,21 @@ sub _streamAlivePoll {
             # 89-02 (D-05, D-06, D-15): the fork's limit marker (CONTRACT-89).
             # One reaction per new marker line; a failure here never breaks the poll.
             my $haltLine = Plugins::SpotOn::API::Credentials->lastAudioKeyLine($tail, 'halt');
-            if (defined $haltLine && $haltLine ne ($audioKeyLastHalt{ $helper->mac } // '')) {
-                $audioKeyLastHalt{ $helper->mac } = $haltLine;
-                eval { _onAudioKeyHalt($helper, $haltLine); 1 }
-                    or $log->warn("SpotOn: refused-key marker handling failed: " . ($@ || 'unknown error'));
+            # 98-05 (HARD-03): a live start later than the halt ends the halted
+            # state before the act check; a marker line first seen while halted
+            # is recorded without acting, so it never acts later.
+            my $haltMac = $helper->mac;
+            delete $audioKeyHalted{$haltMac}
+                if defined $audioKeyHalted{$haltMac}
+                && defined $helperLiveSince{$haltMac}
+                && $helperLiveSince{$haltMac} > $audioKeyHalted{$haltMac};
+            if (defined $haltLine && $haltLine ne ($audioKeyLastHalt{$haltMac} // '')) {
+                $audioKeyLastHalt{$haltMac} = $haltLine;
+                unless (defined $audioKeyHalted{$haltMac}) {
+                    $audioKeyHalted{$haltMac} = time();
+                    eval { _onAudioKeyHalt($helper, $haltLine); 1 }
+                        or $log->warn("SpotOn: refused-key marker handling failed: " . ($@ || 'unknown error'));
+                }
             }
 
             my $state = Plugins::SpotOn::API::Credentials->classifyAudioKeyError($tail);

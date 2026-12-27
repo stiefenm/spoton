@@ -40,3 +40,7 @@ credentials.json
 tools/vm-rig/
 # rig-only helper that sources the rig ports, ships only with the rig
 tools/uat/rig-target.sh
+# internal tool, names the private CI repo; not published (orchestrator decision 98-13)
+tools/ci-local.sh
+# drift guard of that tool; it fails when the tool is missing, so it stays out with it
+t/core/99_ci_local_drift.t

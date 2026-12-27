@@ -1141,7 +1141,7 @@ fn end_valid_session_on_purpose(rs: &RecoveryShared, session: &Session) -> bool 
         return false;
     }
     rs.deliberate.store(true, Ordering::Release);
-    session.shutdown();
+    session.shutdown_with_reason("helper ended the valid session on purpose");
     true
 }
 
@@ -1373,7 +1373,10 @@ fn passthrough_mixer(config: MixerConfig) -> Result<Arc<dyn Mixer>, librespot_co
 const BURST_THRESHOLD_FRAMES: u64 = 20 * 4410;
 /// ... plus one maximal observed Spotify OGG page (230 ms, rounded up to 10240 frames).
 const BURST_PAGE_FRAMES: u64 = 10_240;
-/// 98440 frames = 2.232 s of lead the sink may build once per start().
+/// 98440 frames = 2.232 s of lead: the start credit the sink may build once per start() (rule a)
+/// and the lead a skip credit re-bases to once per mark generation (95-10 L5, `grant_skip_credit`;
+/// the field `credit_frames` then holds timeline + this - elapsed, 0 or more than this when the
+/// sink was behind or ahead of wall time). It is also the cap of the resume top-up and of the refund.
 const BURST_CREDIT_FRAMES: u64 = BURST_THRESHOLD_FRAMES + BURST_PAGE_FRAMES;
 /// 101-08 A2-CR-01 (D-13): the most a mark generation may get back for dropped old-serial
 /// pages (the lead of a session start, never more).
@@ -1766,11 +1769,33 @@ fn get_received_line(mono_ms: u64, relay_gen: u64, arrived_mono_ms: u64) -> Stri
 /// 96.4-09 IN-03 (GH #236): a GET answered 503 because Spirc stayed inactive after the wait. The line
 /// does not start with `GET request received`: extract-run, skip95_eval and the resume-reopen rule read
 /// that as a stream opening. `arrived_mono_ms` is when the request came in, before the Spirc wait.
-fn get_refused_line(arrived_mono_ms: u64) -> String {
+fn get_refused_line(arrived_mono_ms: u64, waited_ms: u64) -> String {
     format!(
-        "[spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms={}",
-        arrived_mono_ms
+        "[spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms={} waited_ms={}",
+        arrived_mono_ms, waited_ms
     )
+}
+
+/// D-10 (98-09): a `/stream` GET that arrives while the session is paused waits for audio that
+/// only the resume brings; the line says so once per GET.
+fn relay_waiting_paused_line() -> String {
+    "[spoton/unified] /stream: relay waiting, session paused".to_string()
+}
+
+/// D-08 (98-09): one field of the version triple on the start line. Characters outside
+/// `[0-9A-Za-z.+-]` are dropped, the value is cut at 32 characters, nothing left reads `unknown`.
+fn version_field(raw: Option<&str>) -> String {
+    let kept: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+        .take(32)
+        .collect();
+    if kept.is_empty() {
+        "unknown".to_string()
+    } else {
+        kept
+    }
 }
 
 /// 101-05 D-10 (GH #247): the upper bound (in 100 ms steps) of the /stream wait for Spirc. A device
@@ -1835,7 +1860,7 @@ fn deselect_event(event: &PlayerEvent, suppressed: bool) -> DeselectEvent {
 /// the end carries the PCM bytes the sink held back after a skip (prefix unchanged).
 ///
 /// 101.1-06 (D-02, D-13): `credit` is what the boundary itself granted (the PCM-Next skip
-/// credit, frames), None for no grant. The line is written after that decision, so it keeps one
+/// credit: the frames that leave at once, 98-11 A1-IN-1), None for no grant. The line is written after that decision, so it keeps one
 /// line per boundary; `mono_ms` and `lead` are read at the boundary, before the grant.
 fn track_generation_line(
     old_gen: u64,
@@ -1895,13 +1920,34 @@ fn pcm_drop_line(bytes: u64, gen: u64) -> String {
 
 /// D-11 (GH #237): the effective settings at daemon start (what the daemon runs with after
 /// every default and override, not what the plugin meant to send).
-fn start_settings_line(passthrough: bool, bitrate_kbps: u32, normalisation: bool, device_name: &str) -> String {
+fn start_settings_line(
+    passthrough: bool,
+    bitrate_kbps: u32,
+    normalisation: bool,
+    device_name: &str,
+    plugin: &str,
+    helper: &str,
+    fork: &str,
+) -> String {
+    // 98-11 (A1-IN-4): the name is printed right before the version triple; it must not close its
+    // own quotes or start a new line.
+    let device_name: String = device_name
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
     format!(
-        "[spoton/unified] effective settings: passthrough={} bitrate={} normalisation={} device_name=\"{}\"",
+        "[spoton/unified] effective settings: passthrough={} bitrate={} normalisation={} device_name=\"{}\" plugin={} helper={} fork={}",
         passthrough,
         bitrate_kbps,
         if normalisation { "on" } else { "off" },
-        device_name
+        device_name,
+        plugin,
+        helper,
+        fork
     )
 }
 
@@ -1916,15 +1962,33 @@ fn skip_refund_line(gen: u64, frames: u64, total: u64) -> String {
     )
 }
 
+/// 98-11 (A1-WR-1): the frames that leave unpaced at a skip credit write,
+/// `elapsed + credit_frames - timeline`. That is the cap (`BURST_CREDIT_FRAMES`) while
+/// `credit_frames` is above 0, and the whole gap `elapsed - timeline` (the cap or more) when it
+/// is 0. `credit_frames` itself is the pacing offset between sink timeline and wall time.
+fn skip_due_frames(credit_frames: u64, timeline: u128, elapsed: u128) -> u64 {
+    let due = elapsed.saturating_add(u128::from(credit_frames)).saturating_sub(timeline);
+    u64::try_from(due).unwrap_or(u64::MAX)
+}
+
 /// The INFO line of a granted skip-driven credit (95-10, L5). Diagnostic only, pinned by
-/// `skip95_onset_l5_credit_line_is_pinned`; no acceptance reads it.
-fn skip_credit_line(gen: u64, serial: u32) -> String {
+/// `skip95_onset_l5_credit_line_is_pinned`; no acceptance reads it. 98-11 (A1-WR-1): the
+/// sentence names what leaves at this write (`skip_due_frames`); `credit_frames=` is the raw
+/// field the sink re-based to this write (it can be 0 or above the cap, 98-10 D-12). The line
+/// ends with its inputs (`timeline` = the sink's pacing timeline at the write, `elapsed` =
+/// frames of wall time since the pacing clock began). The prefix up to `burst credit ` is what
+/// extract-run matches.
+fn skip_credit_line(gen: u64, serial: u32, credit_frames: u64, timeline: u128, elapsed: u128) -> String {
+    let due = skip_due_frames(credit_frames, timeline, elapsed);
     format!(
-        "[spoton/unified] skip-driven relay start: burst credit {} frames ({}ms) for the new serial {} gen={}",
-        BURST_CREDIT_FRAMES,
-        BURST_CREDIT_FRAMES * 1000 / u64::from(SAMPLE_RATE),
+        "[spoton/unified] skip-driven relay start: burst credit {} frames ({}ms) for the new serial {} gen={} credit_frames={} timeline={} elapsed={}",
+        due,
+        due.saturating_mul(1000) / u64::from(SAMPLE_RATE),
         serial,
-        gen
+        gen,
+        credit_frames,
+        timeline,
+        elapsed
     )
 }
 
@@ -2037,7 +2101,10 @@ struct UnifiedHttpStreamSink {
     drops_in_episode: u64,
     // Quick 261109-f4r (C): relay -> sink "fresh relay start" signal and the credit it may buy.
     burst: Arc<BurstArm>,
-    // Frames of lead granted by the credit since the last start()/stop() (0 = none).
+    // Frames of credit in force since the last start()/stop() (0 = none). A start credit sets
+    // BURST_CREDIT_FRAMES; a skip credit (95-10 L5) re-bases it to the
+    // write (timeline + BURST_CREDIT_FRAMES - elapsed, so it can be 0 or above the constant); a
+    // resume top-up sets the top-up (101.1-03). 98-10 (95-10 IN-04): it is not the constant.
     credit_frames: u64,
     // 101-08 A2-CR-01 (D-13): lead given back for old-serial pages the relay dropped after a
     // skip on the same connection (Previous as a seek). Separate from credit_frames so rule (c)
@@ -2096,6 +2163,8 @@ struct UnifiedHttpStreamSink {
     pcm_next_pending: bool,
     skip_credit_lines: u64,
     last_generation_line: Option<String>,
+    // 98-11 (A1-WR-1): the last skip credit line, kept so a test can read what the sink printed.
+    last_skip_credit_line: Option<String>,
 }
 
 impl UnifiedHttpStreamSink {
@@ -2177,6 +2246,7 @@ impl UnifiedHttpStreamSink {
             pcm_next_pending: false,
             skip_credit_lines: 0,
             last_generation_line: None,
+            last_skip_credit_line: None,
         }
     }
 
@@ -2485,10 +2555,15 @@ impl UnifiedHttpStreamSink {
     /// write of a serial other than the pre-skip one. After a skip LMS drops the old `/stream`
     /// and the player's buffer with it, so the lead the sink built before (start credit, pacing
     /// ahead of wall time) is gone and the new serial alone must fill the LMS start gate. The
-    /// credit is therefore re-based to THIS write: from here the sink may run exactly
-    /// BURST_CREDIT_FRAMES ahead of wall time, the lead of a session start, never more (slack
-    /// from a slow load, the sink behind wall time, counts against it). 1x holds after it.
-    fn grant_skip_credit(&mut self, gen: u64, serial: u32, timeline_frames: u128) {
+    /// credit is therefore re-based to THIS write: from here the sink may run
+    /// BURST_CREDIT_FRAMES ahead of wall time, the lead of a session start (slack from a slow
+    /// load, the sink behind wall time, counts against it). 1x holds after it. The bound is
+    /// "at most BURST" only while the sink is no more than BURST behind wall time: further
+    /// behind, the credit is 0 and the sink first catches up to wall time at once, which
+    /// releases more than BURST (less than before L5, but not "never more"; 98-10, 95-10 IN-04).
+    /// Returns the frames due at this write (`skip_due_frames`), None when the mark generation
+    /// already bought its credit.
+    fn grant_skip_credit(&mut self, gen: u64, serial: u32, timeline_frames: u128) -> Option<u64> {
         if gen <= self.skip_credit_gen {
             log::debug!(
                 "[spoton/unified] skip-driven relay start: no burst credit, mark generation {} already used",
@@ -2496,7 +2571,7 @@ impl UnifiedHttpStreamSink {
             );
             // 101.1-03 (D-01): a skip-driven relay start is a new GET all the same.
             self.lead_known = false;
-            return;
+            return None;
         }
         self.skip_credit_gen = gen;
         self.skip_credit_at = Some(Instant::now());
@@ -2520,12 +2595,16 @@ impl UnifiedHttpStreamSink {
         self.lead_origin_frames = signed_origin(timeline_frames, elapsed_frames);
         self.lead_known = true;
         self.skip_credit_lines += 1;
-        log::info!("{}", skip_credit_line(gen, serial));
+        let line = skip_credit_line(gen, serial, self.credit_frames, timeline_frames, elapsed_frames);
+        log::info!("{line}");
+        self.last_skip_credit_line = Some(line);
+        Some(skip_due_frames(self.credit_frames, timeline_frames, elapsed_frames))
     }
 
     /// 101.1-06 (D-02, RESEARCH Pattern 3): the skip credit of a PCM Next, decided at the sink's
-    /// track generation boundary (`write`), once per boundary. Returns the credit granted, the
-    /// cap (BURST_CREDIT_FRAMES: `grant_skip_credit` re-bases to exactly that lead), or None.
+    /// track generation boundary (`write`), once per boundary. Returns the frames due at this
+    /// write (`skip_due_frames`: the cap, or more when the sink was further behind wall time than
+    /// the cap), or None.
     ///
     /// - Waits (the boundary stays pending) while the old title's PCM drop episode is open
     ///   (`pcm_drop_due`): no old-title byte is credited.
@@ -2551,8 +2630,7 @@ impl UnifiedHttpStreamSink {
             return None;
         }
         // PCM has no serial; 0 stands in for the line's `new serial` field.
-        self.grant_skip_credit(gen, 0, timeline_frames);
-        Some(BURST_CREDIT_FRAMES)
+        self.grant_skip_credit(gen, 0, timeline_frames)
     }
 
     /// Non-blocking hand-over of one chunk to the /stream relay (GH #202).
@@ -3273,6 +3351,13 @@ impl SkipMark {
     fn clear_pause(&self) {
         self.clear_play_stamp();
         self.pause.store(false, Ordering::Release);
+    }
+
+    /// D-10 (98-09): is the player paused now? A read only; unlike `take_pause` it clears nothing,
+    /// so the `/stream` handler can log "relay waiting, session paused" without costing the sink
+    /// its resume credit.
+    fn is_paused(&self) -> bool {
+        self.pause.load(Ordering::Acquire)
     }
 
     /// 101.1-03 (D-02): the sink's start() takes the flag (reads and clears it). A flag the
@@ -4424,7 +4509,8 @@ async fn unified_http_server(
                                 waited += 1;
                             }
                             if !spirc_active.load(Ordering::Acquire) {
-                                log::debug!("{}", get_refused_line(diag_arrived_mono_ms));
+                                // D-10 (98-09): INFO, with how long the wait was (100 ms steps).
+                                log::info!("{}", get_refused_line(diag_arrived_mono_ms, u64::from(waited) * 100));
                                 let body = Full::new(Bytes::new())
                                     .map_err(|e| match e {})
                                     .boxed();
@@ -4469,6 +4555,13 @@ async fn unified_http_server(
 
                             // Reset browse_preempting flag for this new relay session.
                             browse_preempting.store(false, Ordering::Release);
+
+                            // D-10 (98-09): a GET that arrives while the session is paused waits for
+                            // audio that only the resume brings; say so once per GET. The read does
+                            // not take the flag, the sink's start() still owns the resume credit.
+                            if transfer_state.skip_mark.is_paused() {
+                                log::info!("{}", relay_waiting_paused_line());
+                            }
 
                             // Wait for OGG headers before draining — on track
                             // transitions LMS reconnects before the sink has
@@ -5442,7 +5535,15 @@ pub async fn run_unified(
     // D-11 (GH #237): what the daemon actually runs with.
     log::info!(
         "{}",
-        start_settings_line(passthrough, bitrate_kbps, enable_normalisation, device_name)
+        start_settings_line(
+            passthrough,
+            bitrate_kbps,
+            enable_normalisation,
+            device_name,
+            &version_field(std::env::var("SPOTON_PLUGIN_VERSION").ok().as_deref()),
+            &version_field(Some(env!("CARGO_PKG_VERSION"))),
+            &version_field(option_env!("SPOTON_FORK_REV")),
+        )
     );
     log::info!(
         "[spoton/unified] --buffer-latency-ms {} accepted but inert: the Connect sink \
@@ -6138,7 +6239,7 @@ pub async fn run_unified(
                         };
                         recovery_shared.deliberate.store(true, Ordering::Release);
                         if !session_cur.is_invalid() {
-                            session_cur.shutdown();
+                            session_cur.shutdown_with_reason("new ZeroConf credentials");
                         }
                         connecting = true;
                     }
@@ -6222,7 +6323,7 @@ pub async fn run_unified(
                                         if limit.map(|l| attempt_started.elapsed() >= l).unwrap_or(false)
                                             && !session_try.is_invalid()
                                         {
-                                            session_try.shutdown();
+                                            session_try.shutdown_with_reason("recovery attempt over its limit");
                                         }
                                         tokio::time::sleep(delay).await;
                                         attempt += 1;
@@ -6600,7 +6701,7 @@ pub async fn run_unified(
                     };
                     recovery_shared.deliberate.store(true, Ordering::Release);
                     if !session_cur.is_invalid() {
-                        session_cur.shutdown();
+                        session_cur.shutdown_with_reason("Browse-triggered session reconnect");
                     }
 
                     connecting = true;
@@ -6764,7 +6865,7 @@ pub async fn run_unified(
                         s.clone()
                     };
                     if !session_cur.is_invalid() {
-                        session_cur.shutdown();
+                        session_cur.shutdown_with_reason("Browse-only session reconnect");
                     }
                     let ns = Session::new(session_config.clone(), Some(reconnect_cache.clone()));
                     match ns.connect(credentials.clone(), false).await {
@@ -7798,7 +7899,7 @@ mod sink_burst_credit_tests {
         drive(&mut r, 13..=13);
         let t = Instant::now();
         write_raw(&mut r.sink, ogg_page(0, S1, 30));
-        // S1 page 3: timeline 105840 + 26460 - credit 98440 = 33860 frames = 768 ms since start
+        // S1 page 3: timeline 114660 + 26460 - credit 98440 = 42680 frames = 968 ms since start
         drive_serial(&mut r, S1, 1..=3);
         let took = t.elapsed();
         assert!(
@@ -7850,10 +7951,34 @@ mod sink_burst_credit_tests {
     /// The INFO line of a granted skip credit is pinned (diagnostic, read by no acceptance).
     #[test]
     fn skip95_onset_l5_credit_line_is_pinned() {
+        // 98-11 (A1-WR-1): the sentence names what leaves at this write
+        // (elapsed + credit_frames - timeline); `credit_frames=` keeps the raw pacing offset.
         assert_eq!(
-            skip_credit_line(2, 1234),
-            "[spoton/unified] skip-driven relay start: burst credit 98440 frames (2232ms) for the new serial 1234 gen=2"
+            skip_credit_line(2, 1234, 196880, 105840, 7400),
+            "[spoton/unified] skip-driven relay start: burst credit 98440 frames (2232ms) for the new serial 1234 gen=2 credit_frames=196880 timeline=105840 elapsed=7400"
         );
+        // Offset 0 (the sink was further behind wall time than the cap): the whole gap leaves.
+        assert_eq!(
+            skip_credit_line(3, 77, 0, 90000, 190000),
+            "[spoton/unified] skip-driven relay start: burst credit 100000 frames (2267ms) for the new serial 77 gen=3 credit_frames=0 timeline=90000 elapsed=190000"
+        );
+    }
+
+    /// 98-10 D-12 IN-03: the production part keeps the skip start wired: `relay_start_skip` is called
+    /// exactly once with the mark read after the header wait and the header serial, and nothing in
+    /// production arms the burst directly (`burst.arm();` is a test helper form). The `_kept` call
+    /// (`relay_start_arm_kept`) has its own pin, `rr3_wr_01_relay_start_hands_the_kept_frames_over_...`.
+    #[test]
+    fn skip95_relay_start_skip_is_wired_once() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        let code: String = production.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            code.matches("relay_start_skip(skip_mark_now, diag_s0)").count(),
+            1,
+            "the relay start reads the skip mark once and hands it to relay_start_skip"
+        );
+        assert_eq!(code.matches("burst.arm();").count(), 0, "production never arms the burst directly");
     }
 
     /// 95-10 review WR-01, RED before the fix: a skip that changed nothing (the pre-skip serial
@@ -11684,10 +11809,10 @@ mod gh237_diag_tests {
 
     #[test]
     fn in03_refused_line_form() {
-        let line = get_refused_line(12000);
+        let line = get_refused_line(12000, 5000);
         assert_eq!(
             line,
-            "[spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms=12000"
+            "[spoton/unified] /stream: GET refused 503 (Spirc not active) arrived_mono_ms=12000 waited_ms=5000"
         );
         // not a stream-opening line: extract-run, skip95_eval and the resume-reopen rule match `GET request received`
         assert!(!line.contains("GET request received"));
@@ -11704,7 +11829,7 @@ mod gh237_diag_tests {
         let arrived = handler.find("let diag_arrived_mono_ms = diag_mono_ms();").expect("arrival stamp");
         let wait = handler.find("Wait up to 5s for Spirc").expect("the Spirc wait");
         assert!(arrived < wait, "the arrival is stamped before the Spirc wait");
-        let refused = handler.find("get_refused_line(diag_arrived_mono_ms)").expect("the 503 branch writes its line");
+        let refused = handler.find("get_refused_line(diag_arrived_mono_ms, ").expect("the 503 branch writes its line");
         assert!(refused > wait, "the refused line belongs to the 503 branch after the wait");
         assert!(
             handler.contains("get_received_line(diag_get_mono_ms, my_relay_gen, diag_arrived_mono_ms)"),
@@ -11727,13 +11852,121 @@ mod gh237_diag_tests {
 
     #[test]
     fn gh237_start_settings_line_form() {
+        // D-08 (98-09): the line ends with the version triple ` plugin=<v> helper=<v> fork=<sha7>`.
         assert_eq!(
-            start_settings_line(true, 320, false, "vm-flac"),
-            "[spoton/unified] effective settings: passthrough=true bitrate=320 normalisation=off device_name=\"vm-flac\""
+            start_settings_line(true, 320, false, "vm-flac", "4.2.1", "4.2.1", "6861a4d"),
+            "[spoton/unified] effective settings: passthrough=true bitrate=320 normalisation=off device_name=\"vm-flac\" plugin=4.2.1 helper=4.2.1 fork=6861a4d"
         );
         assert_eq!(
-            start_settings_line(false, 160, true, "kitchen"),
-            "[spoton/unified] effective settings: passthrough=false bitrate=160 normalisation=on device_name=\"kitchen\""
+            start_settings_line(false, 160, true, "kitchen", "unknown", "4.3.0-beta.1", "unknown"),
+            "[spoton/unified] effective settings: passthrough=false bitrate=160 normalisation=on device_name=\"kitchen\" plugin=unknown helper=4.3.0-beta.1 fork=unknown"
+        );
+    }
+
+    #[test]
+    fn d08_version_field_is_restricted_and_cut() {
+        assert_eq!(version_field(Some("4.2.1")), "4.2.1");
+        assert_eq!(version_field(Some("4.3.0-beta.1+build")), "4.3.0-beta.1+build");
+        assert_eq!(version_field(None), "unknown", "an absent env gives unknown");
+        assert_eq!(version_field(Some("")), "unknown");
+        assert_eq!(version_field(Some("4.2 1\n x=y\"")), "4.21xy", "spaces, newlines, quotes and = are dropped");
+        assert_eq!(version_field(Some("!!! ===")), "unknown", "nothing allowed left reads unknown");
+        let forty = "a".repeat(40);
+        assert_eq!(version_field(Some(&forty)).len(), 32, "at most 32 characters");
+        assert_eq!(version_field(Some("\u{00e4}\u{00f6}1.0")), "1.0", "non-ASCII letters are dropped");
+    }
+
+    #[test]
+    fn d08_start_line_cannot_be_forged_through_the_plugin_value() {
+        let line = start_settings_line(true, 320, false, "d", &version_field(Some("1.0\n[spoton/unified] fake line")), "h", "f");
+        assert!(!line.contains('\n'), "one line, whatever the env carried");
+        assert!(line.ends_with(" plugin=1.0spotonunifiedfakeline helper=h fork=f"), "got {line}");
+    }
+
+    /// 98-11 (A1-IN-4): the player name stands right before the version triple; it cannot close
+    /// its own quotes or break the line, so a name cannot forge a second triple.
+    #[test]
+    fn a1_in_4_device_name_cannot_forge_the_version_triple() {
+        let line = start_settings_line(true, 320, false, "x\" plugin=9.9.9 fork=abcdef0\nnext", "1.0", "h", "f");
+        assert!(!line.contains('\n'), "one line: {line}");
+        assert_eq!(line.matches('"').count(), 2, "only the two quotes around the name: {line}");
+        assert!(line.ends_with(" device_name=\"x' plugin=9.9.9 fork=abcdef0 next\" plugin=1.0 helper=h fork=f"), "got {line}");
+    }
+
+    #[test]
+    fn d08_start_line_caller_reads_the_three_sources() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        assert!(production.contains("std::env::var(\"SPOTON_PLUGIN_VERSION\")"), "plugin from the env Daemon.pm sets");
+        assert!(production.contains("env!(\"CARGO_PKG_VERSION\")"), "helper from the crate version");
+        assert!(production.contains("option_env!(\"SPOTON_FORK_REV\")"), "fork from build.rs");
+    }
+
+    // D-08 point 5 / D-20 (98-09): every helper call that invalidates a Session names its reason (the
+    // fork logs it at info on `librespot_core::session::shutdown`); the five production sites and
+    // nothing else, so a new site cannot go back to the reasonless `shutdown()`.
+    #[test]
+    fn d20_every_production_session_shutdown_names_a_reason() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        // (`s.shutdown()` elsewhere is the Spirc handle, not a Session)
+        for plain in ["session.shutdown()", "session_cur.shutdown()", "session_try.shutdown()"] {
+            assert_eq!(production.matches(plain).count(), 0, "{plain} without a reason in production code");
+        }
+        assert_eq!(production.matches(".shutdown_with_reason(\"").count(), 5, "the five Session callers name their reason");
+    }
+
+    // D-10 (98-09): the 503 Spirc-wait line is INFO and says how long the wait was.
+    #[test]
+    fn d10_refused_line_is_info_and_carries_waited_ms() {
+        let src = include_str!("unified.rs");
+        let production = src.split("\n#[cfg(test)]\nmod ").next().expect("production part");
+        assert!(
+            production.contains("log::info!(\"{}\", get_refused_line(diag_arrived_mono_ms, u64::from(waited) * 100));"),
+            "the 503 branch logs at info with the waited ms (100 ms steps)"
+        );
+        assert!(
+            !production.contains("log::debug!(\"{}\", get_refused_line("),
+            "no debug-level copy of the refused line"
+        );
+    }
+
+    // D-10 (98-09): a /stream GET that waits while the session is paused says so once.
+    #[test]
+    fn d10_relay_waiting_paused_line_form() {
+        let line = relay_waiting_paused_line();
+        assert_eq!(line, "[spoton/unified] /stream: relay waiting, session paused");
+        assert!(!line.contains("GET request received"), "not a stream-opening line");
+        assert!(!line.contains('\u{2014}') && !line.contains('\u{2013}'), "only the plain hyphen");
+    }
+
+    #[test]
+    fn d10_is_paused_reads_without_taking() {
+        let mark = SkipMark::default();
+        assert!(!mark.is_paused());
+        mark.note_pause();
+        assert!(mark.is_paused());
+        assert!(mark.is_paused(), "a read clears nothing");
+        assert!(mark.take_pause(), "the sink's start() still takes the flag");
+        assert!(!mark.is_paused());
+        mark.note_pause();
+        mark.clear_pause();
+        assert!(!mark.is_paused());
+    }
+
+    #[test]
+    fn d10_paused_wait_line_sits_between_the_claim_and_the_header_wait() {
+        let src = include_str!("unified.rs");
+        let handler = src.split("// ---- GET /stream").nth(1).expect("the /stream handler");
+        let handler = handler.split("\n#[cfg(test)]\nmod ").next().expect("production part of the handler");
+        let claim = handler.find("let my_relay_gen = relay_gen.fetch_add(1").expect("relay claim");
+        let line = handler.find("relay_waiting_paused_line()").expect("the handler writes the paused-wait line");
+        let wait = handler.find("wait_for_ogg_headers(").expect("the header wait");
+        assert!(claim < line && line < wait, "claim, then the line, then the wait");
+        assert_eq!(handler.matches("relay_waiting_paused_line()").count(), 1, "once per GET");
+        assert!(
+            handler[..wait].contains("transfer_state.skip_mark.is_paused()"),
+            "gated by the non-consuming read of the pause flag"
         );
     }
 
@@ -14034,6 +14267,56 @@ mod pcm_skip_credit_tests {
         packets(&mut r, 9);
         let took = t.elapsed();
         assert!(took < Duration::from_millis(150), "400 ms of audio took {took:?}, still at 1x");
+    }
+
+    /// 98-11 (A1-WR-1): the figure of the skip credit sentence (`burst credit <n> frames`).
+    fn sentence_frames(line: &str) -> u64 {
+        let rest = line.split("burst credit ").nth(1).expect("the sentence");
+        rest.split(' ').next().unwrap().parse().expect("a number")
+    }
+
+    /// 98-11 (A1-WR-1): what leaves unpaced at the grant write is `elapsed + credit_frames -
+    /// timeline`, not the pacing offset `credit_frames`: the sentence names that figure.
+    /// Sink behind wall time by more than the cap: the offset is 0, the burst is the whole gap.
+    #[test]
+    fn a1_wr_1_grant_zero_line_names_what_leaves_at_once() {
+        let mut r = rig(256, 0, false);
+        let _ = next_pending(&mut r);
+        r.sink.began_at = Instant::now() - Duration::from_secs(10);
+        pcm_packet(&mut r);
+        assert_eq!(r.sink.credit_frames, 0, "the sink was more than the cap behind wall time");
+        let line = r.sink.last_skip_credit_line.clone().expect("the skip credit line");
+        let n = sentence_frames(&line);
+        assert!(n > CAP, "more than the cap leaves at once, the line says {n}: {line}");
+        // 98-11 (A1-IN-1): the generation line of the same write names the same figure.
+        let g = r.sink.last_generation_line.clone().expect("the generation line");
+        assert!(g.ends_with(&format!(" credit={n}")), "generation line {g} vs sentence {line}");
+    }
+
+    /// 98-11 (A1-WR-1): the sink ahead of wall time (start credit in force): the offset field is
+    /// more than the cap and grows with every skip, the burst is exactly the cap.
+    #[test]
+    fn a1_wr_1_start_credit_in_force_line_names_the_cap() {
+        let mut r = rig(256, 0, false);
+        let _ = next_pending(&mut r);
+        r.sink.began_at = Instant::now();
+        pcm_packet(&mut r);
+        assert!(r.sink.credit_frames > CAP, "the offset field is above the cap: {}", r.sink.credit_frames);
+        let line = r.sink.last_skip_credit_line.clone().expect("the skip credit line");
+        assert_eq!(sentence_frames(&line), CAP, "{line}");
+    }
+
+    /// 98-11 (A1-WR-1): a 1 s load (sink 1 s behind wall time, offset below the cap): the burst
+    /// is still exactly the cap.
+    #[test]
+    fn a1_wr_1_load_gap_line_names_the_cap() {
+        let mut r = rig(256, 0, false);
+        let _ = next_pending(&mut r);
+        r.sink.began_at = Instant::now() - Duration::from_secs(1);
+        pcm_packet(&mut r);
+        assert!(r.sink.credit_frames > 0 && r.sink.credit_frames < CAP, "{}", r.sink.credit_frames);
+        let line = r.sink.last_skip_credit_line.clone().expect("the skip credit line");
+        assert_eq!(sentence_frames(&line), CAP, "{line}");
     }
 
     /// A second generation boundary under the same mark generation grants nothing (the line says

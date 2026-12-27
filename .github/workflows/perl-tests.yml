@@ -10,12 +10,16 @@ on:
 # The private repo stiefenm/spoton-ci bills Actions minutes, so there both jobs
 # run only on a manual start (decided 2026-12-09). In stiefenm/spoton the
 # condition is always true, push and pull_request behave as before. A skipped
-# job costs 0 minutes.
+# job costs 0 minutes. Private pre-checks no longer run in stiefenm/spoton-ci;
+# since 2026-12-25 they run locally via tools/ci-local.sh.
 jobs:
   test:
     name: Perl ${{ matrix.perl }}
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     if: github.repository != 'stiefenm/spoton-ci' || github.event_name == 'workflow_dispatch'
+    env:
+      SPOTON_REQUIRE_PARSERS: 1
     strategy:
       fail-fast: false
       matrix:
@@ -32,8 +36,8 @@ jobs:
 
       - name: Install test dependencies
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev > /dev/null 2>&1
-          cpanm --notest --quiet Crypt::OpenSSL::Random HTTP::Date URI
+          sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev libexpat1-dev > /dev/null 2>&1
+          PERL_MM_USE_DEFAULT=1 TT_ACCEPT=y cpanm --notest --quiet Crypt::OpenSSL::Random HTTP::Date URI Template@2.21 XML::Simple@2.15
 
       # One step per test group (BAIL_OUT isolation). `prove -lr` on an empty
       # or mis-typed directory ends `Result: NOTESTS` with exit 0, so every
@@ -74,7 +78,10 @@ jobs:
   amputation:
     name: Amputation ${{ matrix.side }}
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     if: github.repository != 'stiefenm/spoton-ci' || github.event_name == 'workflow_dispatch'
+    env:
+      SPOTON_REQUIRE_PARSERS: 1
     strategy:
       fail-fast: false
       matrix:
@@ -91,8 +98,8 @@ jobs:
 
       - name: Install test dependencies
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev > /dev/null 2>&1
-          cpanm --notest --quiet Crypt::OpenSSL::Random HTTP::Date URI
+          sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev libexpat1-dev > /dev/null 2>&1
+          PERL_MM_USE_DEFAULT=1 TT_ACCEPT=y cpanm --notest --quiet Crypt::OpenSSL::Random HTTP::Date URI Template@2.21 XML::Simple@2.15
 
       # comm compares bytewise; sort must use the same collation (LC_ALL=C on
       # both), or an overlap where the orders diverge is silently missed.

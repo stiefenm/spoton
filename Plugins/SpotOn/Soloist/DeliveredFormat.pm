@@ -126,14 +126,18 @@ sub parseLog {
 # noteSongStart($class, $clientOrMac, $uri) -- a new song starts on this player:
 # open a fresh read window for it. A repeated call for the same uri (seek,
 # rewind, reconnect: onStream fires for each) keeps the window and its record.
+# Returns the PREVIOUS noted uri when it opens a new window (98-06: FormatGuard
+# judges that title now that it is over), undef for the first title of a
+# player, a repeat or a refused uri. Existing callers ignore the return.
 sub noteSongStart {
     my ($class, $clientOrMac, $uri) = @_;
     my $mac = _macOf($clientOrMac);
-    return unless defined $mac && defined $uri && $uri =~ /\Aspotify:(?:track|episode):[A-Za-z0-9]+\z/;
-    return if defined $_lastNoted{$mac} && $_lastNoted{$mac} eq $uri;
+    return undef unless defined $mac && defined $uri && $uri =~ /\Aspotify:(?:track|episode):[A-Za-z0-9]+\z/;
+    return undef if defined $_lastNoted{$mac} && $_lastNoted{$mac} eq $uri;
+    my $prev = $_lastNoted{$mac};
     $_lastNoted{$mac} = $uri;
     $class->_openWindow($mac, $uri);
-    return;
+    return $prev;
 }
 
 sub _openWindow {

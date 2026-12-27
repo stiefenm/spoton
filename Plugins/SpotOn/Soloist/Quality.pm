@@ -106,6 +106,8 @@ my %UNREACH_TIMER;    # mac -> the pending retry timer's callback (killable)
 my $RECONCILE_BUSY_SINCE = 0;
 my $RECONCILE_BUSY_MAC;
 my $RECONCILE_GEN = 0;
+my %HANDLED;    # 98-06: mac => 1 once the delivered-format net acted in this daemon start
+my %GEN;        # 98-06: mac => daemon start counter (a read-back from an older start is stale)
 
 # ============================================================
 # Pure helpers
@@ -823,6 +825,84 @@ sub _needsReconcile {
     return 1;
 }
 
+# onDeliveredMismatch($class, $mac) -- 98-06 (HARD-04, D-05, D-19): FormatGuard saw
+# FORMAT_STREAK_N titles in a row delivered below this player's setting. Once per
+# daemon start per player, and only when the server still holds OUR level:
+#   - our wanted level is one this module never writes (1, 6; isValidLevel) -> nothing
+#     is read or written (outcome=not_writable)
+#   - the daemon is not logged in -> nothing (not_logged_in)
+#   - read-back failed or unparsable -> nothing written (no_readback)
+#   - the player left while the read-back was on its way -> nothing (player_gone)
+#   - the setting changed while the read-back was on its way -> nothing written,
+#     whatever the answer holds (setting_changed); the change wrote itself
+#     (98-11 A2-WR-1, RR1-IN-2)
+#   - read-back differs -> the user chose it in the Spotify app: logged, nothing
+#     written (app_choice)
+#   - read-back equals the wanted level -> ONE re-push through _writeAndVerify with
+#     { reconcile => 1 } (a rejection resets no pref) (outcome=rewrite)
+# The read and the write go through read/_writeAndVerify, i.e. SpClient->gate (D-07);
+# the Soloist prefs file is not touched (97.1 D-20). No message on the player (D-05).
+# A read-back that arrives after a new daemon start (generation changed) writes nothing.
+sub onDeliveredMismatch {
+    my ($class, $mac) = @_;
+    return unless defined $mac && length $mac;
+    return if $HANDLED{$mac}++;    # once per daemon start
+
+    my $outcome = sub {
+        my ($what, $readback) = @_;
+        main::INFOLOG && $log->is_info && $log->info(
+            "SpotOn Soloist delivered format read-back: mac=$mac outcome=$what readback=" . (defined $readback ? $readback : 'none')
+        );
+    };
+
+    my $client = Slim::Player::Client::getClient($mac);
+    my $wanted = $client ? $class->effectiveLevelForClient($client) : undef;
+    unless ($client && $class->isValidLevel($wanted)) {
+        $outcome->('not_writable');
+        return;
+    }
+    unless ($class->_loggedInNow($mac)) {
+        $outcome->('not_logged_in');
+        return;
+    }
+
+    my $gen = $GEN{$mac} // 0;
+
+    $class->read($mac, sub {
+        my ($level, $err) = @_;
+        return if ($GEN{$mac} // 0) != $gen;    # a new daemon start since: stale reply
+
+        unless (defined $level) {
+            $outcome->('no_readback');
+            return;
+        }
+        my $label = $class->labelFor($level) || 'unknown';
+        # 98-11 (A2-WR-1, RR1-IN-2): the read can take seconds. Look at the player
+        # and its setting again before judging the answer: a level saved meanwhile
+        # is never overwritten and never blamed on the Spotify app.
+        my $now = Slim::Player::Client::getClient($mac);
+        unless ($now) {
+            $outcome->('player_gone', $label);
+            return;
+        }
+        unless ($class->effectiveLevelForClient($now) == $wanted) {
+            $outcome->('setting_changed', $label);
+            return;
+        }
+        unless ($level == $wanted) {
+            $outcome->('app_choice', $label);
+            return;
+        }
+        # the scope that holds the level now
+        my $own   = $prefs->client($now)->get('soloistQuality');
+        my $scope = (defined $own && $own ne 'global' && $class->isStorableLevel($own))
+            ? { kind => 'client', client => $now }
+            : { kind => 'global' };
+        $outcome->('rewrite', $label);
+        $class->_writeAndVerify($mac, $wanted, $scope, sub { }, { reconcile => 1 });
+    });
+}
+
 # onDaemonReady($class, $mac) -- called once per daemon start from
 # SoloistDaemon's on_found. R1 (quick 261112-ca5 rework): the daemon is not
 # logged in at this point, so this occasion posts NOTHING -- a write before the
@@ -833,6 +913,17 @@ sub onDaemonReady {
     my ($class, $mac) = @_;
 
     return unless (($prefs->get('backend') || 'librespot') eq 'soloist');
+
+    # 98-06 (HARD-04): a new daemon start is a new occasion for the delivered-format
+    # safety net: forget the streak and the once-guard, and invalidate a read-back
+    # still on its way from the old start. Before any early return below.
+    $GEN{$mac}++;
+    delete $HANDLED{$mac};
+    eval {
+        require Plugins::SpotOn::Soloist::FormatGuard;
+        Plugins::SpotOn::Soloist::FormatGuard->reset($mac);
+        1;
+    } or $log->warn("Soloist::Quality: FormatGuard reset failed: " . ($@ // 'unknown'));
 
     my $client = Slim::Player::Client::getClient($mac) or return;
     return unless $class->_needsReconcile($client);

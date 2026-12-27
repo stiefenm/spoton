@@ -5,6 +5,8 @@ use utf8;
 use Test::More;
 use File::Basename qw(dirname);
 use Cwd qw(abs_path);
+use File::Temp qw(tempdir);
+use File::Path qw(make_path);
 
 # quick 261115-k6r: help and feedback links on the settings page, homepage metadata.
 #
@@ -335,10 +337,38 @@ sub append_to_lang {
 
     push @INC, '/usr/share/squeezeboxserver/CPAN' if -d '/usr/share/squeezeboxserver/CPAN';
     SKIP: {
+        my $tt_ok  = eval { require Template::Parser; 1 };
+        my $tt_err = $@;
+        # 98-02: CI installs the parser and sets SPOTON_REQUIRE_PARSERS=1, so a failed
+        # install is a failure there, never a silent skip. Unset: unchanged SKIP.
+        if (!$tt_ok && $ENV{SPOTON_REQUIRE_PARSERS}) {
+            fail('Template::Parser not loadable and SPOTON_REQUIRE_PARSERS is set');
+            diag($tt_err);
+            last SKIP;
+        }
         skip 'Template::Parser not loadable (CI has no LMS CPAN tree); the directive count still runs', 2
-            unless eval { require Template::Parser; 1 };
+            unless $tt_ok;
         ok(Template::Parser->new({})->parse($html), 'Template::Parser parses the real template');
         ok(!Template::Parser->new({})->parse($mut), 'Template::Parser rejects the mutant without END');
+    }
+
+    # 98-11 A4-WR-1: LMS compiles the page with Template 2.21, which ends a [%# comment
+    # at the first %] and runs the rest as directives. A newer parser accepts this, so
+    # it cannot judge the cell (RR1-IN-6).
+    SKIP: {
+        skip 'Template::Parser not loadable; the directive count still runs', 1 unless $INC{'Template/Parser.pm'};
+        my $version = Template::Parser->VERSION;
+        if ($version >= 3) {
+            my $why = "Template $version loaded from $INC{'Template/Parser.pm'}: this cell needs Template 2.x as LMS ships it";
+            if ($ENV{SPOTON_REQUIRE_PARSERS}) {
+                fail($why);
+                last SKIP;
+            }
+            skip $why, 1;
+        }
+        my $nested = $html . "\n[%# note: the [% credits %] row sits above; an [% ELSE %] branch is not needed %]\n";
+        ok(!Template::Parser->new({})->parse($nested),
+            'Template::Parser rejects directives nested in a comment, as LMS 2.21 does');
     }
 }
 
@@ -641,8 +671,19 @@ for my $rel ('repo.xml', 'docs/beta/repo.xml') {
     ok(np(check_descriptor($mut)) > 0, "mutant of $rel without the link is reported");
 
     SKIP: {
-        skip 'XML::Simple not loadable (CI has no LMS CPAN tree); the regex leg still runs', 2
-            unless eval { require XML::Simple; 1 };
+        # LMS reads install.xml and repo.xml through XML::Parser, so both are needed
+        my $xs_ok  = eval { require XML::Simple; require XML::Parser; 1 };
+        my $xs_err = $@;
+        if (!$xs_ok && $ENV{SPOTON_REQUIRE_PARSERS}) {
+            fail("XML::Simple or XML::Parser not loadable and SPOTON_REQUIRE_PARSERS is set for $rel");
+            diag($xs_err);
+            last SKIP;
+        }
+        skip 'XML::Simple or XML::Parser not loadable; the regex leg still runs', 2
+            unless $xs_ok;
+        # 98-11 A4-WR-1: the parser backend LMS sets (squeezeboxserver: XML::Parser)
+        no warnings 'once';
+        local $XML::Simple::PREFERRED_PARSER = 'XML::Parser';
         my $xml = eval {
             XML::Simple::XMLin($text,
                 SuppressEmpty => undef,
@@ -926,6 +967,40 @@ sub check_upgrade_row {
     my $g1 = append_to_lang($strings, $k, 'DE', ' für dich');
     ok($g1 ne $strings, "mutant applied: G1 du-form appended to $k DE");
     ok(np(check_register($g1)) > 0, 'G1 du-form in the row title is reported');
+}
+
+# 98-11 RR1-IN-6: a machine with other parsers than LMS's (a Template 3.x, an
+# XML::Simple without XML::Parser) must not turn this file red without a reason.
+# The child run of this file gets such a pair in front of @INC.
+if (!$ENV{SPOTON_HELP_LINKS_CHILD}) {
+    my $fake = tempdir(CLEANUP => 1);
+    make_path("$fake/Template", "$fake/XML");
+    open(my $t, '>', "$fake/Template/Parser.pm") or die "write fake parser: $!";
+    # accepts whatever keeps the number of END directives of the first text
+    print $t <<'END';
+package Template::Parser;
+our $VERSION = '3.102';
+my $ends;
+sub new { bless {}, shift }
+sub parse { my $n = () = $_[1] =~ /\[% END %\]/g; $ends //= $n; return $n >= $ends }
+1;
+END
+    close($t);
+    open(my $x, '>', "$fake/XML/Parser.pm") or die "write fake XML::Parser: $!";
+    print $x qq{die "XML::Parser not installed (fake)\n";\n};
+    close($x);
+
+    local %ENV = %ENV;
+    $ENV{SPOTON_HELP_LINKS_CHILD} = 1;
+    $ENV{PERL5LIB} = join(':', $fake, grep { defined && length } $ENV{PERL5LIB});
+    delete $ENV{SPOTON_REQUIRE_PARSERS};
+    my $out = qx{"$^X" "$0" 2>&1};
+    is($?, 0, 'other parsers than LMS has: the file passes without SPOTON_REQUIRE_PARSERS')
+        or diag(join("\n", grep { /^not ok|Failed test/ } split /\n/, $out));
+    $ENV{SPOTON_REQUIRE_PARSERS} = 1;
+    $out = qx{"$^X" "$0" 2>&1};
+    ok($? != 0, 'other parsers than LMS has: with SPOTON_REQUIRE_PARSERS it fails');
+    like($out, qr/needs Template 2\.x as LMS ships it/, 'and the failure says which parser is needed');
 }
 
 done_testing;

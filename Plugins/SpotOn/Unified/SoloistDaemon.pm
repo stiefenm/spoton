@@ -16,9 +16,10 @@ use warnings;
 use base qw(Slim::Utils::Accessor);
 
 use File::Spec::Functions qw(catdir catfile);
-use Fcntl qw(S_ISDIR S_ISREG);
+use Fcntl qw(S_ISDIR S_ISREG S_ISLNK);
 use File::Temp qw(tempfile);
-use Scalar::Util qw(weaken);
+use Scalar::Util qw(weaken refaddr);
+use Errno qw(ENOENT);
 
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
@@ -120,6 +121,7 @@ __PACKAGE__->mk_accessor( rw => qw(
 	_healthStopReason
 	_prefsSpawn
 	_prefsSpawnPaired
+	_pruneCacheDir
 ) );
 # 84.1-08 (WR-05, D-05): the Song object the D-05 rising-LMS-time sample was
 # last taken against -- weak (a freed Song must never keep the deferral
@@ -225,26 +227,48 @@ sub _spawnArgs {
 	return @args;
 }
 
-# GH #208 (quick 261111-j58): the time budget of the cache prune in start(), in
-# seconds, for the DELETION phase only. Set by the orchestrator on 2026-11-11
+# GH #208 (quick 261111-j58): the time budget of the cache prune, in
+# seconds, for the DELETION phase only. 98-07 (D-14 pt3): the prune no longer
+# runs in start() (getNextTrack's lazy demand start reaches it, and a scan plus
+# deletions blocked the LMS main thread on the first play); it runs after a
+# stop, once the stopped daemon's process is gone, in timer slices of
+# SOLOIST_PRUNE_SLICE_S each with SOLOIST_PRUNE_BUDGET_S as the total of one
+# run, and never while a daemon for that cache dir is alive. At LMS's
+# permanent shutdown (ProcStop::SYNC) it runs once synchronously. Set by the orchestrator on 2026-11-11
 # and NOT measured; neither is the unlink speed of a Pi / SD card known.
 #  - The scan before it (readdir and lstat over up to 256 dirs and about 1600
 #    files on the largest local player) is NOT budgeted: it must be complete,
 #    or the oldest-first order would be wrong. Its duration is NOT measured
 #    either.
 #  - The largest local player needs about 1400 unlinks to get under the limit.
-#  - Every start over the limit deletes at least one file, whatever the budget.
-#    The rest follows at the next start; -z bounds the binary meanwhile.
+#  - Every prune run over the limit deletes at least one file, whatever the budget.
+#    The rest follows at the next stop; -z bounds the binary meanwhile.
 use constant SOLOIST_PRUNE_BUDGET_S => 2;
+# 98-07: one slice of the post-stop prune, in seconds (deletion phase of that slice).
+use constant SOLOIST_PRUNE_SLICE_S => 0.25;
+# 98-07: pause between two slices, in seconds (and before the first one).
+use constant SOLOIST_PRUNE_INTERVAL_S => 1;
 
-# _pruneSoloistCache($invocant, $cacheDir, $limitBytes, $budgetSeconds)
+# 98-07: package state per cache dir, so a new SoloistDaemon object for the same
+# player sees it.
+our %pruneSliceKey;    # cache dir -> the token object its slice timer is set on
+our %liveCacheDir;     # cache dir -> refaddr of the process spawned for it, while it runs
+our %pruneRun;         # cache dir -> state of the running prune (scan result, time spent)
+# set by the first synchronous (shutdown) prune that ran: a shutdown with N
+# players then blocks for at most one SOLOIST_PRUNE_BUDGET_S, not N times that.
+our $syncPruneDone;
+
+# _pruneSoloistCache($invocant, $cacheDir, $limitBytes, $budgetSeconds, $state)
+# $state (98-07, optional hashref): the scan result of one prune run, so the
+# slices of a run cost one scan, not one per slice; files already handled are
+# taken off its list.
 # GH #208 (quick 261111-j58): delete the oldest audio cache files of one
 # Soloist player (by mtime, ties by path) until their total is at or below
 # $limitBytes; returns (deleted count, freed bytes, incomplete). $limitBytes
 # is in MiB * 1024 * 1024, equal to or above the binary's own -z bound
 # whichever MB base it uses, so the prune never fights the binary. incomplete
-# is 1 when the time budget stopped the deletion with the cache still over the
-# limit.
+# is 1 when the cache is still over the limit after the run (time budget or
+# failed deletions).
 # Layout (format string "%s%.2x/%s.file" of the binary, checked on the real
 # tree: 1609 of 1609 entries match): <cacheDir>/cache/<2 hex>/<40 hex>.file,
 # the 2-hex dir being the first two characters of the name. ONLY such files
@@ -258,7 +282,10 @@ use constant SOLOIST_PRUNE_BUDGET_S => 2;
 # spoton-messdaten archive: 370 times 0, 66 times 1); the mass case (about
 # 1400 for one player) is UNTESTED until the VM-rig check.
 sub _pruneSoloistCache {
-	my ($invocant, $cacheDir, $limit, $budget) = @_;
+	my ($invocant, $cacheDir, $limit, $budget, $state) = @_;
+	# a caller with its own $state runs slices: it writes the one summary line of the run
+	my $sliced = defined $state;
+	$state ||= {};
 	$limit  = SOLOIST_CACHE_LIMIT_MB * 1024 * 1024 unless defined $limit;
 	$budget = SOLOIST_PRUNE_BUDGET_S unless defined $budget;
 
@@ -268,67 +295,115 @@ sub _pruneSoloistCache {
 	my $root = catdir($cacheDir, 'cache');
 	eval {
 		my @rst = lstat($root);
-		return unless @rst && S_ISDIR($rst[2]);
+		return unless @rst;
+		# 98-07 (D-14 pt2): a symlinked root is never followed; say so once
+		# instead of returning silently (the cache then grows unseen).
+		if (S_ISLNK($rst[2])) {
+			$log->info("SpotOn Soloist daemon: cache prune skipped: $root is a symlink");
+			return;
+		}
+		return unless S_ISDIR($rst[2]);
 
-		opendir(my $dh, $root) or die "opendir $root: $!";
-		my @subdirs = grep { /\A[0-9a-f]{2}\z/ } readdir($dh);
-		closedir($dh);
+		# one scan per prune run: the slices of a run take the list and total from $state
+		unless ($state->{scanned}) {
+			opendir(my $dh, $root) or die "opendir $root: $!";
+			my @subdirs = grep { /\A[0-9a-f]{2}\z/ } readdir($dh);
+			closedir($dh);
 
-		my @files;
-		my $total = 0;
-		for my $sub (@subdirs) {
-			my $subPath = catdir($root, $sub);
-			my @st = lstat($subPath) or next;
-			next unless S_ISDIR($st[2]);
+			my @files;
+			my $total = 0;
+			for my $sub (@subdirs) {
+				my $subPath = catdir($root, $sub);
+				my @st = lstat($subPath) or next;
+				next unless S_ISDIR($st[2]);
 
-			opendir(my $sdh, $subPath) or next;
-			my @names = grep { /\A([0-9a-f]{2})[0-9a-f]{38}\.file\z/ && $1 eq $sub } readdir($sdh);
-			closedir($sdh);
+				opendir(my $sdh, $subPath) or next;
+				my @names = grep { /\A([0-9a-f]{2})[0-9a-f]{38}\.file\z/ && $1 eq $sub } readdir($sdh);
+				closedir($sdh);
 
-			for my $name (@names) {
-				my $path = catfile($subPath, $name);
-				my @fst = lstat($path) or next;
-				next unless S_ISREG($fst[2]);
-				push @files, [ $fst[9], $path, $fst[7] ];
-				$total += $fst[7];
+				for my $name (@names) {
+					my $path = catfile($subPath, $name);
+					my @fst = lstat($path) or next;
+					next unless S_ISREG($fst[2]);
+					push @files, [ $fst[9], $path, $fst[7] ];
+					$total += $fst[7];
+				}
 			}
+			$state->{files}   = [ sort { $a->[0] <=> $b->[0] || $a->[1] cmp $b->[1] } @files ];
+			$state->{total}   = $total;
+			$state->{scanned} = 1;
 		}
 
+		my $files = $state->{files};
+		my $total = $state->{total};
 		return if $total <= $limit;
 
 		# the clock for the deletion phase starts only now, after the scan
 		my $t0 = Time::HiRes::time();
 		my $over = sub { return Time::HiRes::time() - $t0 >= $budget };
 		my $attempts = 0;
+		my ($failed, $firstError) = (0, '');
 
-		for my $f (sort { $a->[0] <=> $b->[0] || $a->[1] cmp $b->[1] } @files) {
+		while (@$files) {
 			last if $total <= $limit;
-			# the first unlink of a start is never budget-checked: guaranteed progress
+			# the first unlink of a run (slice) is never budget-checked: guaranteed progress
 			if ($attempts > 0 && $over->()) {
 				$incomplete = 1;
 				last;
 			}
 			$attempts++;
-			if (unlink $f->[1]) {
+			my $f = shift @$files;
+			if (_unlinkFile($f->[1])) {
 				$total   -= $f->[2];
 				$freed   += $f->[2];
 				$deleted++;
 			}
+			elsif ($! == ENOENT) {
+				# gone already (the list may be a slice older): not a failure
+				$total -= $f->[2];
+			}
 			else {
-				$log->warn("SpotOn Soloist daemon: cannot prune cache file $f->[1]: $!");
+				# 98-07 (D-14 pt1): one summary line after the loop, not one
+				# WARN per file (an unwritable cache of ~1600 files flooded the log)
+				$firstError = "$!" unless $failed;
+				$failed++;
 			}
 		}
+		$state->{total} = $total;
+		$incomplete = 1 if $total > $limit;
+		$log->warn("SpotOn Soloist daemon: cache prune could not delete $failed file(s) under $root (first error: $firstError)")
+			if $failed;
 		1;
 	};
 	$log->warn("SpotOn Soloist daemon: audio cache prune error: $@") if $@;
 
-	main::INFOLOG && $log->is_info && $log->info(
-		"SpotOn Soloist daemon: cache prune of $root: $deleted file(s), $freed bytes freed"
-		. ($incomplete ? ", stopped by the $budget s budget, the rest follows at the next start" : '')
-	) if $deleted || $incomplete;
+	if ($sliced) {
+		# 98-11 (A2-IN-2): summed up here, logged once when the run ends
+		$state->{root}       = $root;
+		$state->{deleted}   += $deleted;
+		$state->{freed}     += $freed;
+		$state->{incomplete} = $incomplete;
+	}
+	else {
+		_logPruned($root, $deleted, $freed, $incomplete, $budget);
+	}
 
 	return ($deleted, $freed, $incomplete);
 }
+
+# the summary line of a prune; silent when nothing was deleted and nothing is left over
+sub _logPruned {
+	my ($root, $deleted, $freed, $incomplete, $budget) = @_;
+	return unless $deleted || $incomplete;
+	main::INFOLOG && $log->is_info && $log->info(
+		"SpotOn Soloist daemon: cache prune of $root: $deleted file(s), $freed bytes freed"
+		. ($incomplete ? ", still over the limit (the $budget s budget or failed deletions), the rest follows at the next stop" : '')
+	);
+}
+
+# 98-07: the one unlink of the prune, a named sub so a cell can make it fail
+# (a read-only dir does not fail for root).
+sub _unlinkFile { return unlink $_[0] }
 
 # 79-55 (GH #184, forum #329): piCorePlayer's init script starts LMS as root
 # with --user tc and LMS drops only the effective ids, so every child is
@@ -841,13 +916,16 @@ sub start {
 		}
 	}
 
-	# GH #208: prune the existing audio cache before EVERY spawn. Idempotent:
-	# below the limit it deletes nothing. A cache that already grew past it
-	# (11 GB seen) shrinks over the first starts after the update: a full scan,
-	# then at least one and at most SOLOIST_PRUNE_BUDGET_S seconds of deletions
-	# each time. Never blocks the start; smokeTest does not prune.
-	eval { $self->_pruneSoloistCache($cacheDir, SOLOIST_CACHE_LIMIT_MB * 1024 * 1024, SOLOIST_PRUNE_BUDGET_S); 1 }
-		or $log->warn("SpotOn Soloist daemon: cache prune failed: " . ($@ || 'unknown error'));
+	# GH #208 / 98-07 (D-14 pt3): the audio cache prune is NOT run here any
+	# more. start is what getNextTrack's lazy demand start reaches, and a full
+	# scan plus deletions held the LMS main thread up on the first play. The
+	# prune runs after a stop instead (in slices, once the stopped process is
+	# gone; once, synchronously, at LMS's shutdown; see stop) and never while
+	# a daemon for this cache dir lives. Here only a slice that is still
+	# pending for this cache dir is cancelled, before the new daemon spawns.
+	# smokeTest does not prune either.
+	$self->_pruneCacheDir($cacheDir);
+	_cancelPruneSlice($cacheDir);
 
 	# Crash-loop check (plain push -- soloist has no discovery flag to
 	# disable; DaemonManager's CRASH_BACKOFF_* is the throttle for this
@@ -927,6 +1005,9 @@ sub start {
 		unlink $http_tmpfile;
 		return;
 	}
+
+	# 98-07: a daemon runs on this cache dir; no prune slice deletes under it
+	$liveCacheDir{$cacheDir} = refaddr($self->_proc);
 
 	# Phase 83.3 plan 15 (G-83.3-3): arm the exit-status watcher immediately
 	# after a successful spawn -- before anything else can give libev's
@@ -1479,9 +1560,103 @@ sub _shutdownExistingControl {
 	}
 }
 
+# 98-07 (D-14 pt3): after a stop, once the stopped process is gone. $proc is
+# the stopped process (a later daemon of the same cache dir keeps its own live
+# mark).
+sub _pruneAfterStop {
+	my ($cacheDir, $proc) = @_;
+	return unless defined $cacheDir && length $cacheDir;
+
+	# 98-11 (A2-IN-1): ProcStop also runs onGone when it gives up on a process
+	# that still lives (and right after the SYNC die whatever its result). Its
+	# live mark stays and nothing is pruned under it.
+	return if $proc && $proc->alive;
+
+	my $procId = $proc ? refaddr($proc) : undef;
+	delete $liveCacheDir{$cacheDir}
+		if defined $procId && defined $liveCacheDir{$cacheDir} && $liveCacheDir{$cacheDir} eq $procId;
+	return if $liveCacheDir{$cacheDir};    # another daemon of this cache dir is alive
+
+	require Plugins::SpotOn::Unified::ProcStop;
+	_cancelPruneSlice($cacheDir);
+
+	if ($Plugins::SpotOn::Unified::ProcStop::SYNC) {
+		# LMS's permanent shutdown (DaemonManager local-ises SYNC to 1 there
+		# only): the server is quitting and the main thread is free, so prune
+		# once, synchronously, and at most once per process (N players must
+		# not block the shutdown N times SOLOIST_PRUNE_BUDGET_S). 98-11 (A2-IN-3):
+		# a player with nothing to delete does not use it up.
+		return if $syncPruneDone;
+		eval {
+			my ($deleted, undef, $incomplete) = __PACKAGE__->_pruneSoloistCache(
+				$cacheDir, SOLOIST_CACHE_LIMIT_MB * 1024 * 1024, SOLOIST_PRUNE_BUDGET_S);
+			$syncPruneDone = 1 if $deleted || $incomplete;
+			1;
+		} or $log->warn("SpotOn Soloist daemon: cache prune failed: " . ($@ || 'unknown error'));
+		return;
+	}
+
+	my $token = $pruneSliceKey{$cacheDir} = bless { cacheDir => $cacheDir }, __PACKAGE__ . '::PruneToken';
+	Slim::Utils::Timers::setTimer($token, Time::HiRes::time() + SOLOIST_PRUNE_INTERVAL_S, \&_pruneSlice);
+}
+
+# kill the pending slice of one cache dir, write the summary line of its run (also
+# of one a start or a new stop cuts short) and forget its state
+sub _cancelPruneSlice {
+	my ($cacheDir) = @_;
+	return unless defined $cacheDir;
+	if (my $token = delete $pruneSliceKey{$cacheDir}) {
+		Slim::Utils::Timers::killTimers($token, \&_pruneSlice);
+	}
+	if (my $run = delete $pruneRun{$cacheDir}) {
+		_logPruned($run->{root}, $run->{deleted} || 0, $run->{freed} || 0, $run->{incomplete}, SOLOIST_PRUNE_BUDGET_S);
+	}
+}
+
+# one slice of the post-stop prune (timer callback on the cache dir's token):
+# at most SOLOIST_PRUNE_SLICE_S of deletions, re-arms while the cache is over
+# the limit and the run total is under SOLOIST_PRUNE_BUDGET_S; returns at once,
+# without re-arming, when a daemon of this cache dir is alive.
+sub _pruneSlice {
+	my ($token) = @_;
+	my $cacheDir = $token->{cacheDir};
+	return unless defined $cacheDir;
+
+	if ($liveCacheDir{$cacheDir}) {
+		_cancelPruneSlice($cacheDir);
+		return;
+	}
+
+	my $run = $pruneRun{$cacheDir} ||= { spent => 0 };
+	my $t0 = Time::HiRes::time();
+	my @r = eval { __PACKAGE__->_pruneSoloistCache($cacheDir, SOLOIST_CACHE_LIMIT_MB * 1024 * 1024, SOLOIST_PRUNE_SLICE_S, $run) };
+	my $err = $@;
+	$log->warn("SpotOn Soloist daemon: cache prune failed: " . ($err || 'unknown error')) if $err;
+	$run->{spent} += Time::HiRes::time() - $t0;
+
+	# more to do: still over the limit, entries left to try (failed deletions
+	# empty the list, so they end the run) and the run budget not used up
+	if (!$err && $r[2] && @{ $run->{files} || [] } && $run->{spent} < SOLOIST_PRUNE_BUDGET_S) {
+		Slim::Utils::Timers::setTimer($token, Time::HiRes::time() + SOLOIST_PRUNE_INTERVAL_S, \&_pruneSlice);
+		return;
+	}
+	_cancelPruneSlice($cacheDir);
+}
+
 sub stop {
 	my ($self, %o) = @_;
-	my $onGone = $o{onGone};
+	my $callerOnGone = $o{onGone};
+
+	# 98-07 (D-14 pt3): the cache prune starts once the stopped process is gone,
+	# before the caller's callback (which may start a new daemon, and its start
+	# cancels the pending slice). Also on a stop without callback, and when no
+	# process was alive; a stop before any start (no cache dir) prunes nothing.
+	my $pruneDir = $self->_pruneCacheDir;
+	my $proc     = $self->_proc;
+	my $onGone   = sub {
+		_pruneAfterStop($pruneDir, $proc);
+		$callerOnGone->() if $callerOnGone;
+	};
 
 	$self->_cancelPortPolls;
 	Slim::Utils::Timers::killTimers($self, \&_logCapTick);
@@ -1500,7 +1675,7 @@ sub stop {
 		Plugins::SpotOn::Unified::ProcStop->terminate($self->_proc,
 			key => $self->mac, label => 'Soloist daemon ' . $self->mac, onGone => $onGone);
 	}
-	elsif ($onGone) {
+	else {
 		$onGone->();
 	}
 
@@ -1564,10 +1739,14 @@ sub stderrTail {
 		# logs); an offset beyond the current size reads from 0.
 		$start = 0 if $start > $size;
 		my $from  = ($size - $maxBytes > $start) ? $size - $maxBytes : $start;
-		seek($fh, $from, 0);
+		# 98-11: a window that starts mid-line drops that partial first line; one byte
+		# before the window shows whether it starts at a line start
+		my $cut = $from > $start ? 1 : 0;
+		seek($fh, $from - $cut, 0);
 		local $/;
 		my $data = <$fh>;
 		close($fh);
+		$data =~ s/\A[^\n]*\n?// if $cut && defined $data;
 		$data;
 	};
 	return '' if $@ || !defined $text;

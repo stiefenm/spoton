@@ -388,7 +388,7 @@ sub canDirectStream {
     # (Synced: new()'s proxy substitution handles it).
     # T-05-16: URLs are built from Slim::Utils::Network::serverAddr() + the
     # daemon port -- both LMS-controlled, no user input in the URL.
-    if ($url && $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+    if ($url && $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z}) {
         require Plugins::SpotOn::Unified::DaemonManager;
         my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
         my $ds_url = $be ? $be->streamUrl($client, $url, 'browse_direct') : undef;
@@ -647,7 +647,7 @@ sub new {
     # translates the librespot claim holder's own live entry, GH #219 WR-01).
     if ($url =~ m{^spoton://connect-} && blessed($args->{song}) && $args->{song}->can('streamUrl')) {
         my $translated = $args->{song}->streamUrl;
-        if (defined $translated && $translated =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+        if (defined $translated && $translated =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z}) {
             $url  = $translated;
             $args = { %$args, url => $translated };
         }
@@ -676,7 +676,7 @@ sub new {
     # role must not re-derive it from the song (Song::open uses
     # `$redir || $track->url`). T-28-08: the regex below only lets an
     # already-validated [A-Za-z0-9]+ id through.
-    if ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+    if ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z}) {
         my $client = $args->{client};
         if ($client) {
             $client = $client->master if $client->can('master');
@@ -737,7 +737,7 @@ sub _openDeadConnectUrl {
     # the original Connect playback).
     my $meta = $cache->get('spoton_meta_' . md5_hex($url));
     if ($meta && $meta->{spotifyUri}
-        && $meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)$/) {
+        && $meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)\z/) {
         my $browseUrl = "spoton://track:$1";
         main::INFOLOG && $log->is_info && $log->info(
             "getNextTrack: translating dead Connect URL to $browseUrl"
@@ -898,7 +898,7 @@ sub getNextTrack {
         unless (defined $liveUrl && $liveUrl eq $url) {
             my $meta = $cache->get('spoton_meta_' . md5_hex($url));
             if ($meta && $meta->{spotifyUri}
-                && $meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)$/) {
+                && $meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)\z/) {
                 _openDeadConnectUrl($song, $url, $successCb, $errorCb);
                 return;
             }
@@ -943,7 +943,7 @@ sub getNextTrack {
     # player engine's request (or its deferral while the daemon is still
     # coming up, or the named prerequisite failure), or librespot's direct
     # successCb. The position travels as ms (seekdata timeOffset).
-    if ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+    if ($url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z}) {
         my $client = $song->master;
         require Plugins::SpotOn::Unified::DaemonManager;
         my $be = Plugins::SpotOn::Unified::DaemonManager->backendFor($client);
@@ -1033,7 +1033,7 @@ sub onStream {
     return unless $player && $player->id eq $master->id;
 
     my $url = $song->track ? ($song->track->url || '') : '';
-    return unless $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$};
+    return unless $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z};
 
     # 84-08 (SEAM-6.2): the seekdata/marker/startOffset/track-request body
     # lives in the backend role (control('track', source => 'onStream'));
@@ -1060,19 +1060,19 @@ sub explodePlaylist {
     main::INFOLOG && $log->is_info && $log->info("explodePlaylist: $uri");
 
     # Single track — pass through unchanged
-    if ($uri =~ m{^spoton://track:[A-Za-z0-9]+$}) {
+    if ($uri =~ m{^spoton://track:[A-Za-z0-9]+\z}) {
         $cb->([$uri]);
         return;
     }
 
     # Single episode — pass through unchanged
-    if ($uri =~ m{^spoton://episode:[A-Za-z0-9]+$}) {
+    if ($uri =~ m{^spoton://episode:[A-Za-z0-9]+\z}) {
         $cb->([$uri]);
         return;
     }
 
     # Album — fetch album info (name, images) + tracks, pre-cache metadata
-    if ($uri =~ m{^spoton://album:([A-Za-z0-9]+)$}) {
+    if ($uri =~ m{^spoton://album:([A-Za-z0-9]+)\z}) {
         my $albumId = $1;
         require Plugins::SpotOn::Plugin;
         my $accountId = Plugins::SpotOn::Plugin::_getAccountId($client);
@@ -1152,7 +1152,7 @@ sub explodePlaylist {
     }
 
     # Playlist — fetch all tracks via recursive page fetch
-    if ($uri =~ m{^spoton://playlist:([A-Za-z0-9]+)$}) {
+    if ($uri =~ m{^spoton://playlist:([A-Za-z0-9]+)\z}) {
         my $playlistId = $1;
         require Plugins::SpotOn::Plugin;
         my $accountId = Plugins::SpotOn::Plugin::_getAccountId($client);
@@ -1217,7 +1217,7 @@ sub explodePlaylist {
     }
 
     # Show — fetch all episodes via recursive page fetch
-    if ($uri =~ m{^spoton://show:([A-Za-z0-9]+)$}) {
+    if ($uri =~ m{^spoton://show:([A-Za-z0-9]+)\z}) {
         my $showId = $1;
         require Plugins::SpotOn::Plugin;
         my $accountId = Plugins::SpotOn::Plugin::_getAccountId($client);
@@ -1365,14 +1365,14 @@ sub transitionType {
     if ($url =~ m{^spoton://connect-}) {
         if ($song->can('streamUrl')) {
             my $stream = $song->streamUrl;
-            if (defined $stream && $stream =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$}) {
+            if (defined $stream && $stream =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z}) {
                 return 0 if _soloistBackend($client);
                 return;
             }
         }
         return 0;
     }
-    return unless $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$};
+    return unless $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z};
     return 0 if _soloistBackend($client) || _inConnectMode($client);
     return;
 }
@@ -1613,7 +1613,7 @@ sub getMetadataFor {
         my $connect_meta = $cache->get('spoton_meta_' . md5_hex($url));
         undef $connect_meta unless _metaCurrent($connect_meta);   # 79-43: unmarked = miss (refetch heals it)
         if ($connect_meta && $connect_meta->{spotifyUri}
-            && $connect_meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)$/) {
+            && $connect_meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)\z/) {
             my $trackId    = $1;
             my $browseUrl  = "spoton://track:$trackId";
             # D-07 (rule since 79-60): a history entry that is NOT playing keeps the Browse
@@ -1844,7 +1844,7 @@ sub _asyncRefetch {
     # item, without a request. Ahead of the debounce and the negative cache on purpose: the first playback_state
     # frames carry an EMPTY item (spike 015) and a refetch started then may already have failed; the item that
     # arrives with track_changed must still win. Everything the item cannot serve falls through to getEpisode below.
-    if ($canonical && $canonical =~ m{^spoton://episode:([A-Za-z0-9]+)$}
+    if ($canonical && $canonical =~ m{^spoton://episode:([A-Za-z0-9]+)\z}
         && _episodeFromRoleItem($client, $url, $canonical, $1))
     {
         return;
@@ -1869,12 +1869,12 @@ sub _asyncRefetch {
     } elsif ($url && $url =~ m{spoton://connect-}) {
         my $connect_meta = $cache->get('spoton_meta_' . md5_hex($url));
         if ($connect_meta && $connect_meta->{spotifyUri}
-            && $connect_meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)$/) {
+            && $connect_meta->{spotifyUri} =~ m/^spotify:track:([A-Za-z0-9]+)\z/) {
             $trackId = $1;
         }
         # 79-68: a librespot Connect episode (its metadata fetch stored spotify:episode:<id>)
         elsif ($connect_meta && $connect_meta->{spotifyUri}
-            && $connect_meta->{spotifyUri} =~ m/^spotify:episode:([A-Za-z0-9]+)$/) {
+            && $connect_meta->{spotifyUri} =~ m/^spotify:episode:([A-Za-z0-9]+)\z/) {
             $episodeId = $1;
         }
     }

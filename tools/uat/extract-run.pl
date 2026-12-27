@@ -890,6 +890,29 @@ my @SRV_CATS = (
     #     matches; the entry sits before the 90.1-07 entry, which stays last.
     { name => 'server.log: 101 offset-final renotify of a Previous (Connect.pm _posbarRenotify; D-15)',
       pat  => qr/Previous: position re-announced once the offset is final \(/,     count => 1 },
+    # (j) 98-08 (D-11), phase 98: every new Perl line of the phase prints under its own category, so the rig eye check (98-12) and
+    #     later log proofs can quote it (rule 4: an uncategorised line is only counted). Four entries, before the 90.1-07 entry,
+    #     which stays last. The titles carry none of the literals their pattern matches (an empty block prints the title too).
+    #     Absence reads "nicht gefunden im Fenster", never "the line was not written": the DEBUG forms exist only at debug level.
+    #     (1) 98-06 (HARD-04): FormatGuard.pm's WARN `SpotOn Soloist delivered format below setting: mac=.. level=.. streak=.. last=..`
+    #         and Quality.pm's INFO `SpotOn Soloist delivered format read-back: mac=.. outcome=.. readback=..`, plus its WARN
+    #         `Soloist::Quality: FormatGuard reset failed: ..` (98-11 A4-IN-1).
+    { name => 'server.log: 98 Soloist delivered-format guard and its read-back (HARD-04; FormatGuard.pm, Quality.pm)',
+      pat  => qr/SpotOn Soloist delivered format (?:below setting|read-back): mac=|Soloist::Quality: FormatGuard reset failed: /, count => 1 },
+    #     (2) 98-07 (D-14): SoloistDaemon.pm's prune lines: the summary INFO `cache prune of <root>: <n> file(s), <b> bytes freed`
+    #         (which had no category), the per-run failure WARN `cache prune could not delete <n> file(s) under <root> (first error: ..)`,
+    #         the symlinked-root INFO `cache prune skipped: <root> is a symlink` and the two catch WARNs (`audio cache prune error: `,
+    #         `cache prune failed: `).
+    { name => 'server.log: 98 Soloist cache prune summary, failures and symlinked root (D-14; SoloistDaemon.pm)',
+      pat  => qr/SpotOn Soloist daemon: (?:cache prune (?:skipped: |could not delete |of |failed: )|audio cache prune error: )/, count => 1 },
+    #     (3) 98-08 (D-10): Connect.pm's INFO `SpotOn Connect: daemon <change|seek> event ignored without a claim (mac=.. title=..)`
+    #         (once per player and title), the DEBUG decision lines of `_onSeek` (`target_ms=..` or `no claim - seek not forwarded`)
+    #         and the DEBUG line of a playlist jump index the chain does not route.
+    { name => 'server.log: 98 Connect no-claim events, seek decisions and unhandled jumps (D-10; Connect.pm)',
+      pat  => qr/SpotOn Connect: daemon (?:change|seek) event ignored without a claim \(|_onSeek: (?:target_ms=|no claim - seek not forwarded)|_onPlaylistJump: index \S+ not handled \(/, count => 1 },
+    #     (4) 98-08 (D-10): Connect.pm's WARN of a plain unpause that resumes the buffered data of another title than the paused one.
+    { name => 'server.log: 98 Connect unpause of a changed title (D-10; Connect.pm)',
+      pat  => qr/SpotOn Connect: unpause resumes buffered data of a changed title \(/,                  count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -1230,6 +1253,19 @@ my @DMN_CATS = (
     #     such line at or before the window end from the whole-file pass. The title carries none of the literals the pattern matches.
     { name => 'Daemon-Log: 101.1 helper version at start (helper; D-16)',
       pat  => $HELPER_VER_PAT, count => 1 },
+    # 98-09 (D-08 point 5, D-20, D-11): the fork's session-invalidation line `Shutdown: Invalidating session reason=<reason>`
+    #     (librespot_core::session::shutdown, INFO, fork commit 6861a4d). The line is the only librespot_core info line the normal
+    #     RUST_LOG lets through (Daemon.pm); `Authenticated as <user>` stays filtered and is not matched. Reading rule: reason=requested
+    #     is a helper call that did not name a reason or the fork's plain `shutdown()`; the helper's own calls name theirs (new ZeroConf
+    #     credentials, Browse reconnect, recovery limit, deliberate end). Absence reads "nicht gefunden im Fenster". The title carries
+    #     none of the literals the pattern matches.
+    { name => 'Daemon-Log: 98 session invalidation with its reason (fork, D-08)',
+      pat  => qr/Shutdown: Invalidating session reason=/, count => 1 },
+    # 98-09 (D-10, D-11): the helper's `/stream: relay waiting, session paused` (INFO, once per GET): a /stream GET arrived while the
+    #     player was paused and waits for audio only the resume brings. Absence reads "nicht gefunden im Fenster", never "no GET waited".
+    #     The title carries none of the literals the pattern matches.
+    { name => 'Daemon-Log: 98 relay wait while the session is paused (helper, D-10)',
+      pat  => qr/\[spoton\/unified\] \/stream: relay waiting, session paused/, count => 1 },
     # 95-04 (D-95-03, CONN-03, GH #236): the helper's old-serial drop after a skip-driven relay start, four INFO lines
     # (`[spoton/unified]`, message text only): `/control/next|prev: skip mark armed gen=.. s0=.. ttl_ms=3000` (a next/prev that
     # reached a live Spirc left the mark), `/stream: skip filter armed relay_gen=.. gen=.. s0=.. at=start|loop` (the relay now drops

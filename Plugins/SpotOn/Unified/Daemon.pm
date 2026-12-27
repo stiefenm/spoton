@@ -405,7 +405,13 @@ sub start {
 	my $had_stderr_tie = defined tied(*STDERR);
 	untie *STDERR if $had_stderr_tie;
 
-	$ENV{RUST_LOG} = $diagMode ? 'spoton=debug,librespot_connect=debug,librespot_core=debug,librespot=info' : 'spoton=info,librespot=warn';
+	# 98-09 (D-08 point 5, D-20): the normal filter opens ONE extra target, the fork's session-shutdown line
+	# (`Shutdown: Invalidating session reason=..`). env_filter matches by longest prefix, so every other
+	# librespot_core info line (`Authenticated as <user>`) stays filtered.
+	$ENV{RUST_LOG} = $diagMode ? 'spoton=debug,librespot_connect=debug,librespot_core=debug,librespot=info' : 'spoton=info,librespot=warn,librespot_core::session::shutdown=info';
+	# 98-09 (D-08 point 2): the plugin $VERSION for the helper's `effective settings:` start line. Exists only
+	# around the spawn (deleted below); the helper restricts it to [0-9A-Za-z.+-], 32 characters.
+	$ENV{SPOTON_PLUGIN_VERSION} = $Plugins::SpotOn::Plugin::VERSION // 'unknown';
 
 	close($port_fh);
 
@@ -437,6 +443,7 @@ sub start {
 	delete $ENV{SPOTON_LMS_AUTH};   # H10: never leave credentials in LMS's environment
 
 	delete $ENV{RUST_LOG};
+	delete $ENV{SPOTON_PLUGIN_VERSION};
 
 	# Re-tie STDERR to LMS log trapper immediately after spawn
 	tie *STDERR, 'Slim::Utils::Log::Trapper' if $had_stderr_tie;
@@ -727,6 +734,9 @@ sub uptime {
 # _stderrFile is unset, missing, or unreadable. Pure read — no state
 # mutation, safe to call on a dead daemon (the crash handler calls this
 # BEFORE the next start() truncates the file).
+# 98-11 (A2-WR-2): a window that starts in the middle of a line drops that
+# partial first line. The poll keys the refused-key marker on the whole line, so
+# a cut one would read as a new marker and act a second time.
 sub stderrTail {
 	my ($self, $maxBytes) = @_;
 	$maxBytes ||= 8192;
@@ -746,10 +756,13 @@ sub stderrTail {
 		# an offset beyond the current size reads from 0, as in SoloistDaemon.pm.
 		$start = 0 if $start > $size;
 		my $from  = ($size - $maxBytes > $start) ? $size - $maxBytes : $start;
-		seek($fh, $from, 0);
+		# one byte before the window shows whether it starts at a line start
+		my $cut = $from > $start ? 1 : 0;
+		seek($fh, $from - $cut, 0);
 		local $/;
 		my $data = <$fh>;
 		close($fh);
+		$data =~ s/\A[^\n]*\n?// if $cut && defined $data;
 		$data;
 	};
 	return '' if $@ || !defined $text;

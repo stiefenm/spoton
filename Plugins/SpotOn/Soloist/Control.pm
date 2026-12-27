@@ -579,7 +579,7 @@ my %_byMac;
 # returns undef on anything else (T-22-01: only [A-Za-z0-9]+ ids pass).
 sub _normalizeUri {
     my ($url) = @_;
-    my ($type, $id) = ($url // '') =~ m{^(?:spoton://|spotify:)(track|episode):([A-Za-z0-9]+)$};
+    my ($type, $id) = ($url // '') =~ m{^(?:spoton://|spotify:)(track|episode):([A-Za-z0-9]+)\z};
     return undef unless defined $id;
     return "spotify:$type:$id";
 }
@@ -618,7 +618,7 @@ sub _lmsSongIsOurs {
     my $client = Slim::Player::Client::getClient($self->mac) or return 0;
     my $song = $client->streamingSong || $client->playingSong or return 0;
     my $url = $song->track ? ($song->track->url // '') : '';
-    return $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+$} ? 1 : 0;
+    return $url =~ m{^spoton://(?:track|episode):[A-Za-z0-9]+\z} ? 1 : 0;
 }
 
 # _lmsSongIs($self, $uri) -- 79-57 IN-05 (79-REVIEW-53-FIX-R2.md): is LMS'
@@ -631,7 +631,7 @@ sub _lmsSongIsOurs {
 sub _lmsSongIs {
     my ($self, $uri) = @_;
 
-    my ($kind, $id) = ($uri // '') =~ m{^spotify:(track|episode):([A-Za-z0-9]+)$} or return 0;
+    my ($kind, $id) = ($uri // '') =~ m{^spotify:(track|episode):([A-Za-z0-9]+)\z} or return 0;
     my $client = Slim::Player::Client::getClient($self->mac) or return 0;
     my $song = $client->streamingSong || $client->playingSong or return 0;
     my $url = $song->track ? ($song->track->url // '') : '';
@@ -4237,7 +4237,7 @@ sub _lmsPlaysOurs {
 sub _trackIdOf {
     my ($uri) = @_;
     return undef unless defined $uri;
-    my ($id) = $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)$/;
+    my ($id) = $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)\z/;
     return $id;
 }
 
@@ -4251,7 +4251,7 @@ use constant ITEM_KIND_MAX => 32;
 sub _noteItemKind {
     my ($self, $uri) = @_;
     return unless defined $uri;
-    my ($kind, $id) = $uri =~ /^spotify:(track|episode):([A-Za-z0-9]+)$/ or return;
+    my ($kind, $id) = $uri =~ /^spotify:(track|episode):([A-Za-z0-9]+)\z/ or return;
     my $obs = $self->observed;
     return unless ref($obs) eq 'HASH';
     my $map   = $obs->{itemKind} ||= {};
@@ -5723,7 +5723,7 @@ sub _resumeDuePre {
     }
     if ($type eq 'playback_state' || $type eq 'track_changed') {
         my $uri = (ref($msg->{item}) eq 'HASH') ? $msg->{item}{uri} : undef;
-        my $isTitle = (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) ? 1 : 0;
+        my $isTitle = (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/) ? 1 : 0;
         if (!$isTitle) {
             if ($type eq 'playback_state' && !$rd->{noItem}) {
                 $rd->{noItem} = 1;
@@ -5824,7 +5824,7 @@ sub _appWakeStart {
     my $a   = $self->observed->{anchor};
     my $newContext = (ref($edge) eq 'HASH' && $edge->{newContext}) ? 1 : 0;
 
-    if (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) {
+    if (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/) {
         my $pos = (!$newContext && ref($a) eq 'HASH' && ($a->{position_ms} // 0) > 0
                    && (!defined $a->{uri} || $a->{uri} eq $uri)) ? _anchorPosSec($a) : '';
         main::INFOLOG && $log->is_info && $log->info(
@@ -5862,7 +5862,7 @@ sub _adoptedOnStaleStop {
     return 0 unless ($self->observed->{sessionEntry} // '') =~ /^(?:reconnect-to-connect|app-wake)$/;
     my $client = Slim::Player::Client::getClient($self->mac) or return 0;
     return 0 unless (Slim::Player::Source::playmode($client) // '') eq 'stop';
-    my ($cur) = ($self->_lmsCurrentUrl // '') =~ m{^spoton://(?:track|episode):([A-Za-z0-9]+)$};
+    my ($cur) = ($self->_lmsCurrentUrl // '') =~ m{^spoton://(?:track|episode):([A-Za-z0-9]+)\z};
     return (defined $cur && $cur ne $id) ? 1 : 0;
 }
 
@@ -5874,7 +5874,7 @@ sub _onFrameTrackChanged {
         my $uri = (ref($msg->{item}) eq 'HASH') ? $msg->{item}{uri} : undef;
         return unless defined $uri;
         # T-22-01 discipline: validate before any id reaches an LMS command.
-        return unless $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)$/;
+        return unless $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)\z/;
         my $id = $1;
 
         # 97.1-10 (D-11 rank 1): every real title change (another uri than the observed one) bumps the
@@ -7802,7 +7802,7 @@ sub _onFramePlaybackState {
         my $hrPrevTrack  = $self->observed->{track};
         my %tuOut;    # 95.1-05 WR-01: the lead top-up's verdict on this frame, for the _detectSeek call below
 
-        if (defined $uri && $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)$/) {
+        if (defined $uri && $uri =~ /^spotify:(?:track|episode):([A-Za-z0-9]+)\z/) {
             my $newId = $1;
             my $prev  = $self->observed->{track};
 
@@ -7910,7 +7910,7 @@ sub _onFramePlaybackState {
         $self->_debugStatusTransition($msg->{status}, 'playback_state item.uri=' . ($uri // '-'));
         $self->_noteReportedStatus($msg->{status});    # 90.1-07: the daemon's own status report (app wake edge)
         $self->_noteHoldRelease($msg->{status},
-            (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) ? $uri : undef,
+            (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/) ? $uri : undef,
             $hrPrevStatus, $hrPrevTrack);    # 79 D-31
 
         if (defined $msg->{position}) {
@@ -7924,7 +7924,7 @@ sub _onFramePlaybackState {
                 elsif ($mode eq 'browse' && defined $self->observed->{anchor}) {
                     # D-34 (79-48): an app seek / previous during Browse
                     $self->_detectBrowseSeek($posMs, $msg->{status},
-                        (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) ? $uri : undef);
+                        (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/) ? $uri : undef);
                 }
                 # 84-14: the daemon sends the new-item reset as a playback_state
                 # (0, buffering) BEFORE the position_sync (0, speed 0) (recorder,
@@ -7944,7 +7944,7 @@ sub _onFramePlaybackState {
                 };
                 # S1: the frame's own item decides which title this position is of
                 $self->_resolvePostSeekCheck(
-                    (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/) ? $uri : undef, $posMs);
+                    (defined $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/) ? $uri : undef, $posMs);
             }
         }
 
@@ -8828,7 +8828,7 @@ sub _onFrameQueueChanged {
         if (ref($up) eq 'ARRAY' && ref($up->[0]) eq 'HASH' && ref($up->[0]{item}) eq 'HASH') {
             my $u = $up->[0]{item}{uri};
             $self->observed->{queuedNext} = $u
-                if defined $u && $u =~ /^spotify:track:[A-Za-z0-9]+$/;
+                if defined $u && $u =~ /^spotify:track:[A-Za-z0-9]+\z/;
         }
 
         # 84-19 F-18-N4 (stale daemon user queue): the daemon's user queue
@@ -8870,7 +8870,7 @@ sub _onFrameQueueChanged {
                 $uids{ $e->{uid} } = 1 if defined $e->{uid};
                 next unless ref($e->{item}) eq 'HASH' && ($e->{source} // '') eq 'queue';
                 my $eu = $e->{item}{uri};
-                next unless defined $eu && $eu =~ /^spotify:track:[A-Za-z0-9]+$/;
+                next unless defined $eu && $eu =~ /^spotify:track:[A-Za-z0-9]+\z/;
                 push @qUris, $eu;
                 $head = { uri => $eu, uid => $e->{uid} } if $i == 0;
             }
@@ -8888,7 +8888,7 @@ sub _onFrameQueueChanged {
                     next unless ref($e) eq 'HASH' && ref($e->{item}) eq 'HASH' && ($e->{source} // '') eq 'queue';
                     next unless defined $e->{uid} && !$qBase->{ $e->{uid} };
                     my $eu = $e->{item}{uri};
-                    next unless defined $eu && $eu =~ /^spotify:track:[A-Za-z0-9]+$/;
+                    next unless defined $eu && $eu =~ /^spotify:track:[A-Za-z0-9]+\z/;
                     next if ref($ownQ) eq 'HASH' && $ownQ->{$eu};
                     my $aq = $self->observed->{appQueued} ||= {};
                     %$aq = () if keys(%$aq) >= OWN_QUEUE_MAX;
@@ -8906,7 +8906,7 @@ sub _onFrameQueueChanged {
                 for my $e (@$up) {
                     next unless ref($e) eq 'HASH' && ref($e->{item}) eq 'HASH' && ($e->{source} // '') eq 'queue';
                     my $eu = $e->{item}{uri};
-                    next unless defined $eu && $eu =~ /^spotify:track:[A-Za-z0-9]+$/;
+                    next unless defined $eu && $eu =~ /^spotify:track:[A-Za-z0-9]+\z/;
                     push @qe, { uri => $eu, uid => $e->{uid} };
                 }
                 $self->observed->{queueEntries} = \@qe;
@@ -8972,7 +8972,7 @@ sub _normalizeQueueItem {
     return undef unless ref($item) eq 'HASH';
 
     my $uri = $item->{uri};
-    return undef unless defined $uri && !ref $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+$/;
+    return undef unless defined $uri && !ref $uri && $uri =~ /^spotify:(?:track|episode):[A-Za-z0-9]+\z/;
 
     my $dec = $item->{decorations};
     return undef unless ref($dec) eq 'HASH';
@@ -8989,7 +8989,7 @@ sub _normalizeQueueItem {
                 ? $ent->{decorations}{identity}{name} : undef);
             next unless defined $aname;
             my %a = (name => $aname);
-            $a{id} = $1 if defined $ent->{uri} && !ref $ent->{uri} && $ent->{uri} =~ /^spotify:artist:([A-Za-z0-9]+)$/;
+            $a{id} = $1 if defined $ent->{uri} && !ref $ent->{uri} && $ent->{uri} =~ /^spotify:artist:([A-Za-z0-9]+)\z/;
             push @artists, \%a;
         }
     }
@@ -9000,7 +9000,7 @@ sub _normalizeQueueItem {
         my $an = _boundedString(ref($pe->{decorations}) eq 'HASH' && ref($pe->{decorations}{identity}) eq 'HASH'
             ? $pe->{decorations}{identity}{name} : undef);
         $album{name} = $an if defined $an;
-        $album{id}   = $1 if defined $pe->{uri} && !ref $pe->{uri} && $pe->{uri} =~ /^spotify:album:([A-Za-z0-9]+)$/;
+        $album{id}   = $1 if defined $pe->{uri} && !ref $pe->{uri} && $pe->{uri} =~ /^spotify:album:([A-Za-z0-9]+)\z/;
     }
     my @images;
     my $vi = $dec->{visual_identity};
@@ -10299,7 +10299,7 @@ sub _prefetchNext {
     # Only a track qualifies -- add_to_queue accepts spotify:track: only
     # per the Web API (Note §2.2); a differently-typed next entry is left
     # alone, no command sent.
-    return unless $url =~ m{^spoton://track:([A-Za-z0-9]+)$};
+    return unless $url =~ m{^spoton://track:([A-Za-z0-9]+)\z};
 
     # 82-23 WR-03 (Plan-Check-Korrektur B1): the origin marker for the
     # foreign-track_changed guard above -- proves SPOTON queued this uri,

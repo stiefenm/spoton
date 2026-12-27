@@ -127,8 +127,14 @@ sub set {
 
 sub client {
     my (\$self, \$client) = \@_;
-    my \$client_id = ref \$client ? "\$client" : (\$client // 'default');
+    my \$client_id = ref \$client ? \$client->id : (\$client // 'default');
     return bless { _ns => \$self->{_ns} . '_client_' . \$client_id }, 'Slim::Utils::Prefs';
+}
+
+# reset_store: wipe every namespace, put the seeded server namespace back to its seed (98-01, D-21)
+sub reset_store {
+    %_store = ();
+    %_ns_store = ( server => { cachedir => '$prefs_cache_dir' } );
 }
 
 sub setChange { }
@@ -374,6 +380,7 @@ require_ok('Plugins::SpotOn::ProtocolHandler') or BAIL_OUT("Failed to load Proto
     package MockClient;
     use overload '""' => sub { ${$_[0]} };
     sub new { my $id = $_[1] // 'player1'; bless \$id, $_[0] }
+    sub id { ${$_[0]} }
     sub can { return 0 }
     sub master { $_[0] }
     sub playingSong { undef }

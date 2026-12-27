@@ -49,6 +49,9 @@ sub readPort {
 
 	open(my $fh, '<', $file) or return;
 	my @st = Time::HiRes::stat($fh);
+	# 98-07 (release IN-02): Time::HiRes::stat answers the empty list on a platform or filesystem without the
+	# sub-second variant; the core stat (whole-second mtime) still names the file, so it is not "no port file"
+	@st = stat($fh) unless @st;
 	unless (@st && -f $fh) {
 		close($fh);
 		return;

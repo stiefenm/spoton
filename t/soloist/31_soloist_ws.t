@@ -838,4 +838,32 @@ sub write_port_file {
     is($ws->_unreachableReported, 1, "disconnect: does not touch _unreachableReported");
 }
 
+# ============================================================
+# 98-04 (HARD-02): sendCommand anchors its uri check with \z, so a uri with a newline directly
+# after the id never reaches the wire.
+# ============================================================
+{
+    my $ws         = new_ws();
+    my $fakeClient = Test::FakeWsClient->new;
+    $ws->_client($fakeClient);
+    $ws->connected(1);
+
+    my $id = 'a' x 22;
+    my @w;
+    local $SIG{__WARN__} = sub { push @w, @_ };
+
+    is($ws->sendCommand('add_to_queue', uri => "spotify:track:$id"), 1,
+        'HARD-02 SoloistWS: a plain spotify:track uri is accepted and written');
+    my $written = scalar @{ $fakeClient->{writes} };
+    is($ws->sendCommand('add_to_queue', uri => "spotify:track:$id\n"), 0,
+        'HARD-02 SoloistWS: a uri with a newline directly after the id is refused');
+    is($ws->sendCommand('add_to_queue', uri => "spotify:episode:$id\n"), 0,
+        'HARD-02 SoloistWS: an episode uri with a trailing newline is refused');
+    is(scalar @{ $fakeClient->{writes} }, $written,
+        'HARD-02 SoloistWS: the refused uris wrote nothing to the wire');
+    is($ws->sendCommand('add_to_queue', uri => ''), 0,
+        'HARD-02 SoloistWS: an empty uri takes the invalid-uri branch');
+    is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 SoloistWS: no uninitialized-value warning') or diag(join('', @w));
+}
+
 done_testing();
