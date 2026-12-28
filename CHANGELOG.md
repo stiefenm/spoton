@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.1-beta.5] - 2026-12-28
+
+**Installing this beta.** This is the fifth beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta5 as an update over 4.2.1beta4. Restart LMS after the update. Each entry below says which backend it is for.
+
+### Fixed
+- **Soloist: the warning about a delivered quality below the player's setting (4.2.1-beta.4) also covers titles played from the Spotify app, contrary to the beta.4 notes.** Not covered: Spotify app titles that reach LMS without a track id, and titles whose quality line is too old in the log. With the SpotOn log level at Info, the log names the result of the check for each title.
+
+### Changed
+- **Library > Playlists (both backends): on a large library SpotOn now writes each playlist owner's name to its cache once per refresh instead of once per playlist, so a refresh does less disk work.**
+
 ## [4.2.1-beta.4] - 2026-12-27
 
 **Installing this beta.** This is the fourth beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta4 as an update over 4.2.1beta3. Restart LMS after the update. Each entry below says which backend it is for.

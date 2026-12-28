@@ -317,16 +317,35 @@ sub _trackFromOnStream {
     my $url  = $args{url} // '';
     my $song = $args{song};
 
-    # 79-60: open the delivered-format read window for this track (once per
-    # track: a repeated onStream for the same title - seek, rewind - keeps it).
+    # 79-60/98-14: open the delivered-format read window for this title, one
+    # window per title for Browse and Soloist Connect alike (Soloist plays a
+    # Connect title as its own pertrack spoton://track|episode entry, so LMS
+    # opens it through here too). A repeated onStream for the same title (seek,
+    # rewind, resume, reconnect) keeps the window, judges nothing and writes no
+    # line. Each new window writes one INFO line: the player mac, Control's mode
+    # and the verdict FormatGuard returned for the title that just ended
+    # ('first' for a player's first window, 'none' if observe returned undef).
     if ($url =~ m{^spoton://(track|episode):([A-Za-z0-9]+)\z}) {
         my $uri = "spotify:$1:$2";
         eval {
             require Plugins::SpotOn::Soloist::DeliveredFormat;
             require Plugins::SpotOn::Soloist::FormatGuard;
-            my $prev = Plugins::SpotOn::Soloist::DeliveredFormat->noteSongStart($self->{mac}, $uri);
+            my $last  = Plugins::SpotOn::Soloist::DeliveredFormat->lastNoted($self->{mac});
+            my $isNew = !defined $last || $last ne $uri;
+            my $prev  = Plugins::SpotOn::Soloist::DeliveredFormat->noteSongStart($self->{mac}, $uri);
             # 98-06 (HARD-04): the title that just ended is judged against the setting.
-            Plugins::SpotOn::Soloist::FormatGuard->observe($self->{mac}, $prev) if defined $prev;
+            my $verdict;
+            if (defined $prev) {
+                $verdict = Plugins::SpotOn::Soloist::FormatGuard->observe($self->{mac}, $prev) // 'none';
+            }
+            elsif ($isNew) {
+                $verdict = 'first';
+            }
+            if ($isNew && main::INFOLOG && $log->is_info) {
+                my $wctl = $self->_ctl;
+                $log->info(sprintf('SpotOn Soloist delivered format window: mac=%s mode=%s judged=%s',
+                    $self->{mac} // '?', ($wctl ? ($wctl->mode // 'unknown') : 'down'), $verdict // 'none'));
+            }
             1;
         } or $log->warn("DeliveredFormat noteSongStart failed: $@");
     }

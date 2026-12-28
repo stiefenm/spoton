@@ -65,8 +65,11 @@ use constant LOG_CAP_INTERVAL          => 30;
 # GH #208 (quick 261111-j58): size limit of the Soloist audio cache per player,
 # in MB. The Soloist counterpart of Unified::Daemon's AUDIO_CACHE_LIMIT_BYTES
 # (74b-04, librespot only). The value goes to the binary as '-z' (MB, see
-# _spawnArgs) and, from the cache prune in start(), as the limit the existing
-# cache is pruned to before every spawn.
+# _spawnArgs) and is the limit the post-stop prune (_pruneAfterStop: in slices
+# through _pruneSlice once the stopped process is gone, once synchronously at
+# LMS's shutdown) prunes the cache to. start() no longer prunes; it only
+# cancels a pending slice before the spawn (98-07, D-14 pt3; see the comment
+# in start).
 use constant SOLOIST_CACHE_LIMIT_MB    => 1024;
 
 # 260914-qn1 (Signature C): originally the same size/shape as

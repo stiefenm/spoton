@@ -27,6 +27,9 @@ package Plugins::SpotOn::Soloist::DeliveredFormat;
 # LMS starts the song: Connect, prefetch) and never reading more than READ_MAX bytes
 # in total; reads are incremental (only bytes appended since the last call). At
 # most MEMO_MAX windows are kept. Menu items never come here.
+# For Soloist Connect the 98-12 rig run measured the sink about 10.6 KB of verbose
+# daemon log before LMS opened the title (6x inside BACK_OFF); a lead beyond
+# BACK_OFF yields no record (98-14).
 #
 # No Slim::* at load beyond the logger: the server prefs are required at run time.
 
@@ -138,6 +141,15 @@ sub noteSongStart {
     $_lastNoted{$mac} = $uri;
     $class->_openWindow($mac, $uri);
     return $prev;
+}
+
+# lastNoted($class, $clientOrMac) -> the uri of this player's last noteSongStart, or undef.
+# 98-14: lets the hook tell a new window from a same-uri repeat. No side effect.
+sub lastNoted {
+    my ($class, $clientOrMac) = @_;
+    my $mac = _macOf($clientOrMac);
+    return undef unless defined $mac;
+    return $_lastNoted{$mac};
 }
 
 sub _openWindow {

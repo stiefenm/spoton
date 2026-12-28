@@ -913,6 +913,12 @@ my @SRV_CATS = (
     #     (4) 98-08 (D-10): Connect.pm's WARN of a plain unpause that resumes the buffered data of another title than the paused one.
     { name => 'server.log: 98 Connect unpause of a changed title (D-10; Connect.pm)',
       pat  => qr/SpotOn Connect: unpause resumes buffered data of a changed title \(/,                  count => 1 },
+    #     (5) 98-14 (HARD-04): Backend/Soloist.pm's INFO `SpotOn Soloist delivered format window: mac=.. mode=.. judged=..`, one line
+    #         per title that opens a delivered-format read window, Browse and Soloist Connect alike; judged is FormatGuard's verdict
+    #         for the title that just ended; the same entry carries the hook's eval WARN `DeliveredFormat noteSongStart failed: ..`,
+    #         so a failing noteSongStart or observe is visible in every rig extract.
+    { name => 'server.log: 98-14 Soloist delivered-format read window per title and its hook failure (HARD-04; Backend/Soloist.pm)',
+      pat  => qr/SpotOn Soloist delivered format window: mac=|DeliveredFormat noteSongStart failed: /, count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty

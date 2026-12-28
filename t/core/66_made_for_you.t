@@ -3335,4 +3335,167 @@ for my $case ([503, {}], [429, { 'Retry-After' => 30 }]) {
     });
 }
 
+# ============================================================
+# 97.2 D-05 (MEAS-04): each owner name is written at most once per _libraryMerge run. The fixture has 30 foreign
+# libraryV3 entries on 22 owners; the base tree wrote the owner key once per entry (30). An empty display name never
+# blocks a later real name of the same owner, and the empty branch (one read, at most one negative write) runs at
+# most once per owner and run.
+# ============================================================
+# the foreign owner entries of a fixture in page order: [ username, item data ]
+sub d05_entries {
+    my ($fx) = @_;
+    my @e;
+    for my $o (0, 50) {
+        for my $it (@{ $fx->{pages}{$o}{data}{me}{libraryV3}{items} }) {
+            my $d = $it->{item}{data};
+            next unless ($d->{__typename} // '') eq 'Playlist';
+            my $u = $d->{ownerV2}{data}{username} // '';
+            next if $u eq '' || $u eq 'testuser' || $u eq 'spotify';
+            push @e, [ $u, $d ];
+        }
+    }
+    return @e;
+}
+# the first owner (page order) with two or more entries
+sub d05_multi_owner {
+    my ($fx) = @_;
+    my (%n, @order);
+    for my $e (d05_entries($fx)) { push @order, $e->[0] unless $n{ $e->[0] }++; }
+    my ($u) = grep { $n{$_} >= 2 } @order;
+    return ($u, $n{$u // ''} // 0);
+}
+# runs $code with the owner-key writes and reads counted: returns (\@set_keys, \%get_count)
+sub d05_count {
+    my ($code) = @_;
+    my (@sets, %gets);
+    my $oset = \&Slim::Utils::Cache::set;
+    my $oget = \&Slim::Utils::Cache::get;
+    no warnings 'redefine';
+    local *Slim::Utils::Cache::set = sub { push @sets, $_[1] if $_[1] =~ /\Aspoton_owner_name_/; goto &$oset };
+    local *Slim::Utils::Cache::get = sub { $gets{ $_[1] }++ if $_[1] =~ /\Aspoton_owner_name_/; goto &$oget };
+    $code->();
+    return (\@sets, \%gets);
+}
+sub d05_distinct { my %k = map { $_ => 1 } @{ $_[0] }; return scalar keys %k; }
+
+t_block('97.2 D-05 owner writes', sub {
+    # fixture: 22 writes on 22 keys
+    my $fx = k1b_setup();
+    my ($sets) = d05_count(sub { k1b_run() });
+    is(scalar(@$sets), 22, '97.2 D-05 fixture: a cold open makes 22 owner writes (one per owner, base: 30)');
+    is(d05_distinct($sets), 22, '97.2 D-05 fixture: on 22 distinct owner keys');
+
+    # names: every foreign owner ends cached with its fixture name for 7 days
+    my %name = map { ($_->[0] => $_->[1]{ownerV2}{data}{name}) } d05_entries($fx);
+    my ($bad, $badTtl) = (0, 0);
+    for my $u (sort keys %name) {
+        my $c = $CK->get('spoton_owner_name_' . $u);
+        $bad++    unless ref($c) eq 'HASH' && ($c->{name} // '') eq $name{$u};
+        $badTtl++ unless ($CK->ttl('spoton_owner_name_' . $u) // 0) == 604800;
+    }
+    is(scalar(keys %name), 22, '97.2 D-05 names: the fixture has 22 foreign owners');
+    is($bad, 0, '97.2 D-05 names: every foreign owner is cached with its fixture name');
+    is($badTtl, 0, '97.2 D-05 names: every owner name is kept 604800 s');
+});
+
+t_block('97.2 D-05 empty then named', sub {
+    my $fx = clone($K1B);
+    my ($u, $n) = d05_multi_owner($fx);
+    ok(defined($u) && $n >= 2, '97.2 D-05 empty-then-named: the fixture has an owner with two or more entries');
+    my ($first) = grep { $_->[0] eq $u } d05_entries($fx);
+    my $want = $first->[1]{ownerV2}{data}{name};
+    $first->[1]{ownerV2}{data}{name} = '';
+    k1b_setup(fx => $fx);
+    my ($sets) = d05_count(sub { k1b_run() });
+    my $c = $CK->get('spoton_owner_name_' . $u);
+    is(ref($c) eq 'HASH' ? $c->{name} : undef, $want, '97.2 D-05 empty-then-named: the later name is cached');
+    is($CK->ttl('spoton_owner_name_' . $u), 604800, '97.2 D-05 empty-then-named: kept 604800 s');
+    is(scalar(grep { $_ eq 'spoton_owner_name_' . $u } @$sets), 2,
+        '97.2 D-05 empty-then-named: that owner gets two writes by design (negative entry, then the name), base: one per entry');
+    is(scalar(@$sets), 23, '97.2 D-05 empty-then-named: 23 owner writes in the run (base: 30)');
+});
+
+t_block('97.2 D-05 named then empty', sub {
+    my $fx = clone($K1B);
+    my ($u, $n) = d05_multi_owner($fx);
+    # 97.2-04 A1-IN-3: without a multi-entry owner the block would die on $mine[-1] instead of saying why
+    ok(defined($u) && $n >= 2, '97.2 D-05 named-then-empty: the fixture has an owner with two or more entries') or return;
+    my @mine = grep { $_->[0] eq $u } d05_entries($fx);
+    my $want = $mine[0][1]{ownerV2}{data}{name};
+    $mine[-1][1]{ownerV2}{data}{name} = '';
+    k1b_setup(fx => $fx);
+    my ($sets) = d05_count(sub { k1b_run() });
+    my $c = $CK->get('spoton_owner_name_' . $u);
+    is(ref($c) eq 'HASH' ? $c->{name} : undef, $want, '97.2 D-05 named-then-empty: the name stays cached');
+    is($CK->ttl('spoton_owner_name_' . $u), 604800, '97.2 D-05 named-then-empty: kept 604800 s');
+    is(scalar(@$sets), 22, '97.2 D-05 named-then-empty: 22 owner writes in the run (base: 29)');
+});
+
+t_block('97.2 D-05 empty only', sub {
+    my $fx = clone($K1B);
+    my ($u, $n) = d05_multi_owner($fx);
+    ok(defined($u) && $n >= 2, '97.2 D-05 empty-only: the fixture has an owner with two or more entries') or return;
+    $_->[1]{ownerV2}{data}{name} = '' for grep { $_->[0] eq $u } d05_entries($fx);
+    k1b_setup(fx => $fx);
+    my $key = 'spoton_owner_name_' . $u;
+    my ($sets, $gets) = d05_count(sub { k1b_run() });
+    is(scalar(grep { $_ eq $key } @$sets), 1, "97.2 D-05 empty-only: one negative write for the owner key ($n empty entries, base: one per entry)");
+    is($CK->ttl($key), 86400, '97.2 D-05 empty-only: the negative entry is kept 86400 s');
+    my $c = $CK->get($key);
+    is(ref($c) eq 'HASH' ? $c->{name} : undef, '', '97.2 D-05 empty-only: the cached entry is negative (empty name)');
+    # the owner key is read once per foreign rootlist entry in the classification and once in the finish; the page
+    # handler adds exactly one read for the owner (base: one per empty entry)
+    my $nr = scalar(grep { k1b_foreign($_) && $_->{owner} eq $u } @{ $fx->{rootlist} });
+    is($gets->{$key} // 0, 2 * $nr + 1, '97.2 D-05 empty-only: the page handler reads the owner key once per run');
+});
+
+# 97.2-04 A1-IN-2: empty on page 0 with the first name only on page 50 (the guard spans the pages of one run)
+t_block('97.2 D-05 empty page 0, name on page 50', sub {
+    my $fx = clone($K1B);
+    my ($u, $n) = d05_multi_owner($fx);
+    my @mine = grep { $_->[0] eq $u } d05_entries($fx);
+    my @p0 = grep { my $d = $_->[1]; grep { $_->{item}{data} == $d } @{ $fx->{pages}{0}{data}{me}{libraryV3}{items} } } @mine;
+    ok(defined($u) && @p0 >= 1 && @p0 < @mine, '97.2 D-05 page 50: the multi-entry owner has entries on page 0 and page 50') or return;
+    $_->[1]{ownerV2}{data}{name} = '' for @p0;
+    my $want = $mine[ scalar @p0 ][1]{ownerV2}{data}{name};
+    k1b_setup(fx => $fx);
+    my $key = 'spoton_owner_name_' . $u;
+    my ($sets) = d05_count(sub { k1b_run() });
+    my $c = $CK->get($key);
+    is(ref($c) eq 'HASH' ? $c->{name} : undef, $want, '97.2 D-05 page 50: the first name, on page 50, is cached');
+    is($CK->ttl($key), 604800, '97.2 D-05 page 50: kept 604800 s');
+    is(scalar(grep { $_ eq $key } @$sets), 2, '97.2 D-05 page 50: two writes for the owner (negative entry on page 0, then the name)');
+});
+
+# 97.2-04 A1-IN-2: a name already cached before the run is kept, with its TTL, when the run only sees empty entries
+t_block('97.2 D-05 warm cache, empty only', sub {
+    my $fx = clone($K1B);
+    my ($u, $n) = d05_multi_owner($fx);
+    ok(defined($u) && $n >= 2, '97.2 D-05 warm: the fixture has an owner with two or more entries') or return;
+    $_->[1]{ownerV2}{data}{name} = '' for grep { $_->[0] eq $u } d05_entries($fx);
+    k1b_setup(fx => $fx);
+    my $key = 'spoton_owner_name_' . $u;
+    $CK->set($key, { name => 'Seeded 9724' }, 604800);
+    my ($sets) = d05_count(sub { k1b_run() });
+    my $c = $CK->get($key);
+    is(ref($c) eq 'HASH' ? $c->{name} : undef, 'Seeded 9724', '97.2 D-05 warm: the cached name stays');
+    is($CK->ttl($key), 604800, '97.2 D-05 warm: its TTL stays 604800 s');
+    is(scalar(grep { $_ eq $key } @$sets), 0, '97.2 D-05 warm: no write for that owner key');
+});
+
+t_block('97.2 D-05 empty page', sub {
+    k1b_setup(override => { 0 => sub { return (200, $JSON->encode(k1b_empty_page(0, 99))); } });
+    my ($sets) = d05_count(sub { k1b_run() });
+    is(scalar(@$sets), 0, '97.2 D-05 empty page: an empty libraryV3 page makes no owner write');
+});
+
+t_block('97.2 D-05 per run', sub {
+    k1b_setup();
+    my ($s1) = d05_count(sub { k1b_run() });
+    k1b_setup();
+    my ($s2) = d05_count(sub { k1b_run() });
+    is(scalar(@$s1), 22, '97.2 D-05 per run: the first cold run makes 22 owner writes');
+    is(scalar(@$s2), 22, '97.2 D-05 per run: a second cold run in the same process writes the owner keys again (22)');
+});
+
 done_testing();

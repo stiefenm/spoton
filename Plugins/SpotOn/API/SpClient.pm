@@ -2976,6 +2976,9 @@ sub _libraryMerge {
     require Plugins::SpotOn::API::Pathfinder;
 
     my (%seen, $failure);
+    # 97.2 D-05: owner user name -> 1 (name written in this run) or 0 (empty name handled); per run, never %seen (that maps
+    # playlist ids for $apply)
+    my %ownerDone;
     my ($offset, $pages) = (0, 0);
     my ($done, $cut, $budgetCb, $capped);
 
@@ -3103,13 +3106,18 @@ sub _libraryMerge {
                         my $oid = $o->{id} // '';
                         next if !length($oid) || $oid eq $self || exists OWNER_FIXED_NAMES->{$oid};
                         my $nm  = $o->{display_name} // '';
+                        # 97.2 D-05: each owner key at most one named write per run. The empty branch marks the owner 0, not
+                        # done: a later entry with a name is still written, so a name that follows an empty entry is never lost
+                        next if $ownerDone{$oid};
                         if (length $nm) {
                             $cache->set(OWNER_NAME_KEY . $oid, { name => $nm }, OWNER_NAME_TTL);
+                            $ownerDone{$oid} = 1;
                         }
-                        else {
+                        elsif (!exists $ownerDone{$oid}) {
                             my $cur = $cache->get(OWNER_NAME_KEY . $oid);
                             $cache->set(OWNER_NAME_KEY . $oid, { name => '' }, OWNER_NAME_NEG_TTL)
                                 unless ref($cur) eq 'HASH' && length($cur->{name} // '');
+                            $ownerDone{$oid} = 0;
                         }
                     }
                     $offset += LIBV3_PAGE_LIMIT;

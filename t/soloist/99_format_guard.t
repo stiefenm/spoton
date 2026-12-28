@@ -133,7 +133,12 @@ END
 # no instance -> 'down'.
 write_stub($stub_dir, 'Plugins::SpotOn::Soloist::Control', <<'END');
 package Plugins::SpotOn::Soloist::Control;
-sub for_client { return undef }
+our %CTL;    # 98-14: mac => a Control double (empty by default: every 98-06 cell sees 'down')
+sub for_client {
+    my ($class, $c) = @_;
+    my $mac = ref $c ? $c->id : $c;
+    return defined $mac ? $CTL{$mac} : undef;
+}
 1;
 END
 
@@ -141,6 +146,12 @@ END
 write_stub($stub_dir, 'Plugins::SpotOn::Unified::DaemonManager', <<'END');
 package Plugins::SpotOn::Unified::DaemonManager;
 our %login_state;    # mac => 'own' (default, logged in) | 'out' | 'none'
+our %BACKEND;        # 98-14: mac => backend role object (ProtocolHandler::onStream's backendFor)
+sub backendFor {
+    my ($class, $c) = @_;
+    my $mac = ref $c ? $c->id : $c;
+    return defined $mac ? $BACKEND{$mac} : undef;
+}
 sub deviceNameForClient { return $_[1]->name }
 sub helperForClient {
     my ($class, $c) = @_;
@@ -373,6 +384,12 @@ subtest 'end to end: three below-tier titles from onStream log one WARN' => sub 
     is(warns(), 1, 'the fourth title starts: the third is judged, one WARN');
     $be->_trackFromOnStream(url => $url[3]);
     is(warns(), 1, 'a repeated onStream for the same title does not add one');
+    # 98-14: every new window writes one INFO line (no Control instance here: mode down)
+    my @win = map { /judged=(\w+)\z/ ? $1 : '?' }
+        grep { index($_, 'SpotOn Soloist delivered format window: ') == 0 } @Slim::Utils::Log::infos;
+    is_deeply(\@win, [qw(first below below warn)], '98-14: one window line per title, none for the repeat');
+    is(scalar(grep { /^SpotOn Soloist delivered format window: mac=\Q$mac\E mode=down judged=/ } @Slim::Utils::Log::infos), 4,
+        '98-14: the window lines name the mac and mode down (no Control instance)');
 };
 
 }
@@ -697,7 +714,7 @@ subtest 'privacy: the lines carry mac, label, codec/bitrate only' => sub {
     my @lines = @ALL_LINES;
     cmp_ok(scalar @lines, '>=', 10, 'a good number of real guard lines to check (' . scalar(@lines) . ')');
     my $idrx = qr/\b[0-9A-Za-z]{22}\b/;
-    ok(( grep { /^SpotOn Soloist delivered format (?:below setting|read-back): mac=/ } @lines ) == @lines, 'every line has the stable prefix');
+    ok(( grep { /^SpotOn Soloist delivered format (?:below setting|read-back|window): mac=/ } @lines ) == @lines, 'every line has the stable prefix');
     is(scalar(grep { /$idrx/ } @lines), 0, 'no 22-char base62 id (uri, account, device)');
     is(scalar(grep { /device_id|deviceId|token|bearer|spotify:/i } @lines), 0, 'no device id, token or uri');
     # the checks can fail: a line that carries a uri or a token is caught
@@ -764,5 +781,351 @@ subtest 'noteSongStart returns the previous uri on a new window' => sub {
     is(scalar $DF->noteSongStart($mac, uri_n(202)), uri_n(201), 'next title: the previous uri');
     is(scalar $DF->noteSongStart($mac, uri_n(202)), undef, 'same uri again: undef');
 };
+
+# ============================================================
+# 98-14 (HARD-04 gap, 98-VERIFICATION.md:119-127): Soloist Connect titles
+# through the REAL chain - Connect.pm _playUrlFor (the LMS entry a Connect
+# title plays), ProtocolHandler::onStream (LMS calls it for every stream
+# start) and Backend::Soloist::_trackFromOnStream (the one hook) - into the
+# real DeliveredFormat and FormatGuard. No second hook exists; these cells
+# pin that the existing one carries Connect titles and that each new window
+# writes one INFO line with mac, mode and verdict.
+# ============================================================
+{
+    package FakeCtl;
+    sub new { my ($c, $mode) = @_; return bless { mode => $mode, calls => [] }, $c; }
+    sub mode { my $s = shift; $s->{mode} = shift if @_; return $s->{mode}; }
+    sub consumeSeekIntent { return undef }
+    sub requestTrack {
+        my ($s, $url, $pos, $opts) = @_;
+        push @{ $s->{calls} }, [ $url, $pos, { %{ $opts || {} } } ];
+        return 1;
+    }
+
+    package MockTrack;
+    sub new { my ($c, $url) = @_; return bless { url => $url }, $c; }
+    sub url { $_[0]->{url} }
+
+    package MockSong;
+    sub new { my ($c, %a) = @_; return bless { %a }, $c; }
+    sub master   { $_[0]->{master} }
+    sub track    { $_[0]->{track} }
+    sub duration { $_[0]->{duration} }
+    sub seekdata { $_[0]->{seekdata} }
+    sub startOffset { my $s = shift; $s->{startOffset} = shift if @_; return $s->{startOffset}; }
+
+    # a backend role double that only records control() calls (librespot cell)
+    package RecBackend;
+    sub new { return bless { calls => [] }, shift }
+    sub control { my ($s, @a) = @_; push @{ $s->{calls} }, [@a]; return 'ok'; }
+}
+
+my ($CTLS, $BACKENDS);
+{
+    no warnings 'once';
+    $CTLS     = \%Plugins::SpotOn::Soloist::Control::CTL;
+    $BACKENDS = \%Plugins::SpotOn::Unified::DaemonManager::BACKEND;
+}
+
+sub slurp98 { my ($f) = @_; local $/; open(my $fh, '<', "$project_dir/$f") or die "$f: $!"; return <$fh>; }
+
+# 97.2-05: Backend/Librespot.pm follows the leg, as in t/soloist/59_effective_output.t. The
+# committed manifest tools/ci/amputation/librespot.files is the single source: all paths
+# present = normal tree ('present'), none present = the CI amputation-librespot leg removed
+# that side on purpose ('amputated'), some present = broken checkout (die, never skip).
+sub amputation_state {
+    my ($root, $side) = @_;
+    my $manifest = "$root/tools/ci/amputation/$side.files";
+    open(my $mfh, '<', $manifest)
+        or die "$manifest: $! -- wrong project root or broken checkout (die, never skip)\n";
+    my @paths;
+    while (my $line = <$mfh>) {
+        chomp $line;
+        next if $line =~ /^\s*(?:#|$)/;
+        next unless $line =~ m{^Plugins/SpotOn/};
+        $line =~ s{/+\z}{};
+        push @paths, $line;
+    }
+    close($mfh);
+    die "$manifest holds no Plugins/SpotOn entries -- wrong project root or broken checkout (die, never skip)\n"
+        unless @paths;
+    my $here = grep { -e "$root/$_" } @paths;
+    return 'present'   if $here == @paths;
+    return 'amputated' if $here == 0;
+    die "partial $side side ($here of " . scalar(@paths) . " paths present) -- broken checkout (die, never skip)\n";
+}
+my $librespot_state = amputation_state($project_dir, 'librespot');
+my $LIB_SKIP = 'amputation-librespot leg: Backend/Librespot.pm removed on purpose';
+
+my $connect_src98  = slurp98('Plugins/SpotOn/Connect.pm');
+my $protocol_src98 = slurp98('Plugins/SpotOn/ProtocolHandler.pm');
+my $libre_src98    = $librespot_state eq 'present' ? slurp98('Plugins/SpotOn/Backend/Librespot.pm') : undef;
+my ($iu98) = $connect_src98 =~ /(sub _itemUrl \{.*?\n\})\n/s;
+my ($pu98) = $connect_src98 =~ /(sub _playUrlFor \{.*?\n\})\n/s;
+my ($os98) = $protocol_src98 =~ /(^sub onStream \{.*?^\})/ms;
+our $CAPS_98_14 = $BE->capabilitiesDefault;    # the real Backend/Soloist.pm caps (connectEntry pertrack)
+my $chain_ok = defined $iu98 && defined $pu98 && defined $os98 && eval(
+    "package Test::ConnectChain98_14;\n"
+    . "use strict; use warnings; use Time::HiRes ();\n"
+    . "sub _liveCaps { return \$main::CAPS_98_14 }\n"
+    . "$iu98\n$pu98\n$os98\n1;"
+);
+my $chain_err = $@;
+my ($LIB_ENTRY) = defined $libre_src98 ? $libre_src98 =~ /^\s*connectEntry\s*=>\s*'([^']+)'/m : ();
+
+# the real observe, captured BEFORE any override (98-06 SUMMARY lesson), and a spy that calls through
+my $REAL_OBSERVE = \&Plugins::SpotOn::Soloist::FormatGuard::observe;
+my @OBS;
+
+sub id_n { return substr(uri_n($_[0]), length('spotify:track:')); }
+sub win_lines { return grep { index($_, 'SpotOn Soloist delivered format window: ') == 0 } @Slim::Utils::Log::infos; }
+sub win_of { my ($mac) = @_; return [ map { /mode=(\w+) judged=(\w+)\z/ ? "$1/$2" : '?' } grep { /mac=\Q$mac\E / } win_lines() ]; }
+sub judged_of { my ($mac) = @_; return [ map { (split m{/}, $_)[1] // '?' } @{ win_of($mac) } ]; }
+
+# the daemon log: one sink block in the :361 shape, then $filler bytes, so the block
+# lies $filler bytes before the file end when LMS opens the title
+sub dlog_path { my ($mac) = @_; (my $id = $mac) =~ s/://g; return "$cache_dir/spoton/$id-soloist.log"; }
+sub filler98 {
+    my ($n) = @_;
+    my $f = '';
+    $f .= '12:00:00.005 D [filler] ' . ('.' x 75) . "\n" while $n - length($f) >= 100;
+    my $r = $n - length $f;
+    $f .= ('.' x ($r - 1)) . "\n" if $r > 0;
+    return $f;
+}
+sub dlog_block {
+    my ($mac, $n, $codec, $br, $filler) = @_;
+    open(my $fh, '>>', dlog_path($mac)) or die $!;
+    printf $fh "12:00:00.001 I [x]         track_uri: %s\n12:00:00.002 I [x] Opening sink for playback.\n12:00:00.003 I [x]     codec: %s\n12:00:00.004 I [x]     bitrate: %d bits/s\n",
+        uri_n($n), $codec, $br;
+    print $fh filler98($filler // 0);
+    close $fh;
+}
+
+# a player on Soloist with a Control double in $mode and the real backend role
+sub chain_player {
+    my ($level, $mode) = @_;
+    my ($mac, $c) = new_player($level);
+    $CTLS->{$mac}     = FakeCtl->new($mode);
+    $BACKENDS->{$mac} = $BE->new($mac);
+    unlink dlog_path($mac);
+    return ($mac, $c);
+}
+
+# LMS plays $url on $client: the real onStream with a song object
+sub play_entry {
+    my ($client, $url, %opt) = @_;
+    my $song = MockSong->new(master => $client, track => MockTrack->new($url), duration => 200, seekdata => $opt{seekdata});
+    Test::ConnectChain98_14->onStream($client, $song);
+    return $url;
+}
+# a Connect title: the entry comes from the real _playUrlFor
+sub connect_title {
+    my ($client, $id, %opt) = @_;
+    return undef unless $chain_ok;
+    return play_entry($client, Test::ConnectChain98_14::_playUrlFor($client, $id, 'track'), %opt);
+}
+
+{
+    no warnings 'redefine';
+    *Plugins::SpotOn::Soloist::DeliveredFormat::deliveredFor = $REAL_DELIVERED;
+}
+$DF->_reset;
+
+{
+    no warnings qw(redefine once);
+    local *Plugins::SpotOn::Soloist::FormatGuard::observe = sub { push @OBS, [ $_[1], $_[2] ]; return $REAL_OBSERVE->(@_); };
+
+subtest '98-14 harness: the real _itemUrl, _playUrlFor and onStream compile in one scratch package' => sub {
+    ok($chain_ok, 'Connect.pm _itemUrl/_playUrlFor and ProtocolHandler.pm onStream compiled') or diag($chain_err);
+    is($CAPS_98_14->{connectEntry}, 'pertrack', 'Soloist caps (Backend/Soloist.pm capabilitiesDefault): connectEntry pertrack');
+    SKIP: {
+        skip $LIB_SKIP, 1 if $librespot_state eq 'amputated';
+        ok(defined $LIB_ENTRY && length $LIB_ENTRY, 'librespot connectEntry read from Backend/Librespot.pm (' . ($LIB_ENTRY // 'none') . ')');
+    }
+};
+
+subtest '98-14 observe names its verdict on every path' => sub {
+    clear_logs();
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::DeliveredFormat::deliveredFor = $SCRIPTED;
+    my @mm;
+    local *Plugins::SpotOn::Soloist::Quality::onDeliveredMismatch = sub { push @mm, $_[1]; return; };
+    my $ob = sub { return scalar $FG->observe(@_) };
+    is($ob->(undef, uri_n(1401)), undef, 'no mac: undef');
+    is($ob->('02:00:00:98:14:ff', undef), undef, 'no uri: undef');
+    # level 0 first: new_player sets the global level the later players also read
+    my ($m0) = new_player(0);
+    $REC{ uri_n(1402) } = { codec => 'vorbis', bitrate => 96000 };
+    is($ob->($m0, uri_n(1402)), 'no_setting', 'setting 0 (Automatic): no_setting');
+    my ($m) = new_player(5);
+    is($ob->('02:00:00:98:14:fe', uri_n(1403)), 'no_client', 'a player LMS does not know: no_client');
+    is($ob->($m, 'spotify:episode:' . id_n(1404)), 'episode', 'an episode: episode');
+    $REC{ uri_n(1405) } = undef;
+    is($ob->($m, uri_n(1405)), 'no_record', 'no delivered record: no_record');
+    $REC{ uri_n(1406) } = { codec => 'flac', bitrate => 1400000 };
+    is($ob->($m, uri_n(1406)), 'match', 'flac under Lossless: match');
+    is($ob->($m, uri_n(1406)), 'repeat', 'the same title again: repeat');
+    my ($mp, $cp) = new_player(5);
+    $P->client($cp)->set('soloistQualityPending', 1);
+    $REC{ uri_n(1407) } = { codec => 'vorbis', bitrate => 320000 };
+    is($ob->($mp, uri_n(1407)), 'pending', 'reconcile still pending: pending');
+    $REC{ uri_n($_) } = { codec => 'vorbis', bitrate => 320000 } for 1408 .. 1411;
+    is_deeply([ map { $ob->($m, uri_n($_)) } 1408 .. 1411 ], [qw(below below warn below)],
+        'below, below, the third logs the WARN (warn), already warned this start: below');
+    is(warns(), 1, 'one WARN');
+    is_deeply(\@mm, [$m], 'one hand-over to Quality->onDeliveredMismatch');
+};
+
+subtest '98-14 lastNoted: the last noted uri per player, no side effect' => sub {
+    my ($m1, $c1) = new_player(5);
+    my ($m2)      = new_player(5);
+    my $ln = sub { return $DF->can('lastNoted') ? scalar $DF->lastNoted(@_) : 'absent' };
+    is($ln->($m1), undef, 'before any noteSongStart: undef');
+    $DF->noteSongStart($m1, uri_n(1501));
+    is($ln->($m1), uri_n(1501), 'after noteSongStart: the noted uri');
+    is($ln->($c1), uri_n(1501), 'a client object resolves to its mac');
+    $DF->noteSongStart($m1, uri_n(1501));
+    is($ln->($m1), uri_n(1501), 'a same-uri repeat leaves it');
+    is($ln->($m2), undef, 'another player: its own value (none yet)');
+    $DF->noteSongStart($m1, uri_n(1502));
+    is($ln->($m1), uri_n(1502), 'a new title: the new uri');
+    my $had = $DF->_hasWindow($m2, uri_n(1502));
+    $ln->($m2);
+    is($DF->_hasWindow($m2, uri_n(1502)), $had, 'the lookup opens no window');
+    is($ln->($m2), undef, 'and notes nothing');
+};
+
+subtest '98-14 Connect app title change: three titles through the real chain, one window line each' => sub {
+    clear_logs(); @OBS = (); $DF->_reset;
+    my ($mac, $c) = chain_player(5, 'connect');
+    my @urls;
+    for my $n (1601 .. 1603) {
+        dlog_block($mac, $n, 'flac', 1400000, 12000);
+        push @urls, connect_title($c, id_n($n));
+    }
+    is_deeply(\@urls, [ map { 'spoton://track:' . id_n($_) } 1601 .. 1603 ], 'the real _playUrlFor gives each Connect title its own pertrack entry');
+    is_deeply(win_of($mac), [qw(connect/first connect/match connect/match)], 'three window lines: first, match, match, all mode connect');
+    is_deeply([ grep { $_->[0] eq $mac } @OBS ], [ [ $mac, uri_n(1601) ], [ $mac, uri_n(1602) ] ], 'observe saw A then B and nothing else');
+    is_deeply([ map { $_->[0] } @{ $CTLS->{$mac}{calls} } ], \@urls, 'Control got one requestTrack per title');
+    is(warns(), 0, 'no WARN');
+};
+
+subtest '98-14 Connect seek/resume: the same title opens no second window' => sub {
+    clear_logs(); @OBS = (); $DF->_reset;
+    my ($mac, $c) = chain_player(5, 'connect');
+    dlog_block($mac, 1701, 'flac', 1400000, 12000);
+    connect_title($c, id_n(1701));
+    dlog_block($mac, 1702, 'flac', 1400000, 12000);
+    connect_title($c, id_n(1702));
+    my $nw = @{ win_of($mac) };
+    my $no = @OBS;
+    my $wc = $DF->_windowCount;
+    is($nw, 2, 'two titles: two window lines');
+    connect_title($c, id_n(1702), seekdata => { timeOffset => 875 });    # seek 25 s before the end
+    connect_title($c, id_n(1702));                                       # resume / reconnect: plain re-open
+    is(scalar @{ win_of($mac) }, $nw, 'seek and re-open: no second window line');
+    is(scalar @OBS, $no, 'no second observe call');
+    is($DF->_windowCount, $wc, 'no second DeliveredFormat window');
+    my $calls = $CTLS->{$mac}{calls};
+    is(scalar @$calls, 4, 'Control still gets every onStream');
+    is($calls->[2][1], 875000, 'the seek reaches Control: position 875000');
+    is($calls->[2][2]{seek}, 1, 'the seek reaches Control: seek 1');
+};
+
+subtest '98-14 Connect binding: a 12000-byte lead binds, a lead beyond BACK_OFF is neutral' => sub {
+    clear_logs(); @OBS = (); $DF->_reset;
+    no warnings 'redefine';
+    my @mm;
+    local *Plugins::SpotOn::Soloist::Quality::onDeliveredMismatch = sub { push @mm, $_[1]; return; };
+    my ($mac, $c) = chain_player(5, 'connect');
+    my $far = $DF->BACK_OFF + 4096;
+    for my $t ([1801, 'flac', 1400000, 12000], [1802, 'vorbis', 320000, 12000], [1803, 'vorbis', 320000, 12000],
+               [1804, 'vorbis', 320000, $far], [1805, 'vorbis', 320000, 12000]) {
+        dlog_block($mac, @$t);
+        connect_title($c, id_n($t->[0]));
+    }
+    is_deeply(judged_of($mac), [qw(first match below below no_record)],
+        '12000-byte lead: match and below bind; the title opened BACK_OFF + 4096 after its sink: no_record');
+    is(warns(), 0, 'the no_record title logs no WARN');
+    dlog_block($mac, 1806, 'flac', 1400000, 12000);
+    connect_title($c, id_n(1806));
+    is(judged_of($mac)->[-1], 'warn', 'the next below title completes the streak at 3: the far title neither reset nor counted it');
+    is(warns(), 1, 'one WARN');
+    is_deeply(\@mm, [$mac], 'one hand-over');
+};
+
+subtest '98-14 Connect WARN: three Connect titles below Lossless give below, below, warn and one hand-over' => sub {
+    clear_logs(); @OBS = (); $DF->_reset;
+    no warnings 'redefine';
+    my @mm;
+    local *Plugins::SpotOn::Soloist::Quality::onDeliveredMismatch = sub { push @mm, $_[1]; return; };
+    my ($mac, $c) = chain_player(5, 'connect');
+    for my $n (1901 .. 1904) {
+        dlog_block($mac, $n, 'vorbis', 320000, 12000);
+        connect_title($c, id_n($n));
+    }
+    is_deeply(win_of($mac), [qw(connect/first connect/below connect/below connect/warn)], 'window lines: first, below, below, warn');
+    is(warns(), 1, 'exactly one WARN (D-05, D-06)');
+    like($Slim::Utils::Log::warned[-1] // '',
+        qr/^SpotOn Soloist delivered format below setting: mac=\Q$mac\E level=PLUGIN_SPOTON_SOLOIST_QUALITY_LOSSLESS streak=3 last=vorbis\/320000$/,
+        'the 98-06 WARN line');
+    is_deeply(\@mm, [$mac], 'one hand-over to Quality->onDeliveredMismatch (D-19 read-back decides)');
+};
+
+subtest '98-14 Connect and Browse same title: one window, one judgement' => sub {
+    clear_logs(); @OBS = (); $DF->_reset;
+    my ($mac, $c) = chain_player(5, 'browse');
+    dlog_block($mac, 2001, 'flac', 1400000, 12000);
+    play_entry($c, 'spoton://track:' . id_n(2001));    # Browse plays the same entry form
+    is_deeply(win_of($mac), [qw(browse/first)], 'Browse title X: one window line, mode browse');
+    $CTLS->{$mac}->mode('connect');
+    connect_title($c, id_n(2001));                      # the same X as a Connect title
+    is_deeply(win_of($mac), [qw(browse/first)], 'Connect onStream of the same X writes nothing');
+    is(scalar @OBS, 0, 'observe not called');
+    dlog_block($mac, 2002, 'flac', 1400000, 12000);
+    connect_title($c, id_n(2002));
+    is_deeply(win_of($mac), [qw(browse/first connect/match)], 'Connect Y: one line, X judged match');
+    is_deeply(\@OBS, [ [ $mac, uri_n(2001) ] ], 'observe saw X exactly once');
+};
+
+subtest '98-14 librespot: Connect entries are spoton://connect-<ms> and never reach the hook' => sub {
+    plan skip_all => $LIB_SKIP if $librespot_state eq 'amputated';
+    clear_logs(); @OBS = (); $DF->_reset;
+    my ($mac, $c) = new_player(5);
+    my $rec = RecBackend->new;
+    $BACKENDS->{$mac} = $rec;
+    $CTLS->{$mac}     = FakeCtl->new('connect');
+    local $CAPS_98_14 = { connectEntry => $LIB_ENTRY };
+    my $url = connect_title($c, id_n(2101));
+    like($url // '', qr{\Aspoton://connect-\d+\z}, 'librespot caps: _playUrlFor gives spoton://connect-<digits>');
+    is(scalar @{ $rec->{calls} }, 0, 'onStream calls no backend control for it');
+    is(scalar @{ win_of($mac) }, 0, 'no window line');
+    is($DF->_windowCount, 0, 'no DeliveredFormat window');
+    is(scalar @OBS, 0, 'no observe call');
+    unlike($libre_src98, qr/DeliveredFormat|FormatGuard/, 'Backend/Librespot.pm names neither DeliveredFormat nor FormatGuard');
+    # the same onStream with a Soloist pertrack entry does reach the role (the check can fail)
+    play_entry($c, 'spoton://track:' . id_n(2102));
+    is(scalar @{ $rec->{calls} }, 1, 'sanity: a spoton://track entry reaches the backend control');
+};
+
+subtest '98-14 window line: mac, mode and verdict only' => sub {
+    clear_logs();
+    my ($mac, $c) = chain_player(5, undef);    # a Control without a mode: unknown
+    dlog_block($mac, 2201, 'flac', 1400000, 12000);
+    connect_title($c, id_n(2201));
+    is_deeply(win_of($mac), [qw(unknown/first)], 'Control mode undef: mode=unknown');
+    clear_logs();
+    my @w = grep { index($_, 'SpotOn Soloist delivered format window: ') == 0 } @ALL_LINES;
+    cmp_ok(scalar @w, '>=', 20, 'window lines from every 98-14 cell (' . scalar(@w) . ')');
+    my $rx = qr/^SpotOn Soloist delivered format window: mac=[0-9a-f]{2}(?::[0-9a-f]{2}){5} mode=(?:idle|browse|connect|unknown|down) judged=(?:first|none|match|below|warn|repeat|episode|no_client|pending|no_setting|no_record)$/;
+    is(scalar(grep { !/$rx/ } @w), 0, 'every window line has the exact shape');
+    is(scalar(grep { /\b[0-9A-Za-z]{22}\b/ } @w), 0, 'no 22-char base62 id (uri, account, device)');
+    is(scalar(grep { /spotify:|device_id|deviceId|token|bearer/i } @w), 0, 'no uri, device id or token');
+    unlike("SpotOn Soloist delivered format window: mac=02:00:00:98:14:01 mode=connect judged=match uri=spotify:track:" . id_n(1), $rx,
+        'sanity: a line with a uri tail fails the shape');
+};
+
+}
 
 done_testing();

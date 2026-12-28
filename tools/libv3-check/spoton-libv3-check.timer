@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily SpotOn libraryV3 health check
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target

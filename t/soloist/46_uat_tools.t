@@ -8171,6 +8171,7 @@ my $p98_cat = {
     prune   => 'server.log: 98 Soloist cache prune summary, failures and symlinked root (D-14; SoloistDaemon.pm)',
     connect => 'server.log: 98 Connect no-claim events, seek decisions and unhandled jumps (D-10; Connect.pm)',
     unpause => 'server.log: 98 Connect unpause of a changed title (D-10; Connect.pm)',
+    window  => 'server.log: 98-14 Soloist delivered-format read window per title and its hook failure (HARD-04; Backend/Soloist.pm)',
 };
 my $p98_check = sub {
     my ($key, $files, $lits, $lines, $other) = @_;
@@ -8202,6 +8203,24 @@ subtest 'extract-run-98-format' => sub {
           # 98-11 A4-IN-1: without it a dead streak reset leaves only the remainder counter
           "${p90_pfx}1.7000] Plugins::SpotOn::Soloist::Quality::onDaemonReady (909) Soloist::Quality: FormatGuard reset failed: boom at x line 1.",
         ], $p98_other);
+};
+# 98-14 (HARD-04): Backend::Soloist writes one INFO line per title that opens a delivered-format read window (Browse and
+# Soloist Connect alike) and the hook's eval WARN; both print under their own category, so the rig proof can quote them.
+subtest 'extract-run-98-14-window' => sub {
+    my $mac = $p90_mac;
+    my @win = (
+        "${p90_pfx}2.0000] Plugins::SpotOn::Backend::Soloist::_trackFromOnStream (345) SpotOn Soloist delivered format window: mac=$mac mode=connect judged=match",
+        "${p90_pfx}2.5000] Plugins::SpotOn::Backend::Soloist::_trackFromOnStream (345) SpotOn Soloist delivered format window: mac=$mac mode=browse judged=first",
+        "${p90_pfx}3.0000] Plugins::SpotOn::Backend::Soloist::_trackFromOnStream (349) DeliveredFormat noteSongStart failed: test failure at x line 1.",
+    );
+    my $onstream = "${p90_pfx}2.0100] Plugins::SpotOn::Backend::Soloist::_trackFromOnStream (382) onStream: spoton://track:BBBBBBBBBBBBBBBBBBBBBB pos=0 seek=0 (mac=$mac)";
+    $p98_check->('window', [ 'Plugins/SpotOn/Backend/Soloist.pm' ],
+        [ 'delivered format window: mac=', 'DeliveredFormat noteSongStart failed: ' ], \@win, $onstream);
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ @win ], daemon => []);
+    is($exit, 0, '98-14 window: extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $fmt = $p90_section->($stdout, $p98_cat->{format});
+    ok(index($fmt, 'delivered format window: mac=') < 0, '98-14 window: the window line is not printed under the 98 guard/read-back category');
+    ok(index($p90_section->($stdout, $p98_cat->{window}), $win[0]) >= 0, '98-14 window: sanity, the same run prints it under its own category');
 };
 subtest 'extract-run-98-prune' => sub {
     my $root = '/var/lib/squeezeboxserver/cache/spoton/soloist/cache';

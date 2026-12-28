@@ -22,18 +22,30 @@ package Plugins::SpotOn::Soloist::FormatGuard;
 # reconcile still pending for the player (soloistQualityPending), and a title
 # with no delivered record (cached title, no `codec:` line).
 #
-# SCOPE_98_06 (deliberate, recorded limit): the guard sees BROWSE titles only.
-# Backend::Soloist::_trackFromOnStream opens the delivered-format window
-# (noteSongStart) only for spoton://(track|episode): urls, so Connect titles
-# never reach this module and a Connect-only listener gets no WARN. No Connect
-# hook in this phase.
+# COVERAGE_98_14 (corrects the Browse-only statement 98-06 recorded, which was
+# wrong): Browse and Soloist Connect titles both reach observe through
+# Backend::Soloist::_trackFromOnStream. Soloist plays each Connect title that has
+# a track id (with live caps) as its own spoton://track|episode:<id> LMS entry
+# (Backend/Soloist.pm connectEntry 'pertrack', Connect.pm _playUrlFor), and LMS
+# calls ProtocolHandler::onStream for every stream start. A seek, rewind, resume
+# or reconnect re-opens the same uri, and DeliveredFormat->noteSongStart keeps one
+# window per title, so there is one judgement per title and no second hook.
+# librespot Connect entries are spoton://connect-<ms> and never reach it.
+# Two limits, named together:
+#  (a) NOT covered is the spoton://connect-<ms> fallback entry Soloist gets
+#      without a track id or without live caps (Connect.pm _playUrlFor and the
+#      fallback in the Connect play path): onStream refuses that entry.
+#  (b) a Connect title opened more than BACK_OFF of daemon log after its sink has
+#      no record and stays neutral (no_record), never a false WARN.
 #
 # State is bounded: one streak counter, one last-judged uri and one warned flag
 # per player (no growing per-uri set); reset($mac) at every daemon start deletes
 # all three.
 #
 # Log lines carry the player mac, the setting label key and codec/bitrate only,
-# never an account id, device id or token (T-98-15).
+# never an account id, device id or token (T-98-15). Backend::Soloist writes one
+# INFO window line per title with mac, mode and the verdict observe returns only
+# (98-14).
 
 use strict;
 use warnings;
@@ -72,41 +84,43 @@ sub _deliveredTier {
 }
 
 # observe($class, $mac, $prevUri) -- the title $prevUri just ended on this player.
+# Returns the verdict (98-14): repeat | episode | no_client | pending | no_setting |
+# no_record | match | below | warn; undef for bad arguments.
 sub observe {
     my ($class, $mac, $prevUri) = @_;
     return unless defined $mac && length $mac;
     return unless defined $prevUri && length $prevUri;
 
     # one judgement per title: a re-delivered previous uri is skipped
-    return if defined $lastJudged{$mac} && $lastJudged{$mac} eq $prevUri;
+    return 'repeat' if defined $lastJudged{$mac} && $lastJudged{$mac} eq $prevUri;
     $lastJudged{$mac} = $prevUri;
 
-    return if $prevUri =~ /\Aspotify:episode:/;    # neutral
+    return 'episode' if $prevUri =~ /\Aspotify:episode:/;    # neutral
 
     require Slim::Player::Client;
     require Plugins::SpotOn::Soloist::Quality;
     require Plugins::SpotOn::Soloist::DeliveredFormat;
 
     my $client = Slim::Player::Client::getClient($mac);
-    return unless $client;                         # no setting to compare with: neutral
-    return if $class->_reconcilePending($client);  # neutral
+    return 'no_client' unless $client;                      # no setting to compare with: neutral
+    return 'pending' if $class->_reconcilePending($client);  # neutral
 
     my $level    = Plugins::SpotOn::Soloist::Quality->effectiveLevelForClient($client);
     my $expected = $class->_expectedTier($level);
-    return unless defined $expected;               # setting 0: neutral
+    return 'no_setting' unless defined $expected;           # setting 0: neutral
 
     my $rec       = Plugins::SpotOn::Soloist::DeliveredFormat->deliveredFor($mac, $prevUri);
     my $delivered = $class->_deliveredTier($rec);
-    return unless defined $delivered;              # no delivered record: neutral
+    return 'no_record' unless defined $delivered;           # no delivered record: neutral
 
     if ($delivered >= $expected) {
-        $streak{$mac} = 0;                         # a match resets
-        return;
+        $streak{$mac} = 0;                                  # a match resets
+        return 'match';
     }
 
     my $n = $streak{$mac} = ($streak{$mac} // 0) + 1;
-    return if $n < FORMAT_STREAK_N;
-    return if $warned{$mac}++;                     # once per daemon start
+    return 'below' if $n < FORMAT_STREAK_N;
+    return 'below' if $warned{$mac}++;                      # once per daemon start
 
     $log->warn(sprintf(
         'SpotOn Soloist delivered format below setting: mac=%s level=%s streak=%d last=%s/%s',
@@ -114,7 +128,7 @@ sub observe {
         $rec->{codec} // '?', $rec->{bitrate} // '?',
     ));
     Plugins::SpotOn::Soloist::Quality->onDeliveredMismatch($mac);
-    return;
+    return 'warn';
 }
 
 # reset($class, $mac) -- a new daemon start: forget the streak, the last judged title and the WARN guard.

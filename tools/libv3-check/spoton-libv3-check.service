@@ -1,0 +1,13 @@
+[Unit]
+Description=SpotOn libraryV3 health check (dev tooling, phase 97.2)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/SynologyDrive/dev/spoton
+# The user manager has no network-online target unit (97.2-04 A3-WR-1): after a resume the timer can fire before the
+# network is back, so wait for it here, at most 60 s; "-" lets the check run (and log unreachable) even then.
+ExecStartPre=-/usr/bin/nm-online -q -t 60
+ExecStart=/usr/bin/perl %h/SynologyDrive/dev/spoton/tools/libv3-check/check.pl
+SyslogIdentifier=spoton-libv3-check
+TimeoutStartSec=300
+Nice=10
