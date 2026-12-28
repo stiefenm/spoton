@@ -15,20 +15,20 @@
     <plugins>
         <plugin
             name="SpotOn"
-            version="4.2.1beta4"
+            version="4.2.1beta5"
             target="unix|mac|windows"
             minTarget="8.0"
             maxTarget="*"
-            sha="7275ca7ab557cf69d1fd6dd00560bd6fdde8ad4b"
-            url="https://github.com/stiefenm/spoton/releases/download/v4.2.1-beta.4/SpotOn-v4.2.1-beta.4.zip"
+            sha="856beab2711aa0a4d10f7a2a096639429243c957"
+            url="https://github.com/stiefenm/spoton/releases/download/v4.2.1-beta.5/SpotOn-v4.2.1-beta.5.zip"
             category="musicservices"
             creator="Marek Stiefenhofer"
             email="sti@posteo.de"
         >
             <title lang="EN">SpotOn (Beta)</title>
             <title lang="DE">SpotOn (Beta)</title>
-            <desc lang="EN">Spotify plugin for Lyrion Music Server - beta 4.2.1-beta.4</desc>
-            <desc lang="DE">Spotify-Plugin fuer Lyrion Music Server - Beta 4.2.1-beta.4</desc>
+            <desc lang="EN">Spotify plugin for Lyrion Music Server - beta 4.2.1-beta.5</desc>
+            <desc lang="DE">Spotify-Plugin fuer Lyrion Music Server - Beta 4.2.1-beta.5</desc>
             <link>https://github.com/stiefenm/spoton</link>
         </plugin>
     </plugins>
