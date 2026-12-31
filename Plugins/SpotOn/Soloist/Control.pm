@@ -448,6 +448,9 @@ use constant TOP_UP_PATH => '/top-up';
 # End-gap early EOF: how long after the daemon's change a skip into the early-opened title still
 # seeks it back (earlyServed, see _hangTrackChanged): past the hit tolerance the position does it.
 use constant EARLY_SERVED_S => 2.5;
+# Soloist can report the end gap's position a second sink depth behind the shim's read index: 5.9-6.1 s left while the
+# title's last byte was written and the sink held 2.7 s. This close to twice the sink depth it is the end gap (_postNearEnd).
+use constant NEAR_END_DOUBLE_SLACK_MS => 500;
 # Continuation mark (90-07, .planning/debug/90-seek-near-end-rebuffer.md): how long after the daemon's own
 # gapless change to SpotOn's queued successor earlyEndContinues answers 1 for that title (see
 # _prefetchContinueMark). Measured: the prefetch hit came 0.66-0.81 s before LMS's decoder start of the
@@ -6833,6 +6836,12 @@ sub _armHangWatch {
         $self->_postNearEnd($o->{track}, $p->{position_ms});    # end-gap early EOF
         return;
     }
+    # the end gap reported a second sink depth early can lie just outside the margin; without an own successor no mark is
+    # set and the stall watch goes on as before
+    if ($self->_doubleSinkEnd($self->_titleRemainingMs($o->{track}, $p->{position_ms}))) {
+        $self->_postNearEnd($o->{track}, $p->{position_ms});
+        return if ref($o->{nearEnd}) eq 'HASH' && ($o->{nearEnd}{uri} // '') eq $o->{track};
+    }
     my $ps = $o->{playingSince};
     return unless ref($ps) eq 'HASH' && defined $ps->{uri} && $ps->{uri} eq $o->{track}
         && ($now - $ps->{at}) >= HANG_MIN_PLAYING_S;    # D-50 guard: playing_seen
@@ -6903,7 +6912,9 @@ sub _postNearEnd {
     # never answers into this one
     $self->_nearEndWaitEnd;
     my $wait;
-    my $armed = $self->_postBoundaryRead(NEAR_END_PATH . '?ms=' . $remaining . ($ff > 0 ? '&ff=' . $ff : ''), sub {
+    # The shim takes more than its sink depth for a stall and refuses the mark; the wait for LMS keeps the reported time.
+    my $left_ms = $self->_doubleSinkEnd($remaining) ? $self->_connectLeadSinkMs : $remaining;
+    my $armed = $self->_postBoundaryRead(NEAR_END_PATH . '?ms=' . $left_ms . ($ff > 0 ? '&ff=' . $ff : ''), sub {
         my ($reply) = @_;
         my $o2 = $self->observed;
         # only the wait that is still current answers (the drops end it through _nearEndWaitEnd)
@@ -6926,6 +6937,13 @@ sub _postNearEnd {
     # 'unavailable': sent fire-and-forget without a reply to read (no Select); 'failed': not sent
     $self->_nearEndLog(%line, sent => ($armed eq 'failed' ? 0 : 1));
     return;
+}
+
+# _doubleSinkEnd($self, $remainingMs) -- 1 when the reported remaining time is the end gap seen a second sink depth early.
+sub _doubleSinkEnd {
+    my ($self, $remaining) = @_;
+    my $sink = $self->_connectLeadSinkMs;
+    return (defined $remaining && $sink > 0 && abs($remaining - 2 * $sink) <= NEAR_END_DOUBLE_SLACK_MS) ? 1 : 0;
 }
 
 # _nearEndWaitEnd($self, $keepUri) -- Fable recheck 2 R2-01: end the open wait for the shim's reply to
@@ -7521,6 +7539,12 @@ sub _prefetchContinueMark {
     return undef unless $prefs->get('soloistEarlyEnd') // 1;
     return undef unless defined $uri && defined $prev && $prev ne $uri;
     $pre ||= {};
+    if (ref($pre->{nearEnd}) eq 'HASH' && ref($self->observed->{outcomeWait}) eq 'HASH') {
+        # The marked title ended, but LMS had not asked yet: whether or not the shim cut the old stream, LMS's stream
+        # of the successor continues it. No line here, the mark's own outcome line is held back.
+        $self->observed->{prefetchContinue} = { uri => $uri, from => $prev, until => Time::HiRes::time() + PREFETCH_CONTINUE_S };
+        return undef;
+    }
     return undef if ref($pre->{nearEnd}) eq 'HASH' || ref($pre->{outcomeWait}) eq 'HASH';
     for my $k (qw(earlyEnd earlyServed)) {
         return undef if ref($pre->{$k}) eq 'HASH' && ($pre->{$k}{uri} // '') eq $uri;

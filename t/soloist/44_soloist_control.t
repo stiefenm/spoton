@@ -6478,15 +6478,15 @@ for my $c (
 }
 
 # --- 90-07 PC-9: (a) near-end mark posted (EE-1 shape), LMS has not asked, the daemon changes to the marked successor
-# first (ee_change_first shape): no mark, exactly one outcome line (the held one), earlyEndContinues as before 90-07.
+# first (ee_change_first shape): the continuation mark, exactly one outcome line (the held one).
 {
     my ($ctl, $daemon, $ws, $fx, $onset) = ee_session('aa:bb:cc:dd:ef:09');
     is($ctl->observed->{nearEnd}{next}, $EE_NEXT, "90-07 PC-9: (a) setup, the near-end mark stands");
     my @lines = pc_lines(sub { pc_burst($ctl, $fx, $EE_NEXT, $onset + 3.0); });
     ok(ref($ctl->observed->{outcomeWait}) eq 'HASH', "90-07 PC-9: (a) setup, the change's outcome line is held back");
-    ok(!defined $ctl->observed->{prefetchContinue}, "90-07 PC-9: (a) no prefetchContinue");
-    is(d50_at($onset + 3.5, sub { $ctl->earlyEndContinues($PC_NEXT_URL) }), 0,
-        "90-07 PC-9: (a) earlyEndContinues 0, as before 90-07 (LMS was not answered early)");
+    is(($ctl->observed->{prefetchContinue} || {})->{uri}, $EE_NEXT, "90-07 PC-9: (a) the successor continues in LMS's next stream");
+    is(d50_at($onset + 3.5, sub { $ctl->earlyEndContinues($PC_NEXT_URL) }), 1,
+        "90-07 PC-9: (a) earlyEndContinues 1 (no second start of the successor)");
     push @lines, pc_lines(sub { d50_fire($onset + 3.0 + 1.1); });
     is(scalar(@lines), 1, "90-07 PC-9: (a) one outcome line") or diag(join("\n", @lines));
     like($lines[0] // '', qr/: early EOF not used, LMS had not asked for the next title by the daemon's change /,
@@ -19339,6 +19339,51 @@ for my $row ([ 'episode', '79-68-track_changed-episode.jsonl', '6hDIr2Ngy8ijkGk3
         my $n0 = d50_lms_seeks();
         d50_at($now, sub { no warnings 'redefine'; local *Plugins::SpotOn::Soloist::Control::time = sub { $now }; $ctl->onEvent($_) for $chg, $ps; });
         is(d50_lms_seeks() - $n0, $seeks, "EE-JP: a jump of 8 s ahead with $left s left is " . ($seeks ? 'an app seek' : 'the title end, no seek'));
+        d50_done($ctl);
+    }
+}
+
+# --- EE-DS: Soloist reports the end gap a second sink depth early (5.9-6.1 s left, all written): the shim gets its sink depth,
+# or it refuses the mark (not_end). A stall further from both keeps its own time. The wait for LMS keeps the reported time.
+{
+    my $i = 0;
+    for my $cell ([ 6100, 3000 ], [ 5903, 3000 ], [ 3000, 3000 ], [ 4800, 4800 ]) {
+        my ($left, $posted) = @$cell;
+        my @fx = d50_frames('d50-hang-midtitle.frames');
+        my ($ctl, $daemon, $ws) = d50_session(sprintf('aa:bb:cc:dd:ed:%02x', 0x90 + $i++), $D50_HM, $fx[0][0] - 0.05,
+            observed => { meta => { $D50_HM => { duration => 12.195 } } });
+        d50_feed($ctl, \@fx, 0, 12);
+        $ctl->observed->{meta}{$D50_HM} = { duration => 12.195, daemon_duration => 12.195 };
+        $ctl->observed->{queueHead} = { uri => $EE_NEXT };
+        $ctl->observed->{queuedByUs} = { $EE_NEXT => 1 };
+        delete $ctl->observed->{$_} for qw(nearEnd nearEndRefused);
+        @IO::Socket::INET::NEAR_END_WRITES = ();
+        my $pos = 12195 - $left;
+        d50_at($fx[13][0], sub { $ctl->_postNearEnd($D50_HM, $pos); });
+        like($IO::Socket::INET::NEAR_END_WRITES[0] // '', qr{^POST /near-end\?ms=$posted[ &]}, "EE-DS ($left ms): posts $posted ms");
+        is($ctl->observed->{nearEnd}{remaining_ms}, $left, "EE-DS ($left ms): the wait keeps the reported time");
+        $ctl->_nearEndWaitEnd;
+        d50_done($ctl);
+    }
+    # the real stall frames with 6.1 s left: with an own successor the title is marked, without one the stall watch runs
+    for my $own (1, 0) {
+        my @fx = d50_frames('d50-hang-midtitle.frames');
+        my $dur = ($fx[13][1]{position}{position_ms} + 6100) / 1000;
+        my ($ctl, $daemon, $ws) = d50_session(sprintf('aa:bb:cc:dd:ed:%02x', 0x90 + $i++), $D50_HM, $fx[0][0] - 0.05);
+        d50_feed($ctl, \@fx, 0, 12);
+        $ctl->observed->{meta}{$D50_HM} = { duration => $dur, daemon_duration => $dur };
+        $ctl->observed->{queueHead} = $own ? { uri => $EE_NEXT } : undef;
+        $ctl->observed->{queuedByUs} = { $EE_NEXT => 1 };
+        d50_feed($ctl, \@fx, 13, 13);
+        is(ref($ctl->observed->{nearEnd}) eq 'HASH' ? 1 : 0, $own, "EE-DS (own successor $own): marked at 6.1 s left");
+        is($ctl->observed->{hangWatch} ? 1 : 0, 1 - $own, "EE-DS (own successor $own): stall watch");
+        if ($own) {
+            # the daemon changes before LMS asked: LMS's stream continues, no seek to 0 (the title would start twice)
+            d50_at($fx[13][0] + 6, sub { $ctl->onEvent({ type => 'track_changed', item => { uri => $EE_NEXT } });
+                is($ctl->earlyEndContinues($EE_NEXT), 1, "EE-DS: a mark LMS did not use still lets the successor continue"); });
+            Slim::Utils::Timers::killTimers($ctl, \&Plugins::SpotOn::Soloist::Control::_outcomeWaitFire);
+        }
+        $ctl->_nearEndWaitEnd;
         d50_done($ctl);
     }
 }
