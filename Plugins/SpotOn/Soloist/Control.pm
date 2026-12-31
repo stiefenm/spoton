@@ -471,6 +471,11 @@ use constant EARLY_END_WAIT_S => 2;
 # while Control's mode is browse.
 use constant BROWSE_SEEK_MARK => 'browse';
 
+# A jump forward to within this much of the title's end, while the daemon buffers, is the daemon's end-of-write report and
+# no app seek (_detectBrowseSeek): 5.9-6.1 s before the end on a Squeezebox Radio.
+# shortcut: an app seek to the last 7 s no longer moves LMS's clock; it would show for those seconds only.
+use constant BROWSE_END_JUMP_MS => 7000;
+
 # D-34: how long a foreign context_changed stays evidence for a takeover. The
 # measured gaps to the foreign track_changed were 78 and 186 ms (79-D34-RULE.md
 # B, G); 79-D34-RULE.md says "within 200 ms", one second keeps the same
@@ -4806,6 +4811,11 @@ sub _detectBrowseSeek {
     return if defined $frameUri && $frameUri ne $uri;
     my $a = $self->observed->{anchor};
     return unless ref($a) eq 'HASH' && defined $a->{position_ms} && defined $a->{uri} && $a->{uri} eq $uri;
+
+    # At a title end the daemon reports what it has written, seconds ahead of what is heard. Taken for an app seek it moved
+    # LMS's clock: the progress bar stood at the end while the title still played.
+    my $remaining = $self->_titleRemainingMs($uri, $posMs);
+    return if defined $remaining && $remaining <= BROWSE_END_JUMP_MS && $posMs > ($self->_observedPositionMs // 0);
 
     $self->_detectSeek($posMs, time(), 1);
     return;

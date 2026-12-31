@@ -19318,6 +19318,31 @@ for my $row ([ 'episode', '79-68-track_changed-episode.jsonl', '6hDIr2Ngy8ijkGk3
     @Slim::Networking::Select::READS = ();
 }
 
+# --- EE-JP: the `buffering` frames of a title end report the daemon's write side, seconds ahead of the clock. No app seek:
+# LMS's clock stays (a Squeezebox Radio: 8 s ahead with 5.9 s left). The same jump earlier in the title still is one.
+{
+    my $i = 0;
+    for my $cell ([ 5.9, 0 ], [ 60, 1 ]) {
+        my ($left, $seeks) = @$cell;
+        my @fx = d50_frames('d50-hang-midtitle.frames');
+        my $t0 = $fx[0][0];
+        my ($ctl) = d50_session(sprintf('aa:bb:cc:dd:ec:%02x', 0x90 + $i++), $D50_HM, $t0 - 0.05);
+        d50_feed($ctl, \@fx, 0, 9);
+        my $dur = 300;
+        $ctl->observed->{meta}{$D50_HM} = { duration => $dur, daemon_duration => $dur };
+        my $pos = int(($dur - $left) * 1000);
+        my $now = $fx[9][0] + 20;
+        $ctl->observed->{anchor} = { position_ms => $pos - 8000 - 20000, uri => $D50_HM, speed => 1,
+                                     seen_at => $fx[9][0], seen_hr => $fx[9][0], timestamp_ms => int($fx[9][0] * 1000) };
+        my ($chg, undef, $ps) = map { d50_clone($fx[$_][1]) } 11, 12, 13;
+        $ps->{position} = { position_ms => $pos, timestamp_ms => int($now * 1000), speed => 0 };
+        my $n0 = d50_lms_seeks();
+        d50_at($now, sub { no warnings 'redefine'; local *Plugins::SpotOn::Soloist::Control::time = sub { $now }; $ctl->onEvent($_) for $chg, $ps; });
+        is(d50_lms_seeks() - $n0, $seeks, "EE-JP: a jump of 8 s ahead with $left s left is " . ($seeks ? 'an app seek' : 'the title end, no seek'));
+        d50_done($ctl);
+    }
+}
+
 # --- EE-NW (Fable recheck 2 R2-01): the wait for the shim's reply to POST /near-end ends wherever the mark goes
 # (shutdown, leaveBrowse, the daemon's title change, _earlyEndClear, a seek). No read watcher or cap timer of it
 # outlives that, and a late `near_end=off reason=not_end` reply writes no refused record (the 84-17 V-k shape).
