@@ -452,8 +452,9 @@ use constant EARLY_SERVED_S => 2.5;
 # gapless change to SpotOn's queued successor earlyEndContinues answers 1 for that title (see
 # _prefetchContinueMark). Measured: the prefetch hit came 0.66-0.81 s before LMS's decoder start of the
 # successor (runs 90-gap90-seek-alone-candidate-judged-2-261121-1755, -3-261121-1756 and
-# 90-gap90-natural-alone-candidate-judged-1-261121-1806), so 2.5 s (= EARLY_SERVED_S) leaves three times that.
-use constant PREFETCH_CONTINUE_S => 2.5;
+# 90-gap90-natural-alone-candidate-judged-1-261121-1806). A player
+# that holds more audio asks later: a Squeezebox Radio 2.6-5.1 s after the change. 8 s covers both.
+use constant PREFETCH_CONTINUE_S => 8;
 # End-gap early EOF: how long the outcome line of a change the daemon made before LMS asked waits for
 # that change's /boundary reply (anchor=early: the shim ended the old stream) before it is written as
 # "not used" (the reply itself is capped at BOUNDARY_REPLY_CAP_S).
@@ -2657,6 +2658,10 @@ sub _reconcilePlan {
         my $needsSeek = defined $haveMs
             ? abs($haveMs - $wantMs) > HIT_POSITION_TOLERANCE_MS
             : ($self->mode ne 'connect' && !($pending && $pending->{cmd} eq 'play'));
+
+        # The daemon went on to its queued successor gaplessly and wrote its beginning into the old stream. LMS's own
+        # advance continues from there: a seek to 0 would play that beginning twice.
+        $needsSeek = 0 if $needsSeek && $wantMs == 0 && $self->mode eq 'browse' && $self->earlyEndContinues($wanted->{uri});
 
         # End-gap early EOF (GH #213): LMS stopped its players and asks again for the title the daemon
         # changed to after an early answer (a skip or jump in the old title's tail). It threw away the

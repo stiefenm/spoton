@@ -6320,6 +6320,29 @@ my $PC_OTHER_URL = 'spoton://track:eeOtherTitle00000000';
     ee_done($ctl);
 }
 
+# --- Late advance: a player with a long buffer asks for the successor only seconds after the daemon's gapless change. The old
+# stream already carried the successor's beginning, so a seek to 0 plays it twice (measured: asked after 2.7 and 4.9 s).
+for my $c ([ 'ef:61', 2.7, 0, 0, 'a late natural request sends no seek' ], [ 'ef:62', 4.9, 0, 0, 'nor a later one' ],
+           [ 'ef:63', 2.7, 1, 1, 'a jump (players stopped) still seeks to 0' ], [ 'ef:64', 20, 0, 1, 'long after the change it still seeks' ]) {
+    my ($suffix, $late, $stopped, $want, $what) = @$c;
+    my $mac = "aa:bb:cc:dd:$suffix";
+    my ($ctl, $daemon, $ws, $fx) = pc_session($mac);
+    my $at = pc_end($fx);
+    pc_burst($ctl, $fx, $EE_NEXT, $at);
+    my $play = d50_clone($fx->[4][1]);
+    $play->{position}{timestamp_ms} = int(($at + 0.2) * 1000);
+    $play->{position}{speed} = 1;
+    $play->{position}{position_ms} = 0;
+    d50_at($at + 0.2, sub { $ctl->onEvent($play); });
+    ee_lms($mac, playing => 0, paused => 0, buffering => 0, stopped => 1) if $stopped;
+    my $from = scalar @{ $ws->sent };
+    my $ok = 0;
+    d50_at($at + $late, sub { $ctl->requestTrack($EE_NEXT, 0, { successCb => sub { $ok++ } }); });
+    my @s = @{ $ws->sent };
+    is(scalar(grep { $_->[0] eq 'seek' } @s[ $from .. $#s ]), $want, "late advance: $what ($late s)");
+    ee_done($ctl);
+}
+
 # --- 90-07 PC-3: the daemon changes to a title SpotOn did not queue: no mark, earlyEndContinues 0 for it.
 {
     my $mac = 'aa:bb:cc:dd:ef:03';
@@ -6378,7 +6401,7 @@ my $PC_OTHER_URL = 'spoton://track:eeOtherTitle00000000';
     my $at = pc_end($fx);
     pc_burst($ctl, $fx, $EE_NEXT, $at);
     my $bound = Plugins::SpotOn::Soloist::Control::PREFETCH_CONTINUE_S();
-    is($bound, 2.5, "90-07 PC-5: PREFETCH_CONTINUE_S is 2.5 s");
+    is($bound, 8, "90-07 PC-5: PREFETCH_CONTINUE_S is 8 s");
     is(d50_at($at + $bound - 0.05, sub { $ctl->earlyEndContinues($PC_NEXT_URL) }), 1,
         "90-07 PC-5: 1 just inside PREFETCH_CONTINUE_S");
     is(d50_at($at + $bound + 0.05, sub { $ctl->earlyEndContinues($PC_NEXT_URL) }), 0,
@@ -15713,7 +15736,7 @@ END
         # -- CC-6: the time bound is PREFETCH_CONTINUE_S ---
         {
             my ($ctl, $daemon, $ws) = $cc_open->('aa:95:14:00:00:06');
-            is($CC_BND, 2.5, "95-14 CC-6: PREFETCH_CONTINUE_S is 2.5 s");
+            is($CC_BND, 8, "95-14 CC-6: PREFETCH_CONTINUE_S is 8 s");
             is($cc_q->($ctl, $cc_url->($NEXTID), $CC_BND - 0.1), 1, "95-14 CC-6: 1 just inside the bound");
             is($cc_q->($ctl, $cc_url->($NEXTID), $CC_BND + 0.1), 0, "95-14 CC-6: 0 once the bound passed");
         }

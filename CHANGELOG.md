@@ -5,6 +5,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Soloist: the beginning of the next title no longer plays twice on players that ask for it late, such as a Squeezebox Radio with a long buffer.**
+
 ## [4.2.1-beta.5] - 2026-12-28
 
 **Installing this beta.** This is the fifth beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta5 as an update over 4.2.1beta4. Restart LMS after the update. Each entry below says which backend it is for.
