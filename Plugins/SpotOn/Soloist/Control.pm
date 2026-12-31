@@ -451,6 +451,13 @@ use constant EARLY_SERVED_S => 2.5;
 # Soloist can report the end gap's position a second sink depth behind the shim's read index: 5.9-6.1 s left while the
 # title's last byte was written and the sink held 2.7 s. This close to twice the sink depth it is the end gap (_postNearEnd).
 use constant NEAR_END_DOUBLE_SLACK_MS => 500;
+# _noteFadeEnd: a daemon length this much shorter than LMS's is a planned crossfade (Spotify's setting goes to 12 s).
+use constant FADE_MIN_MS => 900;
+use constant FADE_MAX_MS => 12_500;
+# The fade begins to be written with the sink depth left on the daemon's clock; up to this much more counts.
+use constant FADE_END_SLACK_MS => 500;
+# A stream younger than this is not ended early (the shim's own guard for /near-end).
+use constant FADE_MIN_STREAM_MS => 12_000;
 # Continuation mark (90-07, .planning/debug/90-seek-near-end-rebuffer.md): how long after the daemon's own
 # gapless change to SpotOn's queued successor earlyEndContinues answers 1 for that title (see
 # _prefetchContinueMark). Measured: the prefetch hit came 0.66-0.81 s before LMS's decoder start of the
@@ -6307,6 +6314,9 @@ sub _onFrameTrackChanged {
         # waits on it, today's placement and semantics.
         my $pc;
         my $armed;
+        # _noteFadeEnd ended the old stream already: a boundary now would cut the one LMS reads this title from
+        my $fadeEnded = $self->mode eq 'browse' && ref($endGapPre{nearEnd}) eq 'HASH' && $endGapPre{nearEnd}{fade}
+            && ($endGapPre{nearEnd}{next} // '') eq $uri;
         if ($self->mode eq 'connect' && defined $self->observed->{startEmittedFor}) {
             $pc = {
                 id     => $id,
@@ -6319,6 +6329,9 @@ sub _onFrameTrackChanged {
                 $self->_resolvePendingChange($pc, $_[0]);
             });
             $pc->{abort} = $armed if ref($armed) eq 'CODE';
+        }
+        elsif ($fadeEnded) {
+            $self->_outcomeWaitResolve('early');
         }
         else {
             # 79-31 D-26: browse/idle natural end -> drain anchor; the first
@@ -6433,7 +6446,7 @@ sub _onFrameTrackChanged {
         # its end -- the app's next. LMS moves within its own list.
         # 97.1-10 (D-11 rank 1): with an armed /boundary reply the decision is deferred to it (0 here, so
         # the frame proceeds as for a natural advance); without one the window decides now.
-        my $forwardedNext = $self->mode eq 'browse' ? $self->_forwardBrowseNext($uri, $prev, $queuedByUsMatch, $armed) : 0;
+        my $forwardedNext = $self->mode eq 'browse' && !$fadeEnded ? $self->_forwardBrowseNext($uri, $prev, $queuedByUsMatch, $armed) : 0;
 
         # 90-07: the daemon changed by itself to the successor SpotOn queued (no app next forwarded, nothing of
         # Control's own pending): a gapless continuation, LMS's stream of it gets the continuation threshold.
@@ -6655,6 +6668,7 @@ sub _onFramePositionSync {
         elsif (defined $p->{speed} && $p->{speed} > 0 && ($self->observed->{status} // '') eq 'paused') {
             $self->observed->{status} = 'playing';
         }
+        $self->_noteFadeEnd($p) if $p->{speed};
 
         $self->_refusedNote(undef, $p->{position_ms}, $p->{speed});    # 93-04: log-only suspicion of a refused title
 
@@ -6862,7 +6876,28 @@ sub _armHangWatch {
     return;
 }
 
-# _postNearEnd($self, $uri, $posMs) -- end-gap early EOF: the near-end `buffering` frame of
+# _noteFadeEnd($self, $p) -- a title that Soloist crossfades has no end gap the shim could wait for: Soloist writes the fade,
+# with the next title in it, straight on (at most a pause of 1.5 s before it) and changes title 4.5-6.1 s later. It shortens
+# the title's duration_ms by the fade and sends position_sync frames when it begins to write it. There the old stream ends:
+# a /boundary with the drain anchor (_postNearEnd, $fade), and none at the title change, which would cut LMS's next stream.
+sub _noteFadeEnd {
+    my ($self, $p) = @_;
+    my $o = $self->observed;
+    return unless $self->mode eq 'browse' && !$self->_knownInactive && !$self->pending;
+    return unless ($o->{status} // '') eq 'playing' && defined $o->{track} && $o->{track} eq ($self->wanted->{uri} // '');
+    return unless ($p->{position_ms} // 0) >= FADE_MIN_STREAM_MS;
+    my $m = ref($o->{meta}) eq 'HASH' ? $o->{meta}{ $o->{track} } : undef;
+    return unless ref($m) eq 'HASH' && $m->{duration} && $m->{daemon_duration};
+    my $fade = ($m->{duration} - $m->{daemon_duration}) * 1000;
+    return unless $fade >= FADE_MIN_MS && $fade <= FADE_MAX_MS;
+    my $remaining = $self->_titleRemainingMs($o->{track}, $p->{position_ms});
+    my $sink      = $self->_connectLeadSinkMs;
+    return unless $remaining && $sink > 0 && $remaining <= $sink + FADE_END_SLACK_MS;
+    $self->_postNearEnd($o->{track}, $p->{position_ms}, 1);
+    return;
+}
+
+# _postNearEnd($self, $uri, $posMs, $fade) -- end-gap early EOF: the near-end `buffering` frame of
 # the own title (the guards of _armHangWatch up to near_end hold: browse, active, nothing
 # pending, the burst came from playing, the wanted title) marks it at the shim, once per title.
 # Only with a DIFFERENT successor SpotOn queued itself at the head of the daemon's queue (queuedByUs):
@@ -6871,8 +6906,10 @@ sub _armHangWatch {
 # The hidden pref soloistEarlyEnd (default 1, read per title end) switches it off at runtime
 # (`pref plugin.spoton:soloistEarlyEnd 0` on the LMS CLI): no mark, so _earlyEndPlan never
 # applies and earlyEndContinues stays 0 -- exactly the path without the early end.
+# $fade (_noteFadeEnd): the old stream is ended now, not marked, and the daemon changes title up to a sink depth later than
+# the reported remaining time.
 sub _postNearEnd {
-    my ($self, $uri, $posMs) = @_;
+    my ($self, $uri, $posMs, $fade) = @_;
     return unless $prefs->get('soloistEarlyEnd') // 1;
     my $o = $self->observed;
     return unless defined $uri && defined $posMs;
@@ -6901,11 +6938,12 @@ sub _postNearEnd {
     return if ref($ref) eq 'HASH' && ($ref->{uri} // '') eq $uri && $remaining >= ($ref->{remaining_ms} // 0);
     my $daemon = $self->daemon or return;
     my $port   = $daemon->_streamPort or return;
-    my ($ff, $lead) = $self->_earlyEndTopUp($uri, $posMs, $remaining);
+    my ($ff, $lead) = $fade ? (0, undef) : $self->_earlyEndTopUp($uri, $posMs, $remaining);
     # Recorded before the reply (an early request of LMS cannot come before the shim's early EOF, and
     # without a readable reply the mark stands as before); a not_end reply drops it again.
-    my $mark = $o->{nearEnd} = { uri => $uri, next => $head->{uri}, at => Time::HiRes::time(), remaining_ms => $remaining,
-                                 lead_ms => $lead, ff_ms => $ff };
+    my $mark = $o->{nearEnd} = { uri => $uri, next => $head->{uri}, at => Time::HiRes::time(),
+                                 remaining_ms => $remaining + ($fade ? $self->_connectLeadSinkMs : 0),
+                                 lead_ms => $lead, ff_ms => $ff, fade => $fade };
     my %line = (uri => $uri, remaining => $remaining, next => $head->{uri}, ff => $ff,
                 leadTxt => (defined $lead ? ", players $lead ms behind, top-up asked $ff ms" : ''));
     # Fable recheck 2 R2-01: an older reply wait (a mark of another title whose drop did not end it)
@@ -6914,19 +6952,22 @@ sub _postNearEnd {
     my $wait;
     # The shim takes more than its sink depth for a stall and refuses the mark; the wait for LMS keeps the reported time.
     my $left_ms = $self->_doubleSinkEnd($remaining) ? $self->_connectLeadSinkMs : $remaining;
-    my $armed = $self->_postBoundaryRead(NEAR_END_PATH . '?ms=' . $left_ms . ($ff > 0 ? '&ff=' . $ff : ''), sub {
+    my $path  = $fade ? BOUNDARY_PATH_DRAIN : NEAR_END_PATH . '?ms=' . $left_ms . ($ff > 0 ? '&ff=' . $ff : '');
+    my $armed = $self->_postBoundaryRead($path, sub {
         my ($reply) = @_;
         my $o2 = $self->observed;
         # only the wait that is still current answers (the drops end it through _nearEndWaitEnd)
         return unless $wait && ($o2->{nearEndWait} // 0) == $wait;
         delete $o2->{nearEndWait};
         return if $self->_shutDown;
+        # no stream was ended: the title change plants its boundary as usual
+        delete $o2->{nearEnd} if $fade && ($reply->{via} // '') ne 'live' && ($o2->{nearEnd} // 0) == $mark;
         if (($reply->{near_end} // '') eq 'off' && ($reply->{reason} // '') eq 'not_end') {
             delete $o2->{nearEnd} if ($o2->{nearEnd} // 0) == $mark;
             $o2->{nearEndRefused} = { uri => $uri, remaining_ms => $remaining };
         }
         $self->_nearEndLog(%line, sent => 1, reply => $reply);
-    }, 'near_end', \&_parseNearEndReply);
+    }, $fade ? () : ('near_end', \&_parseNearEndReply));
     if (ref($armed) eq 'CODE') {
         # Fable recheck 2 R2-01: the abort handle is kept; wherever the mark goes (shutdown, leaveBrowse,
         # _earlyEndClear, the daemon's title change, a seek) the wait ends with it, so no read watcher or
@@ -6934,6 +6975,7 @@ sub _postNearEnd {
         $wait = $o->{nearEndWait} = { uri => $uri, abort => $armed };
         return;
     }
+    delete $o->{nearEnd} if $fade;
     # 'unavailable': sent fire-and-forget without a reply to read (no Select); 'failed': not sent
     $self->_nearEndLog(%line, sent => ($armed eq 'failed' ? 0 : 1));
     return;

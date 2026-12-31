@@ -19388,6 +19388,66 @@ for my $row ([ 'episode', '79-68-track_changed-episode.jsonl', '6hDIr2Ngy8ijkGk3
     }
 }
 
+# --- EE-FD: a crossfaded title has no end gap. When the fade begins to be written (2.7 s left of the length shortened by the
+# fade) the old stream is ended with one /boundary, LMS's request for the successor is answered at once, and the daemon's change
+# 6.1 s later sends no second one: it would cut the stream LMS plays the successor from.
+{
+    my $i = 0;
+    my $bounds = sub { scalar grep { ${ $_->{bufref} } =~ m{^POST /boundary} } @IO::Socket::INET::REQUESTS };
+    # seconds left, own successor, status, daemon length, shim's via, old stream ended
+    for my $cell ([ 2.675, 1, 'playing', 157.780, 'live', 1 ], [ 3.4, 1, 'playing', 157.780, 'live', 1 ],
+                  [ 2.675, 1, 'playing', 157.780, 'departed', 0 ],
+                  [ 3.7, 1, 'playing', 157.780, 'live', 0 ], [ 60, 1, 'playing', 157.780, 'live', 0 ],
+                  [ 2.675, 0, 'playing', 157.780, 'live', 0 ], [ 2.675, 1, 'buffering', 157.780, 'live', 0 ],
+                  [ 2.675, 1, 'playing', 162.700, 'live', 0 ]) {
+        my ($left, $own, $status, $len, $via, $ended) = @$cell;
+        my $name = "EE-FD ($left s left of $len, own successor $own, $status, via=$via)";
+        my @fx = d50_frames('d50-hang-midtitle.frames');
+        my ($ctl, $daemon, $ws) = d50_session(sprintf('aa:bb:cc:dd:ee:%02x', 0x90 + $i++), $D50_HM, $fx[0][0] - 0.05);
+        d50_feed($ctl, \@fx, 0, 9);
+        my $o = $ctl->observed;
+        $o->{meta}{$D50_HM} = { duration => 162.779, daemon_duration => $len };
+        $o->{queueHead}  = $own ? { uri => $EE_NEXT } : undef;
+        $o->{queuedByUs} = { $EE_NEXT => 1 };
+        $o->{status}     = $status;
+        delete $o->{$_} for qw(nearEnd nearEndRefused);
+        @IO::Socket::INET::NEAR_END_WRITES = ();
+        my $now = $fx[9][0] + 20;
+        my $pos = int(($len - $left) * 1000);
+        $o->{anchor} = { position_ms => $pos - 20000, uri => $D50_HM, speed => 1, seen_at => $fx[9][0], seen_hr => $fx[9][0],
+                         timestamp_ms => int($fx[9][0] * 1000) };
+        my $posted = $own && $status eq 'playing' && $left < 3.5 && $len < 160 ? 1 : 0;
+        my $b0 = $bounds->();
+        @Slim::Networking::Select::READS = ();
+        # the daemon sends four of them within 10 ms
+        d50_at($now + $_ * 0.003, sub { no warnings 'redefine'; local *Plugins::SpotOn::Soloist::Control::time = sub { $now };
+            $ctl->onEvent({ type => 'position_sync', position => { position_ms => $pos + $_ * 3, timestamp_ms => int($now * 1000) + $_ * 3, speed => 1 } }); }) for 0 .. 3;
+        is($bounds->() - $b0, $posted, "$name: " . ($posted ? 'one /boundary' : 'no /boundary'));
+        is(scalar(@IO::Socket::INET::NEAR_END_WRITES), 0, "$name: no /near-end, there is no gap to wait for");
+        if ($posted) {
+            like(${ $IO::Socket::INET::REQUESTS[-1]{bufref} }, qr{^POST /boundary\?anchor=drain }, "$name: at the drain anchor, where the fade begins");
+            $IO::Socket::INET::READ_REPLY = "HTTP/1.0 200 OK\r\n\r\nvia=$via boundary=1 anchor=drain flush_age_ms=none\n";
+            my ($sock, $cb) = @{ $Slim::Networking::Select::READS[-1] };
+            d50_at($now + 0.05, sub { $cb->($sock); });
+            is(ref($o->{nearEnd}) eq 'HASH' ? 1 : 0, $ended, "$name: the mark " . ($ended ? 'stands' : 'goes, no stream was ended'));
+        }
+        if ($ended) {
+            my $plan = sub { my ($at) = @_; my ($p) = $ctl->_earlyEndPlan($EE_NEXT, 0, {}, undef, $at); return $p ? 1 : 0; };
+            is($plan->($now + 6.1), 1, "$name: LMS's request is answered up to the daemon's change");
+            is($plan->($now + $left + 6), 0, "$name: and not for ever");
+        }
+        # the daemon's own change to the successor
+        my $b1 = $bounds->();
+        d50_at($now + 6.1, sub { $ctl->onEvent({ type => 'track_changed', item => { uri => $EE_NEXT } }); });
+        is($bounds->() - $b1, 1 - $ended, "$name: the change " . ($ended ? 'plants no second boundary' : 'plants its boundary as before'))
+            if $own;
+        $IO::Socket::INET::READ_REPLY = undef;
+        @Slim::Networking::Select::READS = ();
+        $ctl->_nearEndWaitEnd;
+        ee_done($ctl);
+    }
+}
+
 # --- EE-NW (Fable recheck 2 R2-01): the wait for the shim's reply to POST /near-end ends wherever the mark goes
 # (shutdown, leaveBrowse, the daemon's title change, _earlyEndClear, a seek). No read watcher or cap timer of it
 # outlives that, and a late `near_end=off reason=not_end` reply writes no refused record (the 84-17 V-k shape).
