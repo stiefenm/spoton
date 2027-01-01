@@ -1076,16 +1076,16 @@ sub _clamp {
 # search (decision-SEARCH pathfinder-search)
 # ============================================================
 
-my %TYPE_KEY     = (track => 'tracks', album => 'albums', artist => 'artists', playlist => 'playlists', show => 'shows', episode => 'episodes');
-my %DESKTOP_SECT = (track => 'tracksV2', album => 'albumsV2', artist => 'artists', playlist => 'playlists', show => 'podcasts', episode => 'episodes');
-my %TYPE_OP      = (track => 'searchTracks', album => 'searchAlbums', artist => 'searchArtists', playlist => 'searchPlaylists', show => 'searchPodcasts');
+my %TYPE_KEY     = (track => 'tracks', album => 'albums', artist => 'artists', playlist => 'playlists', show => 'shows', episode => 'episodes', audiobook => 'audiobooks');
+my %DESKTOP_SECT = (track => 'tracksV2', album => 'albumsV2', artist => 'artists', playlist => 'playlists', show => 'podcasts', episode => 'episodes', audiobook => 'audiobooks');
+my %TYPE_OP      = (track => 'searchTracks', album => 'searchAlbums', artist => 'searchArtists', playlist => 'searchPlaylists', show => 'searchPodcasts', audiobook => 'searchAudiobooks');
 
 # search($class, $accountId, $params, $cb)
-# $params: q, type (one of track album artist playlist show episode, or a
-# comma-separated list), limit (<= 50; 10 is the measured value), offset.
+# $params: q, type (one of track album artist playlist show episode audiobook,
+# or a comma-separated list), limit (<= 50; 10 is the measured value), offset.
 #   - one type with a per-type op -> that op (searchTracks, searchAlbums,
-#     searchArtists, searchPlaylists, searchPodcasts)
-#   - several types, or episode -> ONE searchDesktop request whose sections fill
+#     searchArtists, searchPlaylists, searchPodcasts, searchAudiobooks)
+#   - several types or episode -> ONE searchDesktop request whose sections fill
 #     every requested type (episode deeper offsets are INFERRED)
 # $cb->({ <types>s => { items, total, offset, limit }, ... }) in the Web-API
 # shape, or $cb->(undef, \%err). q = artist:"<name>" (DontStopTheMusic) searches
@@ -1245,6 +1245,7 @@ sub episodeOrChapter {
 
 # showMetadata($class, $accountId, $showId, $cb)
 # $cb->({ id, uri, name, publisher, images, description, kind => 'podcast'|'audiobook' }) or $cb->(undef, \%err).
+# An audiobook also carries authors => [{name,uri}].
 sub showMetadata {
     my ($class, $accountId, $showId, $cb) = @_;
 
@@ -1279,6 +1280,7 @@ sub showMetadata {
         }
         $show->{description} = _str($u->{description});
         $show->{kind}        = $kind;
+        $show->{authors}     = _authorsOf($u->{authorsV2}) if $kind eq 'audiobook';   # 99-02, D-05
         $cb->($show);
     });
     return;
@@ -1472,6 +1474,47 @@ sub _mapShow {
     };
 }
 
+# _authorsOf($authorsV2): [{name,uri}] of the authors that have a name, in order; [] for any other shape
+sub _authorsOf {
+    my ($list) = @_;
+    my @authors;
+    for my $a (ref($list) eq 'ARRAY' ? @$list : ()) {
+        next unless ref($a) eq 'HASH' && length _str($a->{name});
+        push @authors, { name => _str($a->{name}), uri => _str($a->{uri}) };
+    }
+    return \@authors;
+}
+
+# audiobook (the audiobooks section, 99-01): a spotify:show uri, name, authorsV2[{name,uri}] (a flat list, not
+# the artists.items[].profile shape of _mapArtists) and coverArt.sources. No publisher, no playability there.
+sub _mapAudiobook {
+    my ($item) = @_;
+    my $d = _unwrap($item) or return undef;
+    my $uri = _str($d->{uri});
+    my $id  = _idOf($uri, 'show') or return undef;
+    return {
+        id      => $id,
+        uri     => $uri,
+        name    => _str($d->{name}),
+        authors => _authorsOf($d->{authorsV2}),
+        images  => _coverImages($d->{coverArt}),
+        kind    => 'audiobook',
+    };
+}
+
+# _playable($playability): 1 / 0 from playability.playable (a JSON boolean or its word), undef for anything
+# else, so that nothing is locked unless Spotify said false (99-03, D-09). restrictions.paywallContent is not
+# read: it is true on playable chapters.
+sub _playable {
+    my ($p) = @_;
+    my $v = ref($p) eq 'HASH' ? $p->{playable} : undef;
+    return undef unless defined $v;
+    return $v ? 1 : 0 if ref($v);
+    return 0 if $v eq 'false' || $v eq '0';
+    return 1 if $v eq 'true'  || $v eq '1';
+    return undef;
+}
+
 # episode / chapter: name, uri, duration, releaseDate.isoString, coverArt and the show it belongs to:
 # podcastV2.data for an Episode, audiobookV2.data for a Chapter (79-71, spike 013). The images are the item's
 # own coverArt, else the show's (the chapter's own cover is empty on some books).
@@ -1483,9 +1526,11 @@ sub _mapEpisode {
     my $dur = (ref($d->{duration}) eq 'HASH' && defined $d->{duration}{totalMilliseconds}
                && $d->{duration}{totalMilliseconds} =~ /\A\d+\z/) ? $d->{duration}{totalMilliseconds} + 0 : 0;
     my ($date) = (ref($d->{releaseDate}) eq 'HASH' ? _str($d->{releaseDate}{isoString}) : '') =~ /\A(\d{4}-\d{2}-\d{2})/;
-    my $show = (ref($d->{podcastV2}) eq 'HASH')   ? _mapShow($d->{podcastV2})
+    my $isPodcast = ref($d->{podcastV2}) eq 'HASH';
+    my $show = $isPodcast                          ? _mapShow($d->{podcastV2})
              : (ref($d->{audiobookV2}) eq 'HASH') ? _mapShow($d->{audiobookV2})
              :                                      undef;
+    $show->{kind} = $isPodcast ? 'podcast' : 'audiobook' if $show;   # 99-03: 'Zum Buch' and the lock message
     my $images = _coverImages($d->{coverArt});
     $images = $show->{images} if !@$images && $show && ref($show->{images}) eq 'ARRAY';
     my $explicit = (ref($d->{contentRating}) eq 'HASH' && uc(_str($d->{contentRating}{label})) eq 'EXPLICIT') ? 1 : 0;
@@ -1498,6 +1543,7 @@ sub _mapEpisode {
         explicit     => $explicit,
         release_date => ($date // ''),
         images       => $images,
+        playable     => _playable($d->{playability}),
         ($show ? (show => $show) : ()),
     };
 }
@@ -1505,7 +1551,8 @@ sub _mapEpisode {
 sub _mapSearchItem {
     my ($type, $item) = @_;
     my %map = (track => \&_mapTrack, album => \&_mapAlbum, artist => \&_mapArtist,
-               playlist => \&_mapPlaylist, show => \&_mapShow, episode => \&_mapEpisode);
+               playlist => \&_mapPlaylist, show => \&_mapShow, episode => \&_mapEpisode,
+               audiobook => \&_mapAudiobook);
     my $fn = $map{$type} or return undef;
     return $fn->($item);
 }

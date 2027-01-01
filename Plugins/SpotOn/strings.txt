@@ -1766,6 +1766,32 @@ PLUGIN_SPOTON_MY_PODCASTS
 	PL	Moje podcasty
 	SV	Mina poddar
 
+PLUGIN_SPOTON_AUDIOBOOKS
+	CS	Audioknihy
+	DA	Lydbøger
+	DE	Hörbücher
+	EN	Audiobooks
+	ES	Audiolibros
+	FR	Livres audio
+	IT	Audiolibri
+	NL	Luisterboeken
+	NO	Lydbøker
+	PL	Audiobooki
+	SV	Ljudböcker
+
+PLUGIN_SPOTON_NO_SAVED_AUDIOBOOKS
+	CS	Žádné uložené audioknihy
+	DA	Ingen gemte lydbøger
+	DE	Keine gespeicherten Hörbücher
+	EN	No saved audiobooks
+	ES	No hay audiolibros guardados
+	FR	Aucun livre audio enregistré
+	IT	Nessun audiolibro salvato
+	NL	Geen opgeslagen luisterboeken
+	NO	Ingen lagrede lydbøker
+	PL	Brak zapisanych audiobooków
+	SV	Inga sparade ljudböcker
+
 PLUGIN_SPOTON_PODCAST_SEARCH
 	CS	Hledat podcasty
 	DA	Podcast-søgning
@@ -4079,6 +4105,58 @@ PLUGIN_SPOTON_SHOW_VIEW
 	NO	SpotOn: Vis show
 	PL	SpotOn: Pokaż program
 	SV	SpotOn: Visa show
+
+PLUGIN_SPOTON_BOOK_VIEW
+	CS	SpotOn: Přejít na audioknihu
+	DA	SpotOn: Gå til lydbogen
+	DE	SpotOn: Zum Buch
+	EN	SpotOn: Go to Audiobook
+	ES	SpotOn: Ir al audiolibro
+	FR	SpotOn: Voir le livre audio
+	IT	SpotOn: Vai all'audiolibro
+	NL	SpotOn: Toon luisterboek
+	NO	SpotOn: Gå til lydboken
+	PL	SpotOn: Przejdź do audiobooka
+	SV	SpotOn: Gå till ljudboken
+
+PLUGIN_SPOTON_UNAVAILABLE_MARK
+	CS	(nedostupné)
+	DA	(ikke tilgængelig)
+	DE	(nicht verfügbar)
+	EN	(not available)
+	ES	(no disponible)
+	FR	(non disponible)
+	IT	(non disponibile)
+	NL	(niet beschikbaar)
+	NO	(ikke tilgjengelig)
+	PL	(niedostępne)
+	SV	(inte tillgänglig)
+
+PLUGIN_SPOTON_BOOK_UNAVAILABLE
+	CS	Audiokniha není pro tento účet dostupná
+	DA	Lydbogen er ikke tilgængelig for denne konto
+	DE	Hörbuch nicht verfügbar für dieses Konto
+	EN	Audiobook not available for this account
+	ES	Audiolibro no disponible para esta cuenta
+	FR	Livre audio non disponible pour ce compte
+	IT	Audiolibro non disponibile per questo account
+	NL	Luisterboek niet beschikbaar voor dit account
+	NO	Lydboken er ikke tilgjengelig for denne kontoen
+	PL	Audiobook niedostępny dla tego konta
+	SV	Ljudboken är inte tillgänglig för det här kontot
+
+PLUGIN_SPOTON_EPISODE_UNAVAILABLE
+	CS	Epizoda není pro tento účet dostupná
+	DA	Afsnittet er ikke tilgængeligt for denne konto
+	DE	Folge nicht verfügbar für dieses Konto
+	EN	Episode not available for this account
+	ES	Episodio no disponible para esta cuenta
+	FR	Épisode non disponible pour ce compte
+	IT	Episodio non disponibile per questo account
+	NL	Aflevering niet beschikbaar voor dit account
+	NO	Episoden er ikke tilgjengelig for denne kontoen
+	PL	Odcinek niedostępny dla tego konta
+	SV	Avsnittet är inte tillgängligt för det här kontot
 
 PLUGIN_SPOTON_DURATION_HM
 	CS	%s hod %s min

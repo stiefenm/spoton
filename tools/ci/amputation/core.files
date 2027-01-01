@@ -20,6 +20,7 @@ Plugins/SpotOn/MenuCopy.pm
 Plugins/SpotOn/PlayerMessage.pm
 Plugins/SpotOn/Plugin.pm
 Plugins/SpotOn/ProtocolHandler.pm
+Plugins/SpotOn/ProtocolHandler/External.pm
 Plugins/SpotOn/Settings.pm
 Plugins/SpotOn/Settings/Player.pm
 Plugins/SpotOn/Status.pm

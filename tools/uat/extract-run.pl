@@ -919,6 +919,12 @@ my @SRV_CATS = (
     #         so a failing noteSongStart or observe is visible in every rig extract.
     { name => 'server.log: 98-14 Soloist delivered-format read window per title and its hook failure (HARD-04; Backend/Soloist.pm)',
       pat  => qr/SpotOn Soloist delivered format window: mac=|DeliveredFormat noteSongStart failed: /, count => 1 },
+    # 99.1-03 (FEAT-03, GH #239): a podcast episode hosted outside Spotify, handed to LMS. Twelve lines: the lookup verdict
+    # (external, not external, failed), the hand-off (host, type, bitrate), a scan failure, the lookup deadline (99.1-04),
+    # the handler switch, the stream open, the proxy-setting line and the three publisher redirect lines of 99.1-06 (resolved
+    # over HTTP/1.1, not resolved, resolution died). The title carries none of the literals the pattern matches.
+    { name => 'server.log: 99.1 hand-off of podcasts hosted outside Spotify (lookup, scan, handler switch, stream open, proxy; plugin.spoton)',
+      pat  => qr/SpClient: external episode lookup|scanUrl: external episode \S+ (?:handed to LMS \(|not playable from the publisher \()|scanUrl: external episode \S+: no lookup answer after |getNextTrack: external episode \S+ plays through the LMS stream handler|External: LMS opens the publisher stream itself \(|External: proxy setting in force, LMS streams the publisher file|scanUrl: external episode \S+: publisher redirect (?:resolved over HTTP\/1\.1 \(hosts |not resolved \()|scanUrl: external episode \S+: redirect resolution died: /, count => 1 },
     # 90.1-07 (#225 re-measurement): the dispatch line of every LMS next-title request on a Soloist player (Backend::Soloist,
     # `origin=lms` or `origin=connect`; the older ProtocolHandler 896 echo has the same tail). The historical `(718...)`
     # category above matches only the [DIAG] line, which exists only with diagnosticMode on, so on the rig it read empty
@@ -1069,6 +1075,19 @@ my @DMN_CATS = (
     # (rule 4). The title carries none of the literals the pattern matches (an empty block prints the title too).
     { name => 'Daemon-Log: phase-89 Browse title request (helper request line, Player load stages, load verdict, answer line; spoton::unified, spoton::browse, librespot_playback)',
       pat  => qr/\[spoton\/unified\] GET \/(?:track|episode)\/|Unable to load key, continuing without decryption|Unable to read audio file|\[spoton\/browse\] track \S+ unavailable|\[spoton\/unified\] Browse track completed|\[spoton\/unified\] track unavailable|\[spoton\/unified\] \/track\/\S+ (?:superseded|first audio after \d+ ms - 200|serve task dropped before any audio)/, count => 1 },
+    # 99.1-01 (FEAT-03, GH #239, D-02): what Spotify delivers for an episode and how the load ends. Sources: fork metadata/src/audio/file.rs
+    #     (trace, librespot_metadata: a dropped audio file, `with unknown format N` or `with unspecified format`), playback/src/player.rs
+    #     (librespot_playback: no alternative, not available in a supported format, refused audio key, `<Title> from <Show> (N ms) loaded`),
+    #     playback/src/decoder/symphonia_decoder.rs (rate/channel limit) and passthrough_decoder.rs (non-Vorbis format), both inside an
+    #     `Unable to read audio file` line, and the throwaway `[diag-99.1]` lines of plan 99.1-01 (metadata/src/audio/item.rs; never shipped).
+    # Reading rule: an `Ignoring file` line with `unknown format 10..13` before an episode's `[diag-99.1]` line is case A_prime, whatever
+    #     the map holds; an AAC/MP4 key in the map without such a line is case A; neither is case B. A `[diag-99.1] format=` or `codec=`
+    #     line belongs to the throwaway AAC build. An empty block reads `[MUSTER NICHT GEFUNDEN IM FENSTER]` (a missing `[diag-99.1]` line is
+    #     a probe defect, never a fact about the file). The request line, `Unable to read audio file` and `Loading <` stay in the two 89
+    #     entries. The title carries none of the literals the pattern matches (an empty block prints the title too).
+    #     Tracks print here too: the dropped-file and load lines carry no URI, so the block cannot be narrowed to episodes (99.1-04).
+    { name => 'Daemon-Log: 99.1 episode audio files and load outcome, tracks included (throwaway diagnostic line, dropped file formats, missing or unplayable format, key refusal, decoder limits, load success; librespot_metadata, librespot_playback)',
+      pat  => qr/\[diag-99\.1\] |Ignoring file <|no alternatives found|is not available in any supported format|Unable to load key, cannot play track|Unsupported sample rate: |Unsupported number of channels: |Passthrough decoder is not implemented for format|ms\) loaded/, count => 1 },
     # debug 89-connect-refused-no-skip (2026-11-19): the life of a Connect handover whose first title cannot be played.
     # Fork lines, message text only: the context of the handover (`couldn't load context info because: ..` from
     # set_active_context, `found initial track <..>`, the resolver request `Requesting ..context-resolve/v1/<uri>` - one

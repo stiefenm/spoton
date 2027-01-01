@@ -26,6 +26,17 @@ my $CRLF  = "\x0d\x0a";
 
 # D-05: debounce — one in-flight re-fetch per URL
 our %_pendingRefetch;
+our %_episodeBackfillAt;   # 99-03: episode id -> time of the last backfill getEpisode
+use constant EPISODE_BACKFILL_DEBOUNCE_S => 60;
+use constant EPISODE_BACKFILL_RETRIES    => 2;   # 99-04: tries after a failed one, one per debounce
+use constant SHOW_HEAL_HOLD_S            => 300; # 99-04: how long a record the info menu completed keeps its old rows
+our %_unplayableCheckAccountAt;   # 99-03: last lock refresh check per account
+use constant UNPLAYABLE_RECHECK_S => 60;
+use constant REFRESH_PAGE_CAP     => 10;   # 99-04: pages of one show the lock refresh reads at most
+use constant EXTERNAL_LOOKUP_DEADLINE_S => 8;    # 99.1-04: then scanUrl answers with the daemon path
+use constant EXTERNAL_SCAN_MARGIN_S     => 10;   # 99.1-04: on top of LMS's remotestreamtimeout
+use constant EXTERNAL_RESOLVE_DEADLINE_S => 8;   # 99.1-06: the whole publisher redirect chain
+use constant EXTERNAL_RESOLVE_MAX_HOPS   => 7;   # 99.1-06: LMS's own maxRedirects default
 
 # Guard against recursive setCurrentTitle -> getCurrentTitle -> getMetadataFor
 our $_applyingCurrentTitle = 0;
@@ -201,6 +212,365 @@ sub getFormatForURL {
     return 'pcm' if $url && $url =~ m{:\d+/stream\b};
     return 'soc' if $url && $url =~ m{:\d+/(?:track|episode)/};  # Phase 28: Browse daemon HTTP URLs
     return 'soc';
+}
+
+# scanUrl($class, $url, $args) -- 99.1-03 (D-30, D-31, D-35, GH #239): a podcast episode hosted
+# outside Spotify is handed to LMS as the publisher's stream URL, its redirect chain resolved first
+# (99.1-06): LMS's remote scanner reads it, the song streams the scanned final URL, and getNextTrack
+# switches the song to ProtocolHandler::External.
+# The playlist entry stays spoton://episode:<id> with Spotify's title and duration. Every other title
+# (tracks, connect- urls, Soloist, Spotify-hosted or locked episodes, a failed lookup, any LMS before 8.2)
+# answers with the unchanged current track, so getNextTrack runs as before. $args->{cb} is called exactly once, also
+# when something dies in the lookup answer or in the scanner callback (both run from the event loop).
+# Needs LMS 8.2: 8.0 and 8.1 set streamUrl back to the track url after this callback (Player/Song.pm), which
+# is the playlist url by then, so there the episode stays on the daemon path (99.1-04 A1-WR-1).
+sub scanUrl {
+    my ($class, $url, $args) = @_;
+    my $song = $args->{song};
+    # LMS's playlist scanner can call this without a song
+    return $args->{cb}->(Slim::Schema->objectForUrl({ url => $url, create => 1 })) unless $song;
+
+    my $done = 0;
+    my @deadlines;
+    my $answer = sub {
+        return if $done++;
+        Slim::Utils::Timers::killTimers($song, $_) for splice @deadlines;
+        $args->{cb}->(@_);
+    };
+    my $pass = sub { $answer->($song->currentTrack) };
+    # LMS waits for this callback without a limit of its own (99.1-04 A1-WR-3)
+    my $deadline = sub {
+        my ($seconds, $expired) = @_;
+        my $timer = sub {
+            return if $done;
+            eval { $expired->(); 1 } or $log->error('scanUrl: deadline answer died: ' . _logSafe($@));
+        };
+        push @deadlines, $timer;
+        Slim::Utils::Timers::setTimer($song, Time::HiRes::time() + $seconds, $timer);
+    };
+
+    my ($id, $accountId);
+    eval {
+        if (($url // '') =~ m{\Aspoton://episode:([A-Za-z0-9]{1,40})\z}
+            && Slim::Utils::Versions->compareVersions($::VERSION, '8.2.0') >= 0)
+        {
+            my $episodeId = $1;
+            # fails closed (99.1-04 A1-IN-4): a backend that cannot be named keeps the daemon path
+            require Plugins::SpotOn::Unified::DaemonManager;
+            if ((Plugins::SpotOn::Unified::DaemonManager->backendName // 'soloist') ne 'soloist') {
+                require Plugins::SpotOn::Plugin;
+                $accountId = Plugins::SpotOn::Plugin::_getAccountId($song->master);
+                # a locked title passes through: getNextTrack refuses it as before, without a request
+                $id = $episodeId if $accountId && !$cache->get("spoton_unplayable_${accountId}_$episodeId");
+            }
+        }
+        1;
+    } or undef $id;
+    return $pass->() unless $id;
+
+    # $code is what LMS gets, $why what the log says
+    my $fail = sub {
+        my ($why, $code) = @_;
+        if ($done) {
+            $log->error("scanUrl: external episode $id: error after the answer: " . _logSafe($why));
+            return;
+        }
+        $log->warn("scanUrl: external episode $id not playable from the publisher (" . _logSafe($why) . ") ("
+            . _songMac($song) . ")");
+        $answer->(undef, $code || 'PROBLEM_OPENING_REMOTE_URL');
+    };
+
+    my $handled;
+    eval {
+        require Plugins::SpotOn::API::SpClient;
+        Plugins::SpotOn::API::SpClient->getEpisodeExternalUrl($accountId, $id, sub {
+            my ($publisher) = @_;
+            return if $done;   # the deadline answered with the daemon path
+            $handled = 1;
+            eval {
+                if ($publisher) {
+                    Slim::Utils::Timers::killTimers($song, $_) for splice @deadlines;
+                    # armed when the scan really starts: the resolve has its own deadline (99.1-06 A1-WR-2)
+                    _scanExternalEpisode($url, $id, $publisher, $args, \$done, $answer, $fail, sub {
+                        $deadline->(($serverPrefs->get('remotestreamtimeout') || 15) + EXTERNAL_SCAN_MARGIN_S,
+                            sub { $fail->('the scan did not answer', 'PROBLEM_CONNECTING') });
+                    });
+                }
+                else {
+                    $pass->();
+                }
+                1;
+            } or $fail->($@);
+        }, _songMac($song));
+        1;
+    } or do {
+        $log->warn("scanUrl: external episode $id: lookup died: " . _logSafe($@));
+        $pass->() unless $handled;   # today's path
+    };
+    $deadline->(EXTERNAL_LOOKUP_DEADLINE_S, sub {
+        $log->warn("scanUrl: external episode $id: no lookup answer after " . EXTERNAL_LOOKUP_DEADLINE_S
+            . " s, the daemon path opens it (" . _songMac($song) . ")");
+        $pass->();
+    }) unless $handled || $done;
+    return;
+}
+
+# _sendResolveRequest($state, $finish, $url) -- 99.1-06: one ranged HTTP/1.1 GET of the publisher's
+# redirect chain, the socket closed at the headers. LMS follows 301, 302, 303 and 307 itself and ignores
+# what onRedirect returns, so the hop bound is the maxRedirect it gets: the hops left. A 308 it does not
+# follow; that one is followed here with the next request.
+sub _sendResolveRequest {
+    my ($state, $finish, $url) = @_;
+
+    my $request = HTTP::Request->new(GET => $url);
+    $request->protocol('HTTP/1.1');   # without it LMS sends HTTP/1.0 (Async/HTTP.pm)
+    $request->header(Range => 'bytes=0-1');
+
+    # every answer of LMS: close the socket at the headers, nothing after the first end of the chain
+    my $answered = sub {
+        my ($code) = @_;
+        return sub {
+            my ($http, @rest) = @_;
+            eval {
+                $http->disconnect;
+                delete $state->{http};
+                $code->($http, @rest) unless $state->{done};
+                1;
+            } or $finish->(undef, 'error ' . _logSafe($@));
+        };
+    };
+
+    my $http = Slim::Networking::Async::HTTP->new;
+    $state->{http} = $http;
+    $http->send_request({
+        request     => $request,
+        maxRedirect => EXTERNAL_RESOLVE_MAX_HOPS - $state->{hops},
+        Timeout     => EXTERNAL_RESOLVE_DEADLINE_S,
+        onRedirect  => sub {
+            my ($next) = @_;
+            $state->{hops}++;
+            if ($state->{done}) {   # the deadline fired: LMS would follow on, but refuses a non-http URL
+                $next->uri(URI->new('about:blank'));
+                return;
+            }
+            eval {
+                if ($state->{hops} > EXTERNAL_RESOLVE_MAX_HOPS) {
+                    # the bound here too: LMS 8.2.0 reads a maxRedirect of 0 as 7. It ignores what this
+                    # returns, but refuses to request a URL that is not http(s)
+                    $next->uri(URI->new('about:blank'));
+                    $finish->(undef, 'redirect limit');
+                }
+                else {
+                    $finish->(undef, 'not http') unless ($next->uri->scheme // '') =~ /\Ahttps?\z/i;
+                }
+                1;
+            } or $finish->(undef, 'error ' . _logSafe($@));
+        },
+        onHeaders   => $answered->(sub {
+            my ($http) = @_;
+            my $code = $http->response->code // '';
+            my $location = $code eq '308' ? $http->response->header('Location') : undef;
+            if ($location) {
+                return $finish->(undef, 'redirect limit') if $state->{hops} >= EXTERNAL_RESOLVE_MAX_HOPS;
+                $state->{hops}++;
+                my $next = URI->new_abs($location, $http->request->uri);
+                return $finish->(undef, 'not http') unless ($next->scheme // '') =~ /\Ahttps?\z/i;
+                return _sendResolveRequest($state, $finish, $next->as_string);
+            }
+            return $finish->(undef, "status $code") unless $code =~ /\A2\d\d\z/;
+            $finish->($http->request->uri->as_string);
+        }),
+        onError     => $answered->(sub {
+            my ($http, $error) = @_;
+            $finish->(undef, _resolveErrorReason($http, $error));
+        }),
+    });
+    return;
+}
+
+# _resolveErrorReason($http, $error) -- by the error text, never by the response code: LMS keeps the last
+# 3xx response across followed hops, so a transport error after a hop still carries it
+sub _resolveErrorReason {
+    my ($http, $error) = @_;
+    $error //= '';
+    return 'redirect limit' if $error eq 'Redirection limit exceeded' || $error eq 'Redirection without location';
+    return 'not http' if index($error, 'Cannot request non-HTTP URL') == 0;
+    my $response = $http->response;
+    return 'status ' . $response->code if $response && $error eq $response->status_line;
+    return 'error ' . _logSafe($error);
+}
+
+# _resolvePublisherUrl($id, $publisher, $song, $cb) -- 99.1-06 (GAP_991_05): LMS scans and streams with
+# HTTP/1.0, which a publisher's redirect host can refuse with 426 (GH #239). So the redirect chain is
+# followed here with HTTP/1.1, within EXTERNAL_RESOLVE_MAX_HOPS hops and EXTERNAL_RESOLVE_DEADLINE_S.
+# $cb->($final) is called exactly once: the URL that answered 2xx, or undef with one WARN line logged.
+# Never dies.
+sub _resolvePublisherUrl {
+    my ($id, $publisher, $song, $cb) = @_;
+    # the timer is keyed on this hash, never on the song: scanUrl counts the song's timers
+    my $state = { done => 0, hops => 0 };
+
+    my $finish = sub {
+        my ($final, $reason) = @_;
+        return if $state->{done}++;
+        my $timer = delete $state->{timer};
+        # nothing here may keep the callback from running: LMS waits for it
+        if ($timer) {
+            eval { Slim::Utils::Timers::killTimers($state, $timer); 1 }
+                or $log->error("scanUrl: external episode $id: redirect timer: " . _logSafe($@));
+        }
+        eval {
+            my $first = Plugins::SpotOn::API::SpClient::_urlHost($publisher);
+            if (defined $final) {
+                main::INFOLOG && $log->is_info && $log->info("scanUrl: external episode $id: "
+                    . "publisher redirect resolved over HTTP/1.1 (hosts $first -> "
+                    . Plugins::SpotOn::API::SpClient::_urlHost($final) . ", scheme "
+                    . ($final =~ /\Ahttps:/i ? 'https' : 'http') . ", hops $state->{hops}) (" . _songMac($song) . ")");
+            }
+            else {
+                $log->warn("scanUrl: external episode $id: "
+                    . "publisher redirect not resolved ($reason), LMS gets the publisher URL (host $first) ("
+                    . _songMac($song) . ")");
+            }
+            1;
+        };
+        eval { $cb->($final); 1 }
+            or $log->error("scanUrl: external episode $id: redirect answer died: " . _logSafe($@));
+    };
+
+    eval {
+        require HTTP::Request;
+        require URI;
+        require Slim::Networking::Async::HTTP;
+        require Plugins::SpotOn::API::SpClient;
+
+        $state->{timer} = sub {
+            my $http = delete $state->{http};
+            eval { $http->disconnect if $http; 1 }
+                or $log->error("scanUrl: external episode $id: redirect socket: " . _logSafe($@));
+            $finish->(undef, 'timeout');
+        };
+        Slim::Utils::Timers::setTimer($state, Time::HiRes::time() + EXTERNAL_RESOLVE_DEADLINE_S, $state->{timer});
+
+        _sendResolveRequest($state, $finish, $publisher);
+        1;
+    } or $finish->(undef, 'error ' . _logSafe($@));
+    return;
+}
+
+# _scanExternalEpisode($url, $id, $publisher, $args, $done, $answer, $fail) -- the publisher's redirect
+# chain is resolved first, then LMS scans the URL it ends at (the publisher URL itself when the resolution
+# fails); $url is the playlist entry. A scan that does not end in audio (an HTTP error, an HTML page) fails.
+# $armed->() starts scanUrl's scan deadline, once the scan is under way.
+sub _scanExternalEpisode {
+    my ($url, $id, $publisher, $args, $done, $answer, $fail, $armed) = @_;
+    my $song = $args->{song};
+
+    require Slim::Utils::Scanner::Remote;
+    my $started = 0;
+    my $scan = sub {
+        my ($target) = @_;
+        return if $started++ || $$done;
+        eval {
+            Slim::Utils::Scanner::Remote->scanURL($target, { %$args, cb => sub {
+                my ($scanned, $error) = @_;
+                return if $$done;   # answered already: the late track is not taken over
+                eval {
+                    if ($scanned && Slim::Music::Info::isSong($scanned)) {
+                        _takeScannedEpisode($url, $id, $target, $song, $scanned);
+                        $answer->($scanned);
+                    }
+                    else {
+                        my $why = $error || 'PROBLEM_OPENING_REMOTE_URL';
+                        $fail->($why, $why);
+                    }
+                    1;
+                } or $fail->($@);
+            } });
+            $armed->() unless $$done;
+            1;
+        } or $fail->($@);
+    };
+
+    eval {
+        _resolvePublisherUrl($id, $publisher, $song, sub { $scan->($_[0] // $publisher) });
+        1;
+    } or do {
+        $log->warn("scanUrl: external episode $id: redirect resolution died: " . _logSafe($@));
+        $scan->($publisher);   # today's path
+    };
+    return;
+}
+
+# _takeScannedEpisode($url, $id, $publisher, $song, $scanned) -- the scanned track becomes the playlist
+# entry: it streams the final URL and carries Spotify's title and duration, never the publisher file's.
+sub _takeScannedEpisode {
+    my ($url, $id, $publisher, $song, $scanned) = @_;
+
+    # as the LMS Podcast plugin: the scanner can turn %21 into !, which breaks some publisher URLs
+    require URI;
+    if (URI->new($scanned->url)->path =~ /!/ && URI->new($publisher)->path !~ /!/) {
+        (my $repaired = $scanned->url) =~ s/!/%21/g;
+        $scanned->url($repaired);
+    }
+    # an overlapping scan of the same episode gets the same LMS track, renamed to the playlist url by then
+    my $final = $scanned->url;
+    $final = $publisher unless $final =~ m{\Ahttps?://}i;
+
+    my $original = $song->track;
+    my $meta     = $cache->get('spoton_meta_' . md5_hex($url));
+
+    my $duration = $meta ? $meta->{duration} : undef;
+    $duration = ($original && $original->can('secs')) ? $original->secs : undef
+        unless $duration && $duration > 0;
+    if ($duration && $duration > 0) {
+        $scanned->secs($duration);
+        $song->duration($duration);
+    }
+
+    my $title = ($original && $original->can('title')) ? $original->title : undef;
+    if (!(defined $title && length $title) && _metaCurrent($meta) && $meta->{title}) {
+        $title = $meta->{artist} ? "$meta->{title} - $meta->{artist}" : $meta->{title};
+    }
+    # LMS's scanner names an untagged file after its url: never show the publisher url as the title
+    $title = _placeholderMeta($url)->{title}
+        if !(defined $title && length $title) && ($scanned->title // '') =~ m{\A(?:\z|https?://)}i;
+    $scanned->title($title) if defined $title && length $title;
+
+    $scanned->redir(undef) if $scanned->can('redir');
+    $scanned->cover(0);      # artwork comes from getMetadataFor, never from the publisher file
+    $scanned->url($url);     # from here every url based lookup finds this track under the playlist entry
+    Slim::Schema->clearContentTypeCache($url) if Slim::Schema->can('clearContentTypeCache');
+    $song->master->currentPlaylistUpdateTime(Time::HiRes::time())
+        if $song->master && $song->master->can('currentPlaylistUpdateTime');
+
+    # last: a die above leaves the song unmarked, without a publisher stream url
+    $song->streamUrl($final);
+    $song->pluginData(externalStream => 1);
+
+    main::INFOLOG && $log->is_info && $log->info("scanUrl: external episode $id handed to LMS (host "
+        . Plugins::SpotOn::API::SpClient::_urlHost($final) . ", type " . ($scanned->content_type // 'unknown')
+        . ", bitrate " . (($scanned->can('prettyBitRate') && $scanned->prettyBitRate) || 'unknown') . ") ("
+        . _songMac($song) . ")");
+    return;
+}
+
+# _songMac($song) -> the player id for a log line, never dies
+sub _songMac {
+    my ($song) = @_;
+    my $mac = eval { $song->master->id };
+    return defined $mac ? $mac : 'none';
+}
+
+# _logSafe($text) -> one line without any URL or query string (a publisher URL reaches the log as its host only)
+sub _logSafe {
+    my ($text) = @_;
+    my ($line) = split /\n/, ($text // '');
+    $line //= '';
+    $line =~ s/[\x00-\x1f\x7f]//g;   # removed first: a CR inside a URL would cut it and leave its path
+    $line =~ s{\S*://\S*}{<url>}g;
+    $line =~ s{\?\S+}{?...}g;
+    return $line;
 }
 
 # contentTypeFor($class, $client)
@@ -765,6 +1135,59 @@ sub _openDeadConnectUrl {
     return;
 }
 
+# _recheckUnplayable($accountId, $episodeId) -- 99-03: asks Spotify whether a locked title is playable by now
+# (a purchase, new audiobook hours) and removes the lock record if it is. LMS skips through a queue of locked
+# chapters title by title, so it asks at most once per account within UNPLAYABLE_RECHECK_S.
+# The answer comes after the refused start; an error or a playable false keeps the record. A playable true
+# also reads the other chapters or episodes of the show (99-04, A2-WR-1): a purchase frees a whole book.
+sub _recheckUnplayable {
+    my ($accountId, $episodeId) = @_;
+    my $now = time();
+    return if $now - ($_unplayableCheckAccountAt{$accountId} // 0) < UNPLAYABLE_RECHECK_S;
+    $_unplayableCheckAccountAt{$accountId} = $now;
+
+    require Plugins::SpotOn::API::SpClient;
+    Plugins::SpotOn::API::SpClient->getEpisode($accountId, $episodeId, sub {
+        my ($episode) = @_;
+        return unless ref($episode) eq 'HASH' && $episode->{playable};
+        Plugins::SpotOn::Plugin::_noteEpisodePlayability($accountId, $episodeId, 1);
+        _refreshShowPlayability($accountId, $episode->{show});
+    });
+    return;
+}
+
+# _refreshShowPlayability($accountId, $show) -- 99-04: one pass over the pages of the show's list, REFRESH_PAGE_CAP
+# at most, each title through the one writer of the lock record. A failed page ends the pass; records it did not
+# reach are kept.
+sub _refreshShowPlayability {
+    my ($accountId, $show) = @_;
+    return unless ref($show) eq 'HASH' && $show->{id};
+
+    my $pages = 0;
+    my $fetchPage;
+    $fetchPage = sub {
+        my ($offset) = @_;
+        Plugins::SpotOn::API::SpClient->getShowEpisodes($accountId, $show->{id},
+            { offset => $offset, limit => Plugins::SpotOn::API::SpClient->pageLimit('library') }, sub {
+            my ($data) = @_;
+            my $items = ($data && $data->{items}) || [];
+            for my $ep (@$items) {
+                next unless $ep && $ep->{id};
+                Plugins::SpotOn::Plugin::_noteEpisodePlayability($accountId, $ep->{id}, $ep->{playable},
+                    ($ep->{show} ? $ep->{show}{kind} : undef) // $show->{kind});
+            }
+            my $next = $offset + @$items;
+            if (@$items && $next < ($data->{total} || 0) && ++$pages < REFRESH_PAGE_CAP) {
+                $fetchPage->($next);
+            } else {
+                undef $fetchPage;
+            }
+        });
+    };
+    $fetchPage->(0);
+    return;
+}
+
 # getNextTrack($class, $song, $successCb, $errorCb)
 # Called by StreamingController before transcoding pipeline starts.
 # Translates dead Connect history URLs to Browse URLs so the binary
@@ -783,6 +1206,54 @@ sub getNextTrack {
     $log->warn("[DIAG] getNextTrack: mac=" . ($song->master ? $song->master->id : 'none') . " url=" . ($song->track->url || '')) if $prefs->get('diagnosticMode');
 
     my $url = $song->track->url || '';
+
+    # 99-03 (D-10): a chapter or episode Spotify reported as not playable for this account ends on LMS's
+    # failed-open path, which shows the message on the player and goes on with the next title. No record means
+    # play as before.
+    if ($url =~ m{\Aspoton://episode:([A-Za-z0-9]{1,40})\z}) {
+        my $episodeId = $1;
+        require Plugins::SpotOn::Plugin;
+        my $accountId = Plugins::SpotOn::Plugin::_getAccountId($song->master);
+        my $kind = $accountId ? $cache->get("spoton_unplayable_${accountId}_$episodeId") : undef;
+        if ($kind) {
+            main::INFOLOG && $log->is_info && $log->info(
+                "getNextTrack: episode $episodeId not started, kind=$kind reason=locked");
+            # 99-04 (A2-WR-1): the recheck goes first. LMS asks for the next queue entry from inside the error
+            # callback, so after it the check would go to the last locked title of the run.
+            # RR1-IN-4: whatever the check does, LMS gets its callback
+            eval { _recheckUnplayable($accountId, $episodeId); 1 }
+                or $log->error("getNextTrack: lock check for episode $episodeId failed: $@");
+            if ($kind eq 'audiobook') {
+                $errorCb->('PLUGIN_SPOTON_BOOK_UNAVAILABLE');
+            } else {
+                $errorCb->('PLUGIN_SPOTON_EPISODE_UNAVAILABLE');
+            }
+            return;
+        }
+    }
+
+    # 99.1-03 (D-30, D-31): scanUrl handed this episode to LMS. From here LMS's own HTTPS handler opens,
+    # seeks and skips it; no daemon is asked. It returns before the Browse duration step below on purpose:
+    # the song already has Spotify's duration.
+    if ($song->can('pluginData') && $song->pluginData('externalStream')) {
+        my ($episodeId) = $url =~ m{\Aspoton://episode:([A-Za-z0-9]{1,40})\z};
+        $episodeId //= 'unknown';
+        my $why = 'this LMS cannot';
+        if ($song->can('_currentTrackHandler')
+            && (eval { require Plugins::SpotOn::ProtocolHandler::External; 1 } or do { $why = _logSafe($@); 0 })) {
+            $song->_currentTrackHandler('Plugins::SpotOn::ProtocolHandler::External');
+            main::INFOLOG && $log->is_info && $log->info("getNextTrack: external episode $episodeId plays through the LMS stream handler ("
+                . _songMac($song) . ")");
+            $successCb->();
+        }
+        else {
+            $log->warn("getNextTrack: external episode $episodeId: the stream handler cannot be switched ("
+                . $why . ", " . _songMac($song) . ")");
+            $errorCb->('PLUGIN_SPOTON_EPISODE_UNAVAILABLE');
+        }
+        return;
+    }
+
     if ($url =~ m{spoton://connect-}) {
         my $client = $song->master;
 
@@ -1248,6 +1719,9 @@ sub explodePlaylist {
                     my $opmlItem = _buildExplodedEpisodeItem($ep);
                     push @allItems, $opmlItem;
                     _cacheExplodedEpisode($opmlItem->{url}, $ep);
+                    # 99-03 (D-10): the lock record, by the same writer the menu lists use
+                    Plugins::SpotOn::Plugin::_noteEpisodePlayability($accountId, $ep->{id}, $ep->{playable},
+                        ($ep->{show} ? $ep->{show}{kind} : undef) // $cache->get("spoton_pf_showkind_$showId"));
                 }
                 if (scalar(@allItems) < $total && @{$pageItems} > 0) {
                     $fetchPage->($offset + scalar(@{$pageItems}));
@@ -1668,10 +2142,14 @@ sub getMetadataFor {
         return _placeholderMeta($url);
     }
 
+    # 99.1-03 (D-30): an episode handed to LMS keeps Spotify's duration and title over the values of the
+    # publisher file, also when the Spotify metadata arrives after the scan.
+    my $external = $song && $song->can('pluginData') && $song->pluginData('externalStream');
+
     # Spotty pattern: propagate duration to $song object so LMS seek bar works.
     # Guard: only set when not already set to >0 (prevents overwrite on repeated calls).
     if ($song && $meta && $meta->{duration}
-        && !($song->duration && $song->duration > 0)) {
+        && ($external || !($song->duration && $song->duration > 0))) {
         $song->duration($meta->{duration});
     }
 
@@ -1683,10 +2161,10 @@ sub getMetadataFor {
                  || Slim::Schema::RemoteTrack->fetch($url);
         if ($track) {
             if ($meta->{duration} && $track->can('secs')
-                && !($track->secs && $track->secs > 0)) {
+                && ($external || !($track->secs && $track->secs > 0))) {
                 $track->secs($meta->{duration});
             }
-            if ($meta->{title} && $track->can('title') && !$track->title) {
+            if ($meta->{title} && $track->can('title') && ($external || !$track->title)) {
                 my $display = $meta->{artist}
                     ? "$meta->{title} - $meta->{artist}"
                     : $meta->{title};
@@ -1694,6 +2172,12 @@ sub getMetadataFor {
             }
             if ($meta->{year} && $track->can('year') && !$track->year) {
                 $track->year($meta->{year});
+            }
+            # LMS can still write the publisher file's embedded art after the hand-off (99.1-04 A3-WR-1), and
+            # its image lands in LMS's own cache, which coverArt reads whatever the field says (RR1-IN-1)
+            if ($external) {
+                $track->cover(0) if $track->can('cover');
+                Slim::Utils::Cache->new->remove('cover_' . $track->url);
             }
         }
     }
@@ -1812,6 +2296,7 @@ sub _cacheExplodedEpisode {
         icon     => $cover,
         showId   => $show->{id},
         showName => $show->{name},
+        showKind => $show->{kind},
     }, 3600);
 }
 
@@ -1982,6 +2467,7 @@ sub _asyncRefetch {
             my $show = $info->{show} || {};
             $new_meta{showId}   = $show->{id};
             $new_meta{showName} = $show->{name};
+            $new_meta{showKind} = $show->{kind};
         } else {
             require Plugins::SpotOn::Plugin;
             my %ids = Plugins::SpotOn::Plugin::_extractTrackIds($info);
@@ -2080,6 +2566,11 @@ sub _episodeFromRoleItem {
     require Plugins::SpotOn::API::SpClient;
     $cache->remove('spoton_meta_neg_' . md5_hex($url));
     my $dur = ($item->{duration_ms} && !ref $item->{duration_ms}) ? $item->{duration_ms} : 0;
+    # 99-03: the item knows no show id; a stored one survives this new record. A current record is a hit and
+    # never comes here (getMetadataFor), so only one of an older TRACK_META_FORMAT can bring a showId along.
+    my $metaKey = 'spoton_meta_' . md5_hex($canonical);
+    my $old     = $cache->get($metaKey);
+    my %known   = (ref($old) eq 'HASH' && $old->{showId}) ? (showId => $old->{showId}, showKind => $old->{showKind}) : ();
     _storeRefetchedMeta($client, $url, $canonical, {
         _spoton_fmt => Plugins::SpotOn::API::SpClient::TRACK_META_FORMAT(),
         title    => $name,
@@ -2090,8 +2581,59 @@ sub _episodeFromRoleItem {
         icon     => $cover,
         year     => '',
         showName => $parent,
+        %known,
     });
+
+    # 99-03 (D-08): showId and showKind for 'Zum Buch', by one getEpisode (Pathfinder queue) per episode id and
+    # EPISODE_BACKFILL_DEBOUNCE_S. The display above does not wait for it.
+    if (!%known && time() - ($_episodeBackfillAt{$episodeId} // 0) >= EPISODE_BACKFILL_DEBOUNCE_S) {
+        my $accountId = $prefs->client($client)->get('activeAccount') || $prefs->get('activeAccount') || '';
+        _backfillShow($accountId, $episodeId, $metaKey, EPISODE_BACKFILL_RETRIES);
+    }
     return 1;
+}
+
+# _healShow($accountId, $episodeId, $metaKey) -- 99-04 (RR1-WR-1): the info menu of a record still without showId,
+# once per EPISODE_BACKFILL_DEBOUNCE_S. An outage longer than the retries ends this way. LMS rebuilds that menu on
+# every click, so the completed record keeps the rows the user sees for SHOW_HEAL_HOLD_S.
+sub _healShow {
+    my ($accountId, $episodeId, $metaKey) = @_;
+    return if time() - ($_episodeBackfillAt{$episodeId} // 0) < EPISODE_BACKFILL_DEBOUNCE_S;
+    _backfillShow($accountId, $episodeId, $metaKey, 0, SHOW_HEAL_HOLD_S);
+    return;
+}
+
+# _backfillShow($accountId, $episodeId, $metaKey, $retries, $hold) -- adds showId, showName and showKind to the record.
+# An error writes nothing; while the record lives (99-04, A2-WR-2) a timer asks again, $retries times at most, and
+# after that _healShow. The timer asks again only after pathfinder_unavailable (99-04, RR1-IN-3), every other error
+# stays, and it asks nothing for a record that is gone or has its showId by then.
+sub _backfillShow {
+    my ($accountId, $episodeId, $metaKey, $retries, $hold) = @_;
+    my $known = $cache->get($metaKey);
+    return unless ref($known) eq 'HASH' && !$known->{showId};
+    $_episodeBackfillAt{$episodeId} = time();
+    Plugins::SpotOn::API::SpClient->getEpisode($accountId, $episodeId, sub {
+        my ($episode, $err) = @_;
+        my $rec = $cache->get($metaKey);
+        return unless ref($rec) eq 'HASH' && !$rec->{showId};
+        if (ref($episode) ne 'HASH') {
+            return unless $retries && ref($err) eq 'HASH' && ($err->{error} // '') eq 'pathfinder_unavailable';
+            Slim::Utils::Timers::setTimer(undef, time() + EPISODE_BACKFILL_DEBOUNCE_S, sub {
+                _backfillShow($accountId, $episodeId, $metaKey, $retries - 1);
+            });
+            return;
+        }
+        my $show = $episode->{show};
+        return unless ref($show) eq 'HASH' && $show->{id};
+        $cache->set($metaKey, {
+            %$rec,
+            showId   => $show->{id},
+            showName => $show->{name} || $rec->{showName},
+            showKind => $show->{kind},
+            ($hold ? (showFrom => time() + $hold) : ()),
+        }, 604800);
+    });
+    return;
 }
 
 sub _largestImage { Plugins::SpotOn::Plugin::_largestImage(@_) }

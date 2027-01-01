@@ -20,7 +20,9 @@ package Plugins::SpotOn::Soloist::FormatGuard;
 #
 # Neutral titles change nothing (neither count nor reset): episodes, setting 0, a
 # reconcile still pending for the player (soloistQualityPending), and a title
-# with no delivered record (cached title, no `codec:` line).
+# with no delivered record (cached title, no `codec:` line). GH #254: once the
+# flank write of a daemon start has failed for good (Quality->netOpen), the
+# pending reconcile no longer makes titles neutral.
 #
 # COVERAGE_98_14 (corrects the Browse-only statement 98-06 recorded, which was
 # wrong): Browse and Soloist Connect titles both reach observe through
@@ -142,12 +144,15 @@ sub reset {
 }
 
 # _reconcilePending($client) -- the quality reconcile for this player is not closed yet:
-# what the daemon delivers may still be the old setting.
+# what the daemon delivers may still be the old setting. Not so (GH #254) once the
+# flank write of this daemon start has failed for good: then the net judges again.
 sub _reconcilePending {
     my ($class, $client) = @_;
     require Slim::Utils::Prefs;
     my $prefs = Slim::Utils::Prefs::preferences('plugin.spoton');
-    return $prefs->client($client)->get('soloistQualityPending') ? 1 : 0;
+    return 0 unless $prefs->client($client)->get('soloistQualityPending');
+    require Plugins::SpotOn::Soloist::Quality;
+    return Plugins::SpotOn::Soloist::Quality->netOpen($client->id) ? 0 : 1;
 }
 
 # tests only: the per-player entry counts

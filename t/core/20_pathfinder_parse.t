@@ -499,7 +499,7 @@ SKIP: {
 # (fixture t/fixtures/pathfinder/79-71-podcasts.json). Episode = podcastV2, chapter = audiobookV2.
 # ============================================================
 SKIP: {
-    skip "Pathfinder.pm not yet created", 15 unless -f $pf_module;
+    skip "Pathfinder.pm not yet created", 18 unless -f $pf_module;
     my $FX71 = do {
         my $f = "$project_dir/t/fixtures/pathfinder/79-71-podcasts.json";
         open(my $fh, '<:raw', $f) or BAIL_OUT("cannot read fixture $f: $!");
@@ -532,6 +532,9 @@ SKIP: {
             '79-71 T1 map-chapter: with the own coverArt emptied the images are the book\'s');
         ok(@{ $c2->{images} || [] } > 0, '79-71 T1 map-chapter: ... and not empty');
     }
+    is($ep->{show}{kind}, 'podcast', '99-03 T2 kind: the show of an episode (podcastV2) is of kind podcast');
+    is($ch->{show}{kind}, 'audiobook', '99-03 T2 kind: the show of a chapter (audiobookV2) is of kind audiobook');
+    is_deeply([ $ep->{playable}, $ch->{playable} ], [ 1, 1 ], '99-03 T2 kind: the real episode and chapter are playable');
     ok(defined &Plugins::SpotOn::API::Pathfinder::episodeOrChapter, '79-71 T1 Pathfinder->episodeOrChapter exists');
     is(ref($mapEp->({ data => { %$chu, uri => 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA' } })) || 'undef', 'undef', '79-71 T1 map-chapter: a non-episode uri maps to undef');
 }
@@ -583,6 +586,41 @@ SKIP: {
     is(join('|', ref(($po->{items} || [])->[0]{owner}) ? ($po->{items}[0]{owner}{display_name} // 'undef') : 'noowner'), '', 'k1b T2 parse: a non-string owner name is the empty string');
     my $p50 = $ext->($K1B->{pages}{50}) || {};
     is(join(',', $p50->{rawCount} // 'undef', scalar(@{ $p50->{items} || [] }), $p50->{total} // 'undef'), '49,49,99', 'k1b T2 parse: page 50 has 49 playlists of 99');
+}
+
+# ============================================================
+# 99-01 Task 2 (FEAT-01): the audiobook mapper on the trimmed real 85-04 searchDesktop section
+# (fixture t/fixtures/pathfinder/99-audiobooks-search.json). Authors are a flat authorsV2 list.
+# ============================================================
+SKIP: {
+    skip "Pathfinder.pm not yet created", 4 unless -f $pf_module;
+    my $FX99 = do {
+        my $f = "$project_dir/t/fixtures/pathfinder/99-audiobooks-search.json";
+        open(my $fh, '<:raw', $f) or BAIL_OUT("cannot read fixture $f: $!");
+        local $/; JSON::PP->new->utf8->decode(<$fh>);
+    };
+    my $map   = \&Plugins::SpotOn::API::Pathfinder::_mapAudiobook;
+    my @items = @{ $FX99->{data}{searchV2}{audiobooks}{items} };
+
+    my $multi = $map->($items[3]) || {};
+    is_deeply([ map { $_->{name} } @{ $multi->{authors} || [] } ],
+        [ '5 Minuten', '5 Minuten Biografien', 'Ralf Erkel' ],
+        '99-01 T2 parse: three author names in the order of authorsV2');
+
+    require Storable;
+    my $noUri = Storable::dclone($items[0]);
+    $noUri->{data}{uri} = 'spotify:episode:6b97c5DkcWC0AULVWzJOIK';
+    ok(!defined $map->($noUri), '99-01 T2 parse: an item without a show uri gives undef');
+
+    my $odd = Storable::dclone($items[0]);
+    $odd->{data}{authorsV2} = { items => [ { name => 'x' } ] };
+    my $mapped = eval { $map->($odd) };
+    is_deeply($mapped ? $mapped->{authors} : 'died or unmapped', [],
+        '99-01 T2 parse: authorsV2 that is not an array gives no authors');
+
+    is(scalar @{ ($map->($items[0]) || {})->{images} || [] },
+        scalar @{ $items[0]{data}{coverArt}{sources} },
+        '99-01 T2 parse: one image per cover source');
 }
 
 done_testing();

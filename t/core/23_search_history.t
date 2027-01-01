@@ -436,7 +436,7 @@ subtest '79-58 overview: limit 10, cached, Top Result skips slots' => sub {
     Plugins::SpotOn::Plugin::_searchFeed(undef, sub { $r = shift }, { search => 'Overview Query' });
     is(scalar(@searchCalls), 1, 'the overview sends one search');
     is($searchCalls[0][1]{limit}, 10, 'the overview asks for 10 items per type');
-    is($searchCalls[0][1]{type}, 'track,album,artist,playlist', 'one request for the four types');
+    is($searchCalls[0][1]{type}, 'track,album,artist,playlist,audiobook', 'one request for the five types');
     my ($top) = grep { ($_->{name} // '') eq 'PLUGIN_SPOTON_TOP_RESULT' } @{ $r->{items} || [] };
     ok($top && $top->{items}[0]{name} && $top->{items}[0]{name} ne '', 'the Top Result is the first track with a name (the slot is skipped)');
     my ($arts) = grep { ($_->{name} // '') eq 'PLUGIN_SPOTON_ARTISTS' } @{ $r->{items} || [] };

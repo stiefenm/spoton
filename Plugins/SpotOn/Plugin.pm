@@ -28,6 +28,7 @@ use constant SPOTON_CACHE_VERSION  => 4;       # Bump to flush all SpotOn cache 
 use constant FLUSH_BATCH           => 50;      # Items per event-loop tick in _flushDeferredMeta (FIX-01)
 use constant MAX_RECENT_SEARCHES   => 50;      # Maximum stored search history entries
 use constant SEARCH_LIST_TTL       => 300;     # 79-58: search list / overview cache, the browse data TTL
+use constant UNPLAYABLE_TTL        => 30 * 86400;   # 99-03: lock record; 2592000 is the longest relative TTL of DbCache
 use constant PICK_LIST_TTL         => 1800;    # 261224-gww: how long the add-to-playlist picker knows the list a screen showed
 
 my $prefs = preferences('plugin.spoton');
@@ -1085,6 +1086,12 @@ sub _infoUrl {
 sub _infoContentType {
     my ($client, $url) = @_;
     if ($client && $url && $url =~ m{^spoton:}) {
+        # 99.1-04: an episode handed to LMS has the publisher's format, not the daemon's
+        my $song = $client->can('currentSongForUrl') ? eval { $client->currentSongForUrl($url) } : undef;
+        if (_handedToLms($song)) {
+            my $own = uc($song->currentTrack->content_type // '');
+            return { type => 'text', label => 'TYPE', name => $own } if length $own;
+        }
         my $fmt = __PACKAGE__->_typeShortForClient($client);
         return { type => 'text', label => 'TYPE', name => $fmt } if defined $fmt && $fmt ne '';
     }
@@ -1174,9 +1181,11 @@ sub trackInfoMenu {
             favorites   => 0,
         };
     } else {
-        if ($meta->{showId}) {
+        if ($meta->{showId} && time() >= ($meta->{showFrom} // 0)) {
+            # 99-03 (D-08): a chapter leads to its book; the kind comes from the record, else from getShow's cache
+            my $isBook = ($meta->{showKind} // $cache->get("spoton_pf_showkind_$meta->{showId}") // '') eq 'audiobook';
             push @items, {
-                name        => cstring($client, 'PLUGIN_SPOTON_SHOW_VIEW'),
+                name        => cstring($client, $isBook ? 'PLUGIN_SPOTON_BOOK_VIEW' : 'PLUGIN_SPOTON_SHOW_VIEW'),
                 url         => \&_showFeed,
                 passthrough => [{ showId => $meta->{showId}, showName => $meta->{showName} }],
                 type        => 'link',
@@ -1185,6 +1194,24 @@ sub trackInfoMenu {
                 name        => cstring($client, 'PLUGIN_SPOTON_MANAGE_FOLLOW'),
                 url         => \&SpotOnManageFollow,
                 passthrough => [{ showUri => "spotify:show:$meta->{showId}", accountId => $accountId }],
+                favorites   => 0,
+            };
+        } else {
+            # 99-03 (D-08): no showId (a record from the daemon item, spike 015, before its backfill): the lazy
+            # link reads the show on click
+            # 99-04 (RR1-WR-1): the backfill and its retries may all have failed, so this menu asks again
+            if (%$meta && !$meta->{showId}) {
+                eval {
+                    require Plugins::SpotOn::ProtocolHandler;
+                    Plugins::SpotOn::ProtocolHandler::_healShow($accountId, $id, 'spoton_meta_' . md5_hex($cacheUrl));
+                    1;
+                } or $log->warn("trackInfoMenu: show backfill for episode $id failed: $@");
+            }
+            push @items, {
+                name        => cstring($client, 'PLUGIN_SPOTON_SHOW_VIEW'),
+                url         => \&_episodeInfoFeed,
+                passthrough => [{ episodeId => $id, episodeUri => "spotify:episode:$id", line2 => $meta->{artist} }],
+                type        => 'link',
                 favorites   => 0,
             };
         }
@@ -2186,7 +2213,7 @@ sub _topTracksFeed {
 # ============================================================
 
 # _libraryFeed($client, $callback, $args)
-# Returns four navigation items: Liked Songs, Albums, Artists, Playlists.
+# Returns five navigation items: Liked Songs, Albums, Artists, Playlists, Audiobooks (99-02).
 # Per D-03: Made-For-You playlists excluded from Playlists entry.
 sub _libraryFeed {
     my ($client, $callback, $args) = @_;
@@ -2214,6 +2241,12 @@ sub _libraryFeed {
             name  => cstring($client, 'PLUGIN_SPOTON_PLAYLISTS'),
             url   => \&_userPlaylistsFeed,
             image => 'html/images/playlists.png',
+            type  => 'link',
+        },
+        {
+            name  => cstring($client, 'PLUGIN_SPOTON_AUDIOBOOKS'),
+            url   => \&_savedAudiobooksFeed,
+            image => 'plugins/SpotOn/html/images/podcasts.png',
             type  => 'link',
         },
     );
@@ -2761,7 +2794,8 @@ sub _podcastsFeed {
 }
 
 # _savedShowsFeed($client, $callback, $args)
-# Paginated list of user's saved podcast shows.
+# Paginated list of user's saved podcast shows. Saved audiobooks are not listed here (99-02, D-02):
+# getSavedShows kind => 'podcast' leaves them to _savedAudiobooksFeed.
 # Per POD-01: uses getSavedShows with OPMLBased offset/limit pagination.
 # Per D-03 (Pitfall 1): API response wraps show under {show} key.
 # Play-all detection (GH #121): same pattern as _artistAlbumsFeed — fetch all pages
@@ -2779,7 +2813,9 @@ sub _savedShowsFeed {
 
     my $apiFn = sub {
         my ($acct, $params, $cb) = @_;
-        Plugins::SpotOn::API::SpClient->getSavedShows($acct, { %$params, _noCache => 1 }, $cb);
+        # 99-04 (A1-WR-2): a click reads the kept kind partition of its listing
+        Plugins::SpotOn::API::SpClient->getSavedShows($acct,
+            { %$params, kind => 'podcast', _noCache => 1, _keptKinds => ($qty == 1) }, $cb);
     };
 
     if ($isPlayAll && $offset == 0) {
@@ -2835,6 +2871,87 @@ sub _savedShowsFeed {
     }
 }
 
+# _savedAudiobooksFeed($client, $callback, $args)
+# Bibliothek -> Hörbücher (99-02, D-02/D-03/D-05): the account's saved books, from the saved-shows set
+# restricted to audiobooks (getSavedShows kind => 'audiobook'). Paging and play-all as _savedShowsFeed.
+# An empty list is one hint row (D-03); a failed read is the _authRequiredItem row. Only a complete list
+# of books is kept for later blocks, never a hint or an error row.
+sub _savedAudiobooksFeed {
+    my ($client, $callback, $args) = @_;
+
+    my $offset    = $args->{index}    // 0;
+    my $isPlayAll = !defined($args->{quantity}) || ($args->{quantity} >= 500);
+    my $qty       = $args->{quantity} || 200;
+
+    my $accountId = _getAccountId($client);
+
+    my $cacheKey = "savedAudiobooks:$accountId";
+
+    my $partial;   # 99-04 (A1-WR-1): a show of unread kind may be a book, such a list is not complete
+    my $apiFn = sub {
+        my ($acct, $params, $cb) = @_;
+        Plugins::SpotOn::API::SpClient->getSavedShows($acct,
+            { %$params, kind => 'audiobook', _noCache => 1, _keptKinds => ($qty == 1) }, sub {
+                my ($data) = @_;
+                $partial ||= $data && $data->{partial};
+                $cb->(@_);
+            });
+    };
+
+    my $rows = sub {
+        return map  { _audiobookItem($client, $_->{show}) }
+               grep { defined $_->{show} }
+               map  { _normalizeLibraryItem($_, 'show') }
+               @{ $_[0] };
+    };
+    my $noRows = sub {
+        my ($err) = @_;
+        return _authRequiredItem($client, $accountId, $err) if $err;
+        return { name => cstring($client, 'PLUGIN_SPOTON_NO_SAVED_AUDIOBOOKS'), type => 'textarea' };
+    };
+
+    if ($isPlayAll && $offset == 0) {
+        _fetchAllPages({
+            accountId    => $accountId,
+            apiFn        => $apiFn,
+            pageLimit    => Plugins::SpotOn::API::SpClient->pageLimit('library'),
+            extractItems => sub { $_[0]->{items} || [] },
+            done         => sub {
+                my ($allItems, $err) = @_;
+                my @items = $rows->($allItems);
+                _playAllCacheKeep($cacheKey, \@items, !$err && !$partial);
+                push @items, $noRows->($err) unless @items;
+                $callback->({ items => \@items });
+            },
+        });
+    } elsif (my $cached = $_playAllItemCache{$cacheKey}) {
+        if (time() - $cached->{ts} < 120 && $offset < scalar @{$cached->{items}}) {
+            $callback->(_playAllCacheSlice($cached, $offset, $qty));
+            return;
+        }
+        delete $_playAllItemCache{$cacheKey};
+        goto &_savedAudiobooksFeed;
+    } else {
+        _fetchPages({
+            accountId    => $accountId,
+            apiFn        => $apiFn,
+            pageLimit    => Plugins::SpotOn::API::SpClient->pageLimit('library'),
+            startOffset  => $offset,
+            maxItems     => $qty,
+            extractItems => sub { $_[0]->{items} || [] },
+            done         => sub {
+                my ($allItems, $err, $total) = @_;
+                my @items = $rows->($allItems);
+                if (!@items && ($err || !$total)) {
+                    $callback->({ items => [ $noRows->($err) ] });
+                    return;
+                }
+                $callback->({ items => \@items, offset => $offset, total => $total });
+            },
+        });
+    }
+}
+
 # _showItem($client, $show)
 # Builds an OPML item for a podcast show.
 # Per D-01: line2 = publisher. Per D-04: largest image.
@@ -2855,6 +2972,28 @@ sub _showItem {
         passthrough   => [{ showId => $show->{id}, showUri => $show->{uri}, showImages => $show->{images}, showName => $name }],
         image         => _largestImage($show->{images}) || 'html/images/cover.png',
         favorites_url => $show_spoton,
+        type          => 'playlist',
+    };
+}
+
+# _audiobookItem($client, $book)
+# Builds an OPML item for an audiobook (99-01, D-05): title, authors as line2, largest cover. A search result
+# carries authors[]; a show record from getShow carries publisher instead. The row opens the chapter list
+# through _showFeed (getShowEpisodes picks the chapter operation by the show kind). No radio action.
+sub _audiobookItem {
+    my ($client, $book) = @_;
+    my $name    = $book->{name} // '';
+    my $authors = join(', ', map { $_->{name} } @{ $book->{authors} || [] });
+    $authors = $book->{publisher} // '' unless length $authors;
+
+    return {
+        name          => $name,
+        line1         => $name,
+        line2         => $authors,
+        url           => \&_showFeed,
+        passthrough   => [{ showId => $book->{id}, showUri => $book->{uri}, showImages => $book->{images}, showName => $name }],
+        image         => _largestImage($book->{images}) || 'html/images/cover.png',
+        favorites_url => 'spoton://show:' . ($book->{id} // ''),
         type          => 'playlist',
     };
 }
@@ -2910,13 +3049,16 @@ sub _showFeed {
     if ($isPlayAll && $offset == 0) {
         # Play-all mode: fetch all episodes via full pagination
         my $showCtx = { images => $showImages, id => $showId, uri => $showUri, name => $passthrough->{showName} // '' };
+        # 99-01 (D-06): an add or insert fetches at most the queue limit, a play is never capped (_playAddCap)
+        my $cap = _playAddCap($args);
         _fetchAllPages({
             accountId    => $accountId,
             apiFn        => $apiFn,
             pageLimit    => 50,
+            maxItems     => $cap,
             extractItems => sub { $_[0]->{items} || [] },
             done         => sub {
-                my ($allItems, $err) = @_;
+                my ($allItems, $err, $safeTotal) = @_;
                 my @items = map { _episodeItem($client, $_, $showCtx) } @{$allItems};
                 if (!@items) {
                     push @items, _authRequiredItem($client, $accountId, $err);
@@ -2929,9 +3071,11 @@ sub _showFeed {
                     unshift @kept,  $followItem->();
                     unshift @items, { ignore => 1 };
                 }
-                # kept only when complete: not a list cut short by an error, and not the text row
-                # (@kept holds it when the show has no episode, so the test is on the episodes)
-                _playAllCacheKeep($showCacheKey, \@kept, (@{$allItems} && !$err) ? 1 : 0);
+                # kept only when complete: not a list cut short by an error or by the queue limit, and not the
+                # text row (@kept holds it when the show has no episode, so the test is on the episodes)
+                my $complete = @{$allItems} && !$err
+                    && !_playAllTruncated($cap, scalar(@{$allItems}), $safeTotal, 'show episodes');
+                _playAllCacheKeep($showCacheKey, \@kept, $complete ? 1 : 0);
                 $callback->({ items => \@items });
             },
         });
@@ -2978,6 +3122,23 @@ sub _showFeed {
     }
 }
 
+# _noteEpisodePlayability($accountId, $episodeId, $playable, $kind)
+# 99-03 (D-10): the one writer of the lock record, for every list builder. The lock is per account. Only an
+# explicit playable false writes it, a later playable true removes it, an unknown value changes nothing. The
+# value is the show kind; it picks the player message in getNextTrack.
+sub _noteEpisodePlayability {
+    my ($accountId, $episodeId, $playable, $kind) = @_;
+    return unless $accountId && defined $playable;
+    return unless defined $episodeId && $episodeId =~ /\A[A-Za-z0-9]{1,40}\z/;
+    my $key = "spoton_unplayable_${accountId}_$episodeId";
+    if (!$playable) {
+        $cache->set($key, ($kind // '') eq 'audiobook' ? 'audiobook' : 'podcast', UNPLAYABLE_TTL);
+    } elsif ($cache->get($key)) {
+        $cache->remove($key);
+    }
+    return;
+}
+
 # _episodeItem($client, $episode, $showContext)
 # Builds an OPML audio item for a podcast episode.
 # $showContext: { images, id, uri, name } — from _showFeed passthrough or $episode->{show}.
@@ -3008,6 +3169,15 @@ sub _episodeItem {
              || _largestImage($episode->{show}{images});
 
     my $line2 = _formatEpisodeLine2($client, $duration, $date);
+
+    # 99-03 (D-09, D-10): what Spotify says about playability goes into the lock record getNextTrack reads,
+    # and a locked title keeps its place with a marker behind its name
+    my $kind = ($episode->{show} ? $episode->{show}{kind} : undef)
+            // ($showId ? $cache->get("spoton_pf_showkind_$showId") : undef);
+    _noteEpisodePlayability(_getAccountId($client), $episode->{id}, $episode->{playable}, $kind);
+    my $locked_tag = (defined $episode->{playable} && !$episode->{playable})
+        ? ' ' . cstring($client, 'PLUGIN_SPOTON_UNAVAILABLE_MARK')
+        : '';
 
     my ($ep_path) = ($episode->{uri} // '') =~ /^spotify:((?:track|episode):[A-Za-z0-9]+)\z/;
     $ep_path //= ($episode->{uri} // '');
@@ -3074,15 +3244,16 @@ sub _episodeItem {
         type     => __PACKAGE__->_typeShortForClient($client),
         showId   => $showId || undef,
         showName => $showName || undef,
+        showKind => $kind,
     }, 604800);
 
     my %item = (
-        name            => $title . $explicit_tag,
+        name            => $title . $explicit_tag . $locked_tag,
         favorites_title => $title . $explicit_tag,
         title           => $title,
         artist          => $showName,
         album           => $showName,
-        line1         => $title . $explicit_tag,
+        line1         => $title . $explicit_tag . $locked_tag,
         line2         => $line2,
         url           => $spoton_url,
         play          => $spoton_url,
@@ -4011,7 +4182,7 @@ sub _searchFeed {
 
     my $accountId = _getAccountId($client);
 
-    _multiTypeSearch($accountId, $query, ['track', 'album', 'artist', 'playlist'], sub {
+    _multiTypeSearch($accountId, $query, ['track', 'album', 'artist', 'playlist', 'audiobook'], sub {
         my ($results, $err, $limited) = @_;
         if ($err) {
             $callback->({ items => [ _authRequiredItem($client, $accountId, $err) ] });
@@ -4045,11 +4216,13 @@ sub _searchFeed {
         my $albumsTotal    = $results->{album}{total}     // 0;
         my $artistsTotal   = $results->{artist}{total}    // 0;
         my $playlistsTotal = $results->{playlist}{total}  // 0;
+        my $audiobooksTotal = $results->{audiobook}{total} // 0;
         # R-5: cap overview totals at 1000 (same as drill-in) to avoid count mismatch
         $tracksTotal    = 1000 if $tracksTotal    > 1000;
         $albumsTotal    = 1000 if $albumsTotal    > 1000;
         $artistsTotal   = 1000 if $artistsTotal   > 1000;
         $playlistsTotal = 1000 if $playlistsTotal > 1000;
+        $audiobooksTotal = 1000 if $audiobooksTotal > 1000;
 
         if ($tracksTotal > 0) {
             push @items, {
@@ -4089,6 +4262,16 @@ sub _searchFeed {
                 type        => 'link',
                 image       => 'plugins/SpotOn/html/images/playlist.png',
                 line2       => cstring($client, 'PLUGIN_SPOTON_N_RESULTS', $playlistsTotal),
+            };
+        }
+        if ($audiobooksTotal > 0) {
+            push @items, {
+                name        => cstring($client, 'PLUGIN_SPOTON_AUDIOBOOKS'),
+                url         => \&_searchTypeFeed,
+                passthrough => [{ query => $query, type => 'audiobook' }],
+                type        => 'link',
+                image       => 'plugins/SpotOn/html/images/podcasts.png',
+                line2       => cstring($client, 'PLUGIN_SPOTON_N_RESULTS', $audiobooksTotal),
             };
         }
 
@@ -4276,7 +4459,7 @@ sub _searchListSlice {
 }
 
 # _searchTypeFeed($client, $callback, $args, $passthrough)
-# Paginated drill-down into a single search type (track, album, artist, or playlist).
+# Paginated drill-down into a single search type (track, album, artist, playlist, or audiobook).
 # Maps LMS index/quantity to rows of the cached search list (79-58, see _searchListSlice): a
 # replay (index=row, quantity=1) opens the listed row, a miss fetches aligned pages of L items.
 # GH #157: a 210-item JiveLite block is filled from up to five aligned pages, throttled by
@@ -4296,6 +4479,7 @@ sub _searchTypeFeed {
         album    => 'albums',
         artist   => 'artists',
         playlist => 'playlists',
+        audiobook => 'audiobooks',
     );
     my $key = $typeToKey{$type} // "${type}s";
 
@@ -4323,6 +4507,7 @@ sub _searchTypeFeed {
                 album    => \&_albumItem,
                 artist   => \&_artistItem,
                 playlist => \&_playlistItem,
+                audiobook => \&_audiobookItem,
             );
             my $itemFn = $typeToItem{$type} // \&_trackItem;
 
@@ -5172,6 +5357,15 @@ sub _sourceSampleSize {
 # including records written before 79-67 (C-3).
 sub _displayMeta {
     my ($class, $client, $song) = @_;
+    # 99.1-03: an episode handed to LMS plays the publisher's file -- its type and bitrate, not the daemon's
+    if ($song && $song->can('pluginData') && $song->pluginData('externalStream')) {
+        my $track = $song->currentTrack;
+        return (
+            type       => uc(($track && $track->content_type) // ''),
+            bitrate    => ($track && $track->can('prettyBitRate') && $track->prettyBitRate) || '',
+            samplesize => '',
+        );
+    }
     if ($song && $class->_isLiveSong($client, $song)) {
         return (
             type       => $class->_typeShortForClient($client),
@@ -5200,6 +5394,8 @@ sub _normSpotonUrl {
 sub _formatLineFor {
     my ($class, $client, $url) = @_;
     my $song = $class->_liveSongForUrl($client, $url);
+    # 99.1-03: the two-part label describes the daemon path; an episode handed to LMS has none
+    return undef if $song && $song->can('pluginData') && $song->pluginData('externalStream');
     return $class->_formatLabel($client, $song ? $class->_playingMode($client) : 'Browse', $song);
 }
 
@@ -5229,6 +5425,13 @@ sub _liveSongForUrl {
 
 my %_watchdogTriggerUrl;
 
+# _handedToLms($song) -> 1 for a song handed to LMS (99.1-03): it plays the publisher's file, whose length is
+# not Spotify's duration, so the daemon's watchdog must not skip it (99.1-04 A1-CR-1)
+sub _handedToLms {
+    my ($song) = @_;
+    return $song && $song->can('pluginData') && $song->pluginData('externalStream') ? 1 : 0;
+}
+
 sub _onNewSongWatchdog {
     my $request = shift;
     my $client = $request->client() || return;
@@ -5250,6 +5453,7 @@ sub _onNewSongWatchdog {
             my $s = $c->playingSong() || return;
             my $u = $s->track->url || '';
             return unless $u =~ m{^spoton://(?!connect-)};
+            return if _handedToLms($s);
             # Pitfall 3: under D-04, spoton://track: URLs match both Browse
             # and Connect.  The URL gate no longer encodes Browse-vs-Connect;
             # guard against watchdog arming on a Connect session.
@@ -5267,6 +5471,7 @@ sub _onNewSongWatchdog {
     my $url = $song->track->url || '';
 
     return unless $url =~ m{^spoton://(?!connect-)};
+    return if _handedToLms($song);
     # Pitfall 3: under D-04, spoton://track: URLs match both Browse
     # and Connect.  Guard against watchdog arming on a Connect session.
     # 83.1-07: verified correct after claim binding (plan 02) -- the URL
@@ -5564,6 +5769,7 @@ sub _prefetchWatchdog {
     my $song = $client->playingSong() || return;
     my $url = $song->track->url || '';
     return unless $url =~ m{^spoton://(?!connect-)};
+    return if _handedToLms($song);
     # Pitfall 3: under D-04, spoton://track: URLs match both Browse
     # and Connect.  Guard against watchdog arming on a Connect session.
     # 83.1-07: verified correct after claim binding (plan 02) -- the URL
@@ -5638,6 +5844,7 @@ sub _prefetchHangCheck {
     return if Plugins::SpotOn::Connect->isSpotifyConnect($client);
 
     my $song = $client->playingSong();
+    return if _handedToLms($song);
     my $currentUrl = $song ? ($song->track->url || '') : '';
 
     if ($currentUrl eq $triggerUrl && Slim::Player::Source::playmode($client) eq 'play') {

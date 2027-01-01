@@ -7797,6 +7797,87 @@ subtest 'extract-run-101' => sub {
         '101 X: the 95-04 old-serial drop entry is still the last @DMN_CATS entry');
 }
 
+# 99.1-01 T1 (FEAT-03, GH #239, D-02): the daemon lines the measurement of the #239 episodes needs: the throwaway `[diag-99.1]` line of plan
+# 99.1-01, the trace lines of a dropped audio file (fork metadata/src/audio/file.rs), the load verdicts of librespot_playback::player (no
+# alternative, no supported format, refused key, load success) and the two decoder limits (symphonia and passthrough). Before the category
+# existed all of them but the `Unable to read audio file` ones were only counted (architecture rule 4). SYNTHETIC fixtures, placeholder ids;
+# window 2026-12-30 10:00:00..10:01:00 local (CET, UTC + 1 h).
+my $p991_hdr = 'Daemon-Log: 99.1 episode audio files and load outcome, tracks included (throwaway diagnostic line, dropped file formats, missing or unplayable format, key refusal, decoder limits, load success; librespot_metadata, librespot_playback)';
+subtest 'extract-run-991-episode-files' => sub {
+    my $stubdir   = tempdir(CLEANUP => 1);
+    my $sudo_stub = write_sudo_passthrough_stub($stubdir);
+
+    my $fid = '0123456789abcdef0123456789abcdef01234567';
+    my @dl = (
+        [ diag        => '[2026-12-30T09:00:01.120Z INFO  librespot_metadata::audio::item] [diag-99.1] <spotify:episode:EPISODEAAAAAAAAAAAAAAAAA> audio=[] external_url="https://media.example.org/podcast/x.m4a" type=FULL publish=Date(2026-12-01 5:00:00.0 +00:00:00) show="Show A"' ],
+        [ unknown     => "[2026-12-30T09:00:01.121Z TRACE librespot_metadata::audio::file] Ignoring file <$fid> with unknown format 12" ],
+        [ unspecified => "[2026-12-30T09:00:01.122Z TRACE librespot_metadata::audio::file] Ignoring file <$fid> with unspecified format" ],
+        [ noalt       => '[2026-12-30T09:00:01.123Z ERROR librespot_playback::player] Track should be available, but no alternatives found.' ],
+        [ nofmt       => '[2026-12-30T09:00:01.124Z WARN  librespot_playback::player] <Title A> is not available in any supported format' ],
+        [ nokey       => '[2026-12-30T09:00:01.125Z ERROR librespot_playback::player] Unable to load key, cannot play track: Permission denied { audio key error 0x0001 }' ],
+        [ rate        => '[2026-12-30T09:00:01.126Z ERROR librespot_playback::player] Unable to read audio file: Symphonia Decoder Error: Unsupported sample rate: 48000' ],
+        [ passthrough => '[2026-12-30T09:00:01.127Z ERROR librespot_playback::player] Unable to read audio file: Passthrough Decoder Error: Passthrough decoder is not implemented for format MP4_128' ],
+        [ loaded      => '[2026-12-30T09:00:01.128Z INFO  librespot_playback::player] <Title A> from <Show A> (1800000 ms) loaded' ],
+        [ loading     => '[2026-12-30T09:00:02.000Z INFO  librespot_playback::player] Loading <Title A> from <Show A> with Spotify URI <spotify:episode:EPISODEAAAAAAAAAAAAAAAAA>' ],
+        [ ordinary    => '[2026-12-30T09:00:03.000Z DEBUG librespot_core::session] Session strong=6 weak=8' ],
+    );
+    my %dl = map { $_->[0] => $_->[1] } @dl;
+    my ($sfh, $server_log) = tempfile();
+    print $sfh "[26-12-30 10:00:00.5000] Plugins::SpotOn::Plugin::initPlugin (1) ordinary line\n";
+    close($sfh);
+    my ($dfh, $daemon_log) = tempfile();
+    print $dfh "$_->[1]\n" for @dl;
+    close($dfh);
+
+    my ($exit, $out, $err) = run_perl_tool($extract_run_script,
+        ['02:00:00:99:10:01', '10:00:00', '10:01:00', '--server-log', $server_log, '--daemon-log', $daemon_log, '--date', '2026-12-30'],
+        SUDO_BIN => $sudo_stub, TZ => 'Europe/Berlin');
+    is($exit, 0, '99.1-01 T1 extract-run runs on the synthetic daemon log (exit 0)') or diag("stderr: $err");
+
+    like($out, qr/^--- \Q$p991_hdr\E[^\n]*\(Anzahl: 9 im Fenster/m, '99.1-01 T1 the category counts its nine lines');
+    my ($sec) = $out =~ /^--- \Q$p991_hdr\E[^\n]*---\n(.*?)(?=\n---|\z)/ms;
+    $sec //= '';
+    # the stamp is rewritten on rendering ([UTC->lokal ...]), so the text after it is what has to survive
+    my $msg = sub { my ($l) = @_; $l =~ s/^\[[^\]]*\]\s*//; return $l; };
+    for my $k (qw(diag unknown unspecified noalt nofmt nokey rate passthrough loaded)) {
+        ok(index($sec, $msg->($dl{$k})) >= 0, "99.1-01 T1 the '$k' daemon line is printed in the category, text unchanged");
+    }
+    for my $k (qw(loading ordinary)) {
+        ok(index($sec, $msg->($dl{$k})) < 0, "99.1-01 T1 the '$k' daemon line stays out of the category");
+    }
+    ok(index($sec, 'external_url="https://media.example.org/') >= 0, '99.1-01 T1 the publisher host of external_url survives the redaction');
+    ok(index($sec, "<$fid>") >= 0, '99.1-01 T1 the file id survives the redaction');
+};
+
+# 99.1-01 T1 static pins (top level, same shape as the 101-01 ones): the title carries none of its pattern's literals, every literal is in
+# code (not only in a comment), exactly one @DMN_CATS entry has the title and it is not the last one (the 95-04 entry stays last).
+{
+    my $xr = _slurp($extract_run_script);
+    my $code = join("\n", grep { !/^\s*#/ } split(/\n/, $xr));
+    my ($blk) = $xr =~ /my \@DMN_CATS = \((.*?)\n\);/s;
+    $blk //= '';
+    my @names = grep { defined } $blk =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+    my @lit = ('[diag-99.1]', 'Ignoring file <', 'no alternatives found', 'is not available in any supported format',
+        'Unable to load key, cannot play track', 'Unsupported sample rate: ', 'Unsupported number of channels: ',
+        'Passthrough decoder is not implemented for format', 'ms) loaded');
+    my @title = $code =~ /\{ name => '(Daemon-Log: 99\.1 [^']*)',/g;
+    ok(@title == 1 && !(grep { index($title[0], $_) >= 0 } @lit), '99.1-01 T1 the title in the source carries none of the pattern literals')
+        or diag("source titles: @title");
+    my ($pat) = $code =~ /\{ name => 'Daemon-Log: 99\.1 [^']*',\s*pat\s*=> qr\/(.*?)\/,/s;
+    $pat //= '';
+    my %src = (diag => '\\[diag-99\\.1\\] ', ignore => 'Ignoring file <', noalt => 'no alternatives found',
+        nofmt => 'is not available in any supported format', nokey => 'Unable to load key, cannot play track',
+        rate => 'Unsupported sample rate: ', channels => 'Unsupported number of channels: ',
+        passthrough => 'Passthrough decoder is not implemented for format', loaded => 'ms\\) loaded');
+    for my $k (qw(diag ignore noalt nofmt nokey rate channels passthrough loaded)) {
+        ok(index($pat, $src{$k}) >= 0, "99.1-01 T1 the '$k' literal is in the pattern code of extract-run.pl, not only in a comment");
+    }
+    is(scalar(grep { $_ eq $p991_hdr } @names), 1, '99.1-01 T1 exactly one @DMN_CATS entry carries the title');
+    isnt($names[-1], $p991_hdr, '99.1-01 T1 the entry is not the last @DMN_CATS entry');
+    is($names[-1], 'Daemon-Log: phase-95 CONN-03 old-serial drop (mark, drop state, resync suppression; helper)',
+        '99.1-01 T1 the 95-04 entry is still the last @DMN_CATS entry');
+}
+
 # 101-08 (review area A4): cells built from REAL rig lines. Every line below is copied byte for byte from the raw logs of the
 # phase-101 rig runs (spoton-messdaten/<run>/fixture/logs/server.log or <mac>-unified.log, run named in the comment); only the
 # leading time stamp is rebased into the cell window at run time ($srv_at / $dmn_at), the emitter, its line number and the text
@@ -8304,6 +8385,92 @@ subtest 'extract-run-98-daemon' => sub {
     # the category titles carry none of the literals their patterns match (an empty block prints the title too)
     unlike($p98d_cat->{shut}, qr/Invalidating session reason=/, '98-09 daemon: the shutdown title does not carry its own pattern');
     unlike($p98d_cat->{wait}, qr/relay waiting, session paused/, '98-09 daemon: the relay-wait title does not carry its own pattern');
+};
+
+# 99.1-03 (FEAT-03, GH #239): the server.log lines of the hand-off of an episode hosted outside Spotify (lookup, scan,
+# handler switch, stream open, proxy setting) are printed by their own category, so the rig can quote every step.
+subtest '99.1-03 T2 extract-run-991-handoff' => sub {
+    my $cat = 'server.log: 99.1 hand-off of podcasts hosted outside Spotify (lookup, scan, handler switch, stream open, proxy; plugin.spoton)';
+    my %src = map { $_ => _slurp("$project_dir/Plugins/SpotOn/$_") }
+        qw(API/SpClient.pm ProtocolHandler.pm ProtocolHandler/External.pm);
+    my @lits = (
+        [ 'API/SpClient.pm'             => 'SpClient: external episode lookup ' ],
+        [ 'ProtocolHandler.pm'          => ' handed to LMS (host ' ],
+        [ 'ProtocolHandler.pm'          => ': no lookup answer after ' ],
+        [ 'ProtocolHandler.pm'          => ' not playable from the publisher (' ],
+        [ 'ProtocolHandler.pm'          => ' plays through the LMS stream handler (' ],
+        [ 'ProtocolHandler/External.pm' => 'External: LMS opens the publisher stream itself (host ' ],
+        [ 'ProtocolHandler/External.pm' => 'External: proxy setting in force, LMS streams the publisher file (' ],
+    );
+    ok(index($src{ $_->[0] }, $_->[1]) >= 0, "$_->[0] carries the literal `$_->[1]`") for @lits;
+
+    my $id  = '0aWW9Ch3iWNXvfOH2w2UFd';
+    my $mac = $p90_mac;
+    my $L = sub { "${p90_pfx}$_[0].0000] Plugins::SpotOn::$_[1] (1) $_[2]" };
+    my @lines = (
+        $L->(1, 'API::SpClient::__ANON__',          "SpClient: external episode lookup $id: external (host media.example.org, source request)"),
+        $L->(1, 'API::SpClient::__ANON__',          "SpClient: external episode lookup $id: not external (reason spotify_audio, source request)"),
+        $L->(1, 'API::SpClient::__ANON__',          "SpClient: external episode lookup $id: failed (reason request_error)"),
+        $L->(2, 'ProtocolHandler::__ANON__',        "scanUrl: external episode $id handed to LMS (host cdn.example.org, type mp3, bitrate 128kbps CBR) ($mac)"),
+        $L->(2, 'ProtocolHandler::__ANON__',        "scanUrl: external episode $id not playable from the publisher (PROBLEM_CONNECTING) ($mac)"),
+        $L->(3, 'ProtocolHandler::getNextTrack',    "getNextTrack: external episode $id plays through the LMS stream handler ($mac)"),
+        $L->(4, 'ProtocolHandler::External::new',   "External: LMS opens the publisher stream itself (host cdn.example.org) ($mac)"),
+        $L->(4, 'ProtocolHandler::External::canDirectStreamSong', "External: proxy setting in force, LMS streams the publisher file ($mac)"),
+        $L->(4, 'ProtocolHandler::__ANON__',        "scanUrl: external episode $id: no lookup answer after 8 s, the daemon path opens it ($mac)"),
+    );
+    my $other = "${p90_pfx}5.0000] Plugins::SpotOn::Plugin::_onPlaylistJump (1) SpotOn: an ordinary line ($mac)";
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ @lines, $other ], daemon => []);
+    is($exit, 0, 'extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $cat);
+    ok(index($sec, $_) >= 0, 'printed under its category: ' . substr($_, 0, 110)) for @lines;
+    ok(index($sec, $other) < 0, 'an ordinary SpotOn line stays out');
+    my ($e2, $o2) = $p90_run->(server => [], daemon => []);
+    like($o2, qr/\[MUSTER NICHT GEFUNDEN IM FENSTER\] \Q$cat\E/, 'an empty window carries the not-found marker');
+
+    my $xr = _slurp("$project_dir/tools/uat/extract-run.pl");
+    my ($srv_block) = $xr =~ /my \@SRV_CATS = \((.*?)\n\);/s;
+    my @names = grep { defined } $srv_block =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+    is(scalar(grep { $_ eq $cat } @names), 1, 'the title is in exactly one @SRV_CATS entry');
+    isnt($names[-1], $cat, 'it is not the last entry');
+    like($names[-1], qr/^server\.log: SpotOn next-title dispatch to Control/, 'the 90.1-07 entry still is');
+    my ($pat) = $srv_block =~ /\{ name => '\Q$cat\E',\s*\n\s*pat\s+=> qr\/(.*?)\/, count => 1 \},/s;
+    ok(defined $pat, 'the entry has its pattern');
+    unlike($cat, qr/$pat/, 'the title does not match its own pattern') if defined $pat;
+};
+
+# 99.1-06 (GAP_991_05): the two lines of the publisher redirect resolution are printed by the same category,
+# the rig counts them per cell.
+subtest '99.1-06 T2 extract-run-991-redirect' => sub {
+    my $cat = 'server.log: 99.1 hand-off of podcasts hosted outside Spotify (lookup, scan, handler switch, stream open, proxy; plugin.spoton)';
+    my $ph = _slurp("$project_dir/Plugins/SpotOn/ProtocolHandler.pm");
+    my $ok_lit = 'publisher redirect resolved over HTTP/1.1 (hosts ';
+    my $no_lit = 'publisher redirect not resolved (';
+    my $die_lit = 'redirect resolution died: ';
+    ok(index($ph, $_) >= 0, "ProtocolHandler.pm carries the literal `$_`") for $ok_lit, $no_lit, $die_lit;
+
+    my $id  = '0aWW9Ch3iWNXvfOH2w2UFd';
+    my $mac = $p90_mac;
+    my $L = sub { "${p90_pfx}$_[0].0000] Plugins::SpotOn::$_[1] (1) $_[2]" };
+    my @lines = (
+        $L->(1, 'ProtocolHandler::__ANON__', "scanUrl: external episode $id: publisher redirect resolved over HTTP/1.1 (hosts proxy426.example.org -> media.example.net, scheme https, hops 1) ($mac)"),
+        $L->(2, 'ProtocolHandler::__ANON__', "scanUrl: external episode $id: publisher redirect not resolved (status 426), LMS gets the publisher URL (host proxy426.example.org) ($mac)"),
+        $L->(2, 'ProtocolHandler::__ANON__', "scanUrl: external episode $id: redirect resolution died: no resolver"),
+    );
+    my $other = "${p90_pfx}3.0000] Plugins::SpotOn::Plugin::_onPlaylistJump (1) SpotOn: an ordinary line ($mac)";
+    my ($exit, $stdout, $stderr) = $p90_run->(server => [ @lines, $other ], daemon => []);
+    is($exit, 0, 'extract-run runs (exit 0)') or diag("stderr: $stderr");
+    my $sec = $p90_section->($stdout, $cat);
+    ok(index($sec, $_) >= 0, 'printed under the 99.1 hand-off category: ' . substr($_, 0, 110)) for @lines;
+    ok(index($sec, $other) < 0, 'an ordinary SpotOn line stays out');
+
+    my $xr = _slurp("$project_dir/tools/uat/extract-run.pl");
+    my ($srv_block) = $xr =~ /my \@SRV_CATS = \((.*?)\n\);/s;
+    my @names = grep { defined } $srv_block =~ /^\s*\{ name => (?:'([^']*)'|"([^"]*)"),/mg;
+    is(scalar(grep { $_ eq $cat } @names), 1, 'the title is unchanged, in exactly one @SRV_CATS entry');
+    isnt($names[-1], $cat, 'it is not the last entry');
+    my ($pat) = $srv_block =~ /\{ name => '\Q$cat\E',\s*\n\s*pat\s+=> qr\/(.*?)\/, count => 1 \},/s;
+    ok(defined $pat, 'the entry has its pattern');
+    unlike($cat, qr/$pat/, 'the title does not match its own pattern') if defined $pat;
 };
 
 done_testing();

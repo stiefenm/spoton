@@ -1790,6 +1790,13 @@ for my $c (['album', 'searchAlbums', 'albums'], ['artist', 'searchArtists', 'art
     my $r3;
     $SP->search('acct35', { q => 'radiohead', type => 'album', offset => 0, limit => 5 }, sub { ($r3) = @_ });
     ok($r3 && $r3->{limited} && !@{ $r3->{albums}{items} }, 'search degraded: another type answers an empty limited page');
+
+    # 99-01 (FEAT-01): the audiobook type is known to the degraded path and answers an empty section
+    my $r4;
+    $SP->search('acct35', { q => 'radiohead', type => 'audiobook', offset => 0, limit => 5 }, sub { ($r4) = @_ });
+    my $books = ($r4 && ref $r4->{audiobooks} eq 'HASH') ? $r4->{audiobooks} : {};
+    is(join('|', $r4 && $r4->{limited} ? 'limited' : 'full', scalar @{ $books->{items} || [ 'no section' ] }, $books->{total} // 'none'),
+        'limited|0|0', '99-01 T2 degraded: type audiobook answers an empty limited audiobooks section');
 }
 
 # no login5 credentials -> no_credentials, no request
@@ -4279,6 +4286,85 @@ sub pf71_ops { return map { pf_vars($_)->{operationName} } pf_reqs() }
     my $empty = $SP->_normalizePlaylistMeta(pb_enc(1, 2, ''));
     ok(!defined $empty, 'HARD-02 SpClient: an empty row id yields no playlist');
     is(scalar(grep { /uninitialized/ } @w), 0, 'HARD-02 SpClient: no uninitialized-value warning') or diag(join('', @w));
+}
+
+# ============================================================
+# 99-02 T3 (FEAT-01, D-02): getSavedShows params->{kind} partitions the full saved list before slicing
+# ============================================================
+
+# saved99(@ids): the collection set 'show' holds these shows, in this order
+sub saved99 {
+    my (@ids) = @_;
+    my $at = 100;
+    Slim::Networking::SimpleAsyncHTTP::set_response_for(qr{/collection/v2/paging}, encode_page_response(
+        items => [ map { +{ uri => "spotify:show:$_", added_at => $at-- } } @ids ],
+    ));
+    return;
+}
+
+sub pf_requests99 {
+    return scalar grep { $_->{url} =~ m{pathfinder/v2/query} } Slim::Networking::SimpleAsyncHTTP::non_apresolve_requests();
+}
+
+# page99($acct, %params): "id,id/total" of one getSavedShows reply
+sub page99 {
+    my ($acct, %params) = @_;
+    my ($result) = (undef);
+    $SP->getSavedShows($acct, { %params }, sub { ($result) = @_ });
+    return 'no reply' unless $result;
+    return join(',', map { $_->{show}{id} // '?' } @{ $result->{items} }) . "/$result->{total}";
+}
+
+{
+    reset_all();
+    my $cache = Slim::Utils::Cache->new();
+    $cache->set('spoton_pf_hash_queryShowMetadataV2', 'a' x 64);
+    my ($p1, $b1, $p2, $stub) = map { b62id($_) } 11 .. 14;
+    my %kind = ($p1 => 'podcast', $b1 => 'audiobook', $p2 => 'podcast');
+    for my $id (keys %kind) {
+        $cache->set("spoton_pf_showkind_$id", $kind{$id});
+        $cache->set("spoton_pf_show_$id", { id => $id, uri => "spotify:show:$id", name => "Show $id", kind => $kind{$id} });
+    }
+    saved99($p1, $b1, $p2, $stub);
+    Slim::Networking::SimpleAsyncHTTP::set_error_for(qr{pathfinder/v2/query}, 404);
+
+    is(page99('acct99a', kind => 'podcast'), "$p1,$p2,$stub/3",
+        '99-02 T3 spclient: kind podcast keeps the podcasts and the unreadable show, collection order');
+    is(pf_requests99(), 1, '99-02 T3 spclient: one request, for the unreadable show only (none to name it again)');
+    is(page99('acct99a', kind => 'audiobook'), "$b1/1", '99-02 T3 spclient: kind audiobook keeps the book only');
+    is(page99('acct99a', kind => 'podcast', offset => 0, limit => 2) . ' ' . page99('acct99a', kind => 'podcast', offset => 2, limit => 2),
+        "$p1,$p2/3 $stub/3", '99-02 T3 spclient: offset and limit count the partition only, no gap, no duplicate');
+    is(page99('acct99a'), "$p1,$b1,$p2,$stub/4", '99-02 T3 spclient: without kind the list is unchanged');
+}
+
+{
+    reset_all();
+    my $cache = Slim::Utils::Cache->new();
+    $cache->set('spoton_pf_hash_queryShowMetadataV2', 'a' x 64);
+    my @ids = map { b62id($_) } 21 .. 24;
+    $cache->set("spoton_pf_showkind_$_", 'podcast') for @ids;
+    saved99(@ids);
+    Slim::Networking::SimpleAsyncHTTP::set_response_for(qr{pathfinder/v2/query},
+        JSON::PP->new->utf8->encode($F71->{show_podcast}));
+
+    page99('acct99b', kind => 'podcast', offset => 0, limit => 1);
+    is(pf_requests99(), 1, '99-02 T3 spclient: with cached kinds only the one named show of the slice is read');
+}
+
+{
+    reset_all();
+    my $cache = Slim::Utils::Cache->new();
+    $cache->set('spoton_pf_hash_queryShowMetadataV2', 'a' x 64);
+    saved99(map { b62id($_) } 31, 32);
+    Slim::Networking::SimpleAsyncHTTP::set_response_for(qr{pathfinder/v2/query},
+        JSON::PP->new->utf8->encode($F71->{show_podcast}));
+
+    page99('acct99c', kind => 'podcast');
+    my $first = pf_requests99();
+    page99('acct99c', kind => 'podcast');
+    page99('acct99c', kind => 'audiobook');
+    is(join('|', $first, pf_requests99()), '2|2',
+        '99-02 T3 spclient: each show is read once; a second partition within the cache sends no request');
 }
 
 done_testing();

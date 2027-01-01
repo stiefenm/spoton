@@ -892,4 +892,46 @@ sub marker {
         'halt_no_material: without the Material plugin nothing is sent, nothing dies, the display call stays');
 }
 
+# --- 99.1-04 A1-WR-4: an episode handed to LMS is not served by the daemon ---
+{
+    package ExternalSong;
+    our @ISA = ('FakeSong');
+    sub pluginData { my ($self, $key) = @_; return $key eq 'externalStream' ? 1 : undef }
+    package ExternalClient;
+    our @ISA = ('FakeClient');
+    sub playingSong   { return $_[0]{psong} }
+    sub streamingSong { return $_[0]{ssong} }
+    package SilentHelper;
+    sub _lastHealthSession { return undef }
+}
+{
+    my $mac    = 'aa:bb:cc:dd:ee:99';
+    my $client = ExternalClient->new($mac, 'Attic');
+    local $Slim::Player::Client::BY_MAC{$mac} = $client;
+    my $helper   = bless {}, 'SilentHelper';
+    my $external = ExternalSong->new('spoton://episode:0aWW9Ch3iWNXvfOH2w2UFd', 'https://cdn.example.org/ep.mp3');
+    my $daemon   = FakeSong->new('spoton://track:4uLU6hMCjMI75M1A2tKUQC', undef);
+    my $active   = sub { return [ $DM->_isLivePlayback($client), $DM->_isStreamActive($helper, $client) ? 1 : 0 ] };
+
+    $client->{playing} = 1;
+    $client->{psong} = $client->{ssong} = $external;
+    is_deeply($active->(), [ 0, 0 ], 'external_is_not_live: playing an episode handed to LMS is no daemon stream');
+    $client->{ssong} = $daemon;
+    is_deeply($active->(), [ 1, 1 ], 'external_next_title: the daemon streaming the next title counts');
+    $client->{psong} = $client->{ssong} = $daemon;
+    is_deeply($active->(), [ 1, 1 ], 'daemon_title_is_live: unchanged');
+
+    my $halt = sub {
+        my ($playing, $streaming, $ts) = @_;
+        @WARNS = (); @EVENTS = ();
+        $client->{exec} = []; $client->{brief} = [];
+        $client->{psong} = $playing; $client->{ssong} = $streaming;
+        Plugins::SpotOn::Unified::DaemonManager::_onAudioKeyHalt(Helper12->new($mac), marker($ts, 5));
+        return [ map { "@$_" } @{ $client->{exec} } ];
+    };
+    is_deeply($halt->($external, $external, '11:00:00'), [], 'halt_external_keeps_playing: a late refused-keys line does not stop it');
+    is_deeply($halt->($daemon, $daemon, '11:00:10'), ['stop'], 'halt_daemon_title: stopped as before');
+    is_deeply($halt->($daemon, $external, '11:00:20'), ['stop'], 'halt_external_prefetched: the daemon title that plays is still stopped');
+}
+
 done_testing();

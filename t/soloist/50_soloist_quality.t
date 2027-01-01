@@ -1682,7 +1682,7 @@ subtest 'ca5-2: onDaemonReady alone posts nothing (not logged in yet); the logge
     is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'a further daemon start sends zero requests');
 };
 
-subtest 'ca5-3: (D-12) verified paired -> no request from onDaemonReady or onLoginFlank, even if the server changed' => sub {
+subtest 'ca5-3: (gh254) a verified paired player restarts: onDaemonReady posts nothing, the flank writes the wish once, also over an app choice' => sub {
     reset_all();
     my $mac = '00:AA:CA:03:00:01';
     write_device_id($mac);
@@ -1697,11 +1697,24 @@ subtest 'ca5-3: (D-12) verified paired -> no request from onDaemonReady or onLog
 
     Slim::Networking::SimpleAsyncHTTP::reset_stub();
     $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(2);    # the app changed it meanwhile
+    @Slim::Networking::SimpleAsyncHTTP::read_queue = (build_content(5));    # the read-back after our write
     $Q->onDaemonReady($mac);
-    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'onDaemonReady sends zero requests once verified paired');
-    $Q->onLoginFlank($mac) if $Q->can('onLoginFlank');
-    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'onLoginFlank sends zero requests once verified paired');
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'onDaemonReady sends zero requests');
+    is($prefs->client($client)->get('soloistQualityPending'), 1, 'onDaemonReady re-opens the reconcile');
+
+    $Q->onLoginFlank($mac);
+    assert_cb_ok('ca5-3 (new daemon start)');
+    my ($r, $w) = req_counts();
+    is($w, 1, 'the flank writes exactly once');
+    is($r, 1, 'one read-back');
+    my ($write) = grep { $_->{url} =~ m{/WriteDeviceValue$} } @Slim::Networking::SimpleAsyncHTTP::requests;
+    is(($write || {})->{body}, $Q->_encodeWrite(vdev($client), 'player-ca5-3', 5), 'it writes the wish, over the app choice');
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'the read-back closes it');
     is($prefs->get('soloistQuality'), 5, 'the global pref is still 5');
+
+    @Slim::Networking::SimpleAsyncHTTP::requests = ();
+    $Q->onLoginFlank($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'a further flank of the same daemon start sends zero requests');
 };
 
 subtest 'ca5-4: a persistently rejecting device is retried at most RECONCILE_REJECT_CAP times, prefs untouched' => sub {
@@ -2750,6 +2763,362 @@ subtest 'ca5-36: (R4 WR-02) a token failure that is NOT transient stays no_token
         is($Q->_unreachableTriesFor($mac), undef, "$label: no retry budget used");
         is($Q->noticeFor($mac)->{kind}, 'no_token', "$label: the notice stays no_token");
     }
+};
+
+# ============================================================
+# GH #254 (quick 261231-0q5): every daemon start re-opens the reconcile, so the
+# logged_in flank writes the wished level once per daemon start (user decision
+# 2026-12-30). A level chosen in the Spotify app is replaced once per start.
+# ============================================================
+
+# gh254_player($mac, $uuid, $name, $verified) -- paired player, global level 5;
+# $verified: verified by an earlier daemon start (persisted prefs).
+sub gh254_player {
+    my ($mac, $uuid, $name, $verified) = @_;
+    write_device_id($mac, $uuid);
+    pair_device($mac);
+    my $client = MockClient->new($mac, $name);
+    $prefs->set('soloistQuality', 5);
+    if ($verified) {
+        $prefs->client($client)->set('soloistQualityVerifiedPaired', $uuid);
+        $prefs->client($client)->set('soloistQualityPending', 0);
+        $prefs->client($client)->set('soloistQualityInitialised', 1);
+    }
+    return $client;
+}
+
+subtest 'gh254-1: LMS restart: a player verified in an earlier LMS run gets exactly one write from its first flank' => sub {
+    reset_all();
+    my $mac = '00:AA:25:41:00:01';
+    my $client = gh254_player($mac, $UA, 'p-gh254-1', 1);
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);
+
+    $Q->onDaemonReady($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'onDaemonReady posts nothing');
+    is($prefs->client($client)->get('soloistQualityPending'), 1, 'and re-opens the reconcile');
+
+    $Q->onLoginFlank($mac);
+    assert_cb_ok('gh254-1');
+    my ($r, $w) = req_counts();
+    is($r, 1, 'one read-back');
+    is($w, 1, 'one write');
+    is(((writes_to($UA))[0] || {})->{body}, $Q->_encodeWrite($UA, 'p-gh254-1', 5), 'the write carries the wished level');
+    is(scalar(@Plugins::SpotOn::API::SpClient::gate_calls), 2, 'both requests go through the spclient gate');
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'closed');
+    is($prefs->client($client)->get('soloistQualityVerifiedPaired'), $UA, 'VerifiedPaired carries the device id');
+};
+
+subtest 'gh254-2: backend Soloist -> librespot -> Soloist: the new daemon start writes once, repeated flanks of that start write nothing' => sub {
+    reset_all();
+    my $mac = '00:AA:25:42:00:01';
+    my $client = gh254_player($mac, $UA, 'p-gh254-2', 0);
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);
+
+    $Q->onDaemonReady($mac);
+    $Q->onLoginFlank($mac);
+    is(scalar(writes_to($UA)), 1, 'precondition: the first daemon start writes once');
+    is($prefs->client($client)->get('soloistQualityVerifiedPaired'), $UA, 'precondition: verified');
+
+    Slim::Networking::SimpleAsyncHTTP::reset_stub();
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);
+    $prefs->set('backend', 'librespot');
+    $Q->onLoginFlank($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'librespot backend: no request');
+
+    $prefs->set('backend', 'soloist');
+    $Q->onDaemonReady($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'back on soloist: onDaemonReady posts nothing');
+    is($prefs->client($client)->get('soloistQualityPending'), 1, 'and re-opens the reconcile');
+    $Q->onLoginFlank($mac);
+    assert_cb_ok('gh254-2');
+    is(scalar(writes_to($UA)), 1, 'the new daemon start writes once');
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'closed');
+
+    @Slim::Networking::SimpleAsyncHTTP::requests = ();
+    $Q->onLoginFlank($mac);
+    $Q->onLoginFlank($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'further flanks of the same start send nothing');
+};
+
+subtest 'gh254-3: three verified players start together: one Quality request in flight at a time, each written exactly once' => sub {
+    reset_all();
+    my $UC = '33333333-3333-4333-8333-333333333333';
+    my @uuids = ($UA, $UB, $UC);
+    my (@macs, @clients);
+    for my $n (1 .. 3) {
+        my $mac = "00:AA:25:43:00:0$n";
+        push @macs, $mac;
+        push @clients, gh254_player($mac, $uuids[$n - 1], "p-gh254-3-$n", 1);
+    }
+    @Slim::Networking::SimpleAsyncHTTP::read_queue = map { build_content(5) } 1 .. 3;
+    $Slim::Networking::SimpleAsyncHTTP::defer = 1;
+
+    $Q->onDaemonReady($_) for @macs;
+    $Q->onLoginFlank($_)  for @macs;
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::pending), 1, 'exactly one request in flight after three flanks');
+
+    my $answered = 0;
+    while (Slim::Networking::SimpleAsyncHTTP::complete_next()) {
+        $answered++;
+        last if $answered > 40;
+        ok(scalar(@Slim::Networking::SimpleAsyncHTTP::pending) <= 1, "after answer $answered at most one request is in flight");
+    }
+    is(scalar(writes_to($_)), 1, "exactly one write for $_") for @uuids;
+    is($Plugins::SpotOn::API::SpClient::max_inflight, 1, 'the gate never held two Quality requests at once');
+    is($prefs->client($_)->get('soloistQualityPending'), 0, 'closed for ' . $_->name) for @clients;
+};
+
+subtest 'gh254-4: a failing write after a daemon start is retried at most three times (60/300/900 s), then it stops' => sub {
+    reset_all();
+    my $mac = '00:AA:25:44:00:01';
+    my $client = gh254_player($mac, $UA, 'p-gh254-4', 1);
+    $Slim::Networking::SimpleAsyncHTTP::write_mode  = 'error';
+    $Slim::Networking::SimpleAsyncHTTP::write_error = 'Connection refused';
+
+    # the delivered-format net (FormatGuard): every title ended comes in below
+    # the setting (level 5, Vorbis 160k delivered)
+    require Plugins::SpotOn::Soloist::DeliveredFormat;
+    require Plugins::SpotOn::Soloist::FormatGuard;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::DeliveredFormat::deliveredFor = sub { return { codec => 'vorbis', bitrate => 160000 } };
+    my $n = 0;
+    my $title = sub { return Plugins::SpotOn::Soloist::FormatGuard->observe($mac, 'spotify:track:gh254t' . ++$n) };
+
+    $Q->onDaemonReady($mac);
+    Slim::Utils::Timers::reset_timers();
+    $Slim::Utils::Timers::hold_min = 900;    # the last retry has not fired yet
+    $Q->onLoginFlank($mac);
+    is($title->(), 'pending', 'while a retry is still to come the net stays neutral');
+    $Slim::Utils::Timers::hold_min = undef;
+    $_->() for splice(@Slim::Utils::Timers::held);    # the last retry fires
+    assert_cb_ok('gh254-4');
+    my (undef, $w) = req_counts();
+    is($w, 1 + 3, 'one write after the flank plus three retries');
+    is_deeply([ @Slim::Utils::Timers::scheduled ], [ $SETTLE, @UNREACH ],
+        'timers: the settle wait, then exactly the three retry waits');
+    is(scalar(@Plugins::SpotOn::API::SpClient::gate_calls), 4, 'every write goes through the spclient gate');
+    is($prefs->client($client)->get('soloistQualityPending'), 1, 'Pending stays set');
+
+    # a new daemon start is neutral again until its own write chain has ended
+    $Q->onDaemonReady($mac);
+    is($title->(), 'pending', 'new daemon start: neutral again');
+    $Q->onLoginFlank($mac);
+    (undef, $w) = req_counts();
+    is($w, 8, 'its flank writes and fails with the same retries');
+
+    # after the last failed retry the net acts as before: read-back, one rewrite
+    $Slim::Networking::SimpleAsyncHTTP::write_mode = 'success';
+    @Slim::Networking::SimpleAsyncHTTP::requests   = ();
+    @Slim::Networking::SimpleAsyncHTTP::read_queue = (build_content(5), build_content(5));
+    is_deeply([ map { $title->() } 1 .. 3 ], [ 'below', 'below', 'warn' ], 'three titles below the setting are counted');
+    assert_cb_ok('gh254-4 (net)');
+    my ($r2, $w2) = req_counts();
+    is($w2, 1, 'the net writes the level once');
+    is($r2, 2, 'read-back before and after the rewrite');
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'the verified rewrite closes the reconcile');
+};
+
+subtest 'gh254-5: guards after a daemon start: a capped player and a player without a logged-in daemon of its own get no request' => sub {
+    reset_all();
+    my $capped = '00:AA:25:45:00:01';
+    my $c1 = gh254_player($capped, $UA, 'p-gh254-5-capped', 1);
+    $prefs->client($c1)->set('soloistQualityRejectCount', $CAP);
+    my $out = '00:AA:25:45:00:02';
+    gh254_player($out, $UB, 'p-gh254-5-out', 1);
+    set_login($out, 'out');
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);
+
+    for my $mac ($capped, $out) {
+        $Q->onDaemonReady($mac);
+        $Q->onLoginFlank($mac);
+    }
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::requests), 0, 'no request for either player');
+};
+
+subtest 'gh254-6: a read-back that answers after the next daemon start leaves that start open; its flank writes again' => sub {
+    reset_all();
+    my $mac = '00:AA:25:46:00:01';
+    my $client = gh254_player($mac, $UA, 'p-gh254-6', 1);
+    @Slim::Networking::SimpleAsyncHTTP::read_queue = (build_content(5), build_content(5));
+    $Slim::Networking::SimpleAsyncHTTP::defer = 1;
+
+    $Q->onDaemonReady($mac);
+    $Q->onLoginFlank($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::pending), 1, 'the write is in flight');
+    is(scalar(writes_to($UA)), 1, 'one write sent');
+
+    Slim::Networking::SimpleAsyncHTTP::complete_next();    # the write answers, the read-back goes out
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::pending), 1, 'the read-back is in flight');
+    my ($r) = req_counts();
+    is($r, 1, 'one read-back sent');
+
+    $Q->onDaemonReady($mac);    # the daemon restarted while the read-back was on its way
+    set_login($mac, 'out');     # the new daemon is not logged in yet
+    Slim::Networking::SimpleAsyncHTTP::complete_next();    # the read-back answers 5
+    is($prefs->client($client)->get('soloistQualityPending'), 1, 'the new daemon start stays open');
+    is(scalar(writes_to($UA)), 1, 'no write while the new daemon is not logged in yet');
+
+    set_login($mac, 'own');     # the new daemon logs in
+    $Q->onLoginFlank($mac);
+    my $guard = 0;
+    while (Slim::Networking::SimpleAsyncHTTP::complete_next()) { last if ++$guard > 20; }
+    is(scalar(writes_to($UA)), 2, 'the flank of the new start writes again');
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'and closes it');
+};
+
+subtest 'gh254-7: (99.1-06 A2-WR-1) the flank of the next daemon start, swallowed by the queue dedupe while the old run was in flight, still gets its own write' => sub {
+    reset_all();
+    my $mac = '00:AA:25:47:00:01';
+    my $client = gh254_player($mac, $UA, 'p-gh254-7', 1);
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);    # every read-back answers 5
+    $Slim::Networking::SimpleAsyncHTTP::defer = 1;
+
+    $Q->onDaemonReady($mac);
+    $Q->onLoginFlank($mac);
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::pending), 1, 'start 1: the write is in flight');
+    Slim::Networking::SimpleAsyncHTTP::complete_next();    # the write answers, the read-back goes out
+
+    $Q->onDaemonReady($mac);    # the daemon restarted while the run of start 1 is in flight
+    $Q->onLoginFlank($mac);     # the new daemon logs in; its attempt meets the dedupe mark
+    is(scalar(writes_to($UA)), 1, 'precondition: one write so far');
+    is(scalar(@Slim::Networking::SimpleAsyncHTTP::pending), 1, 'precondition: the flank of start 2 queued no request');
+
+    Slim::Networking::SimpleAsyncHTTP::complete_next();    # the stale read-back of start 1 answers 5
+    my $guard = 0;
+    while (Slim::Networking::SimpleAsyncHTTP::complete_next()) { last if ++$guard > 20; }
+
+    assert_cb_ok('gh254-7');
+    is(scalar(writes_to($UA)), 2, 'start 2 gets its own write');
+    is(((writes_to($UA))[1] || {})->{body}, $Q->_encodeWrite($UA, 'p-gh254-7', 5), 'the second write carries the wished level');
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'its read-back closes start 2');
+    is($prefs->client($client)->get('soloistQualityVerifiedPaired'), $UA, 'VerifiedPaired carries the device id');
+    is(scalar(@Plugins::SpotOn::API::SpClient::gate_calls), 4, 'both writes and both read-backs go through the spclient gate');
+};
+
+subtest 'gh254-8: (99.1-06 A2-IN-1) a queued attempt dequeued while the daemon is not logged in posts nothing; the flank of the new daemon writes once' => sub {
+    reset_all();
+    my ($mA, $mB) = ('00:AA:25:48:00:01', '00:AA:25:48:00:02');
+    gh254_player($mA, $UA, 'p-gh254-8-a', 1);
+    my $clientB = gh254_player($mB, $UB, 'p-gh254-8-b', 1);
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);
+    $Slim::Networking::SimpleAsyncHTTP::defer = 1;
+
+    $Q->onDaemonReady($mA);
+    $Q->onDaemonReady($mB);
+    $Q->onLoginFlank($mA);
+    $Q->onLoginFlank($mB);
+    is(scalar(writes_to($UB)), 0, 'precondition: B waits behind A');
+
+    $Q->onDaemonReady($mB);    # B's daemon restarted while B waits in the queue
+    set_login($mB, 'out');     # and is not logged in yet
+    Slim::Networking::SimpleAsyncHTTP::complete_next() for 1 .. 2;    # A's write, then A's read-back: B is dequeued
+    is(scalar(writes_to($UB)), 0, 'no write to B while its daemon is not logged in');
+    my @l = log_lines(qr/^SpotOn quality reconcile \(mac=\Q$mB\E\): .* -> skipped_no_login$/);
+    is(scalar(@l), 1, "one 'skipped_no_login' line for B")
+        or diag(join "\n", @Slim::Utils::Log::logged);
+
+    set_login($mB, 'own');
+    my $guard = 0;
+    while (Slim::Networking::SimpleAsyncHTTP::complete_next()) { last if ++$guard > 20; }
+    my $before = scalar(writes_to($UB));
+    $Q->onLoginFlank($mB);
+    $guard = 0;
+    while (Slim::Networking::SimpleAsyncHTTP::complete_next()) { last if ++$guard > 20; }
+    is(scalar(writes_to($UB)) - $before, 1, 'the flank of the new daemon writes once');
+    is($prefs->client($clientB)->get('soloistQualityPending'), 0, 'and closes B');
+    is(scalar(writes_to($UA)), 1, 'A was written once');
+    assert_cb_ok('gh254-8');
+};
+
+subtest 'gh254-9: (99.1-06 A2-IN-2) a settings change after a failed flank chain makes the net neutral again, client and global scope' => sub {
+    require Plugins::SpotOn::Soloist::DeliveredFormat;
+    require Plugins::SpotOn::Soloist::FormatGuard;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::DeliveredFormat::deliveredFor = sub { return { codec => 'vorbis', bitrate => 160000 } };
+
+    my $n = 0;
+    for my $scope ('client', 'global') {
+        reset_all();
+        my $mac = sprintf('00:AA:25:49:00:%02X', ++$n);
+        my $client = gh254_player($mac, $UA, "p-gh254-9-$scope", 1);
+        $Slim::Networking::SimpleAsyncHTTP::write_mode  = 'error';
+        $Slim::Networking::SimpleAsyncHTTP::write_error = 'Connection refused';
+        my $t = 0;
+        my $title = sub { return Plugins::SpotOn::Soloist::FormatGuard->observe($mac, 'spotify:track:gh2549t' . ++$t) };
+
+        $Q->onDaemonReady($mac);
+        $Q->onLoginFlank($mac);    # no hold: the write and its three retries fail at once
+        is($Q->netOpen($mac), 1, "$scope: precondition: the flank chain failed for good");
+
+        # the user saves level 4 while the server is still unreachable
+        if ($scope eq 'client') {
+            $prefs->client($client)->set('soloistQuality', 4);
+            $Q->applyChange(scope => 'client', client => $client, level => 4);
+        }
+        else {
+            $prefs->set('soloistQuality', 4);
+            $Q->applyChange(scope => 'global', level => 4);
+        }
+        is($prefs->client($client)->get('soloistQualityPending'), 1, "$scope: the failed change leaves the reconcile open");
+        is($Q->netOpen($mac), 0, "$scope: the pending change makes the net neutral again");
+        is($title->(), 'pending', "$scope: a title is neutral while the change is pending");
+    }
+};
+
+subtest 'gh254-10: (99.1-06 A2-IN-3) a later flank of the same daemon start makes the net neutral while its own retries run' => sub {
+    reset_all();
+    my $mac = '00:AA:25:4A:00:01';
+    gh254_player($mac, $UA, 'p-gh254-10', 1);
+    $Slim::Networking::SimpleAsyncHTTP::write_mode  = 'error';
+    $Slim::Networking::SimpleAsyncHTTP::write_error = 'Connection refused';
+
+    require Plugins::SpotOn::Soloist::DeliveredFormat;
+    require Plugins::SpotOn::Soloist::FormatGuard;
+    no warnings 'redefine';
+    local *Plugins::SpotOn::Soloist::DeliveredFormat::deliveredFor = sub { return { codec => 'vorbis', bitrate => 160000 } };
+    my $n = 0;
+    my $title = sub { return Plugins::SpotOn::Soloist::FormatGuard->observe($mac, 'spotify:track:gh25410t' . ++$n) };
+
+    $Q->onDaemonReady($mac);
+    $Q->onLoginFlank($mac);    # the chain fails at once
+    is($Q->netOpen($mac), 1, 'precondition: the flank chain failed for good');
+
+    $Slim::Utils::Timers::hold_min = 60;    # the retries of the next flank have not fired
+    $Q->onLoginFlank($mac);                 # a re-login of the same daemon
+    is($Q->netOpen($mac), 0, 'the later flank makes the net neutral again');
+    is($title->(), 'pending', 'a title is neutral while its retries run');
+    is(scalar(@Slim::Utils::Timers::held), 1, 'one retry of the new chain is still to come');
+    $Slim::Utils::Timers::hold_min = undef;
+};
+
+subtest 'gh254-11: (99.1-06 A2-IN-3) the final failure of an old run after a new daemon start does not open the net for the new start; the new start is attempted again' => sub {
+    reset_all();
+    my $mac = '00:AA:25:4B:00:01';
+    my $client = gh254_player($mac, $UA, 'p-gh254-11', 1);
+    $Plugins::SpotOn::API::Login5::mock_fail_reason = 'invalid_credentials';    # no retry (ca5-36)
+    $Plugins::SpotOn::API::SpClient::gate_mode = 'hold';
+
+    $Q->onDaemonReady($mac);
+    $Q->onLoginFlank($mac);
+    is(scalar(@Plugins::SpotOn::API::SpClient::held), 1, 'the write of start 1 waits in the gate');
+
+    $Q->onDaemonReady($mac);
+    $Q->onLoginFlank($mac);    # the new daemon logs in; its attempt meets the dedupe mark
+    is(scalar(@Plugins::SpotOn::API::SpClient::held), 1, 'precondition: still one held request');
+
+    Plugins::SpotOn::API::SpClient::release_held();    # start 1's write fails with no_token
+    is($Q->netOpen($mac), 0, 'the old failure does not open the net for start 2');
+    is(scalar(@Plugins::SpotOn::API::SpClient::held), 1, 'start 2 is attempted again, its write waits in the gate');
+    is(scalar(@Plugins::SpotOn::API::SpClient::gate_calls), 2, 'both writes go through the spclient gate');
+
+    $Plugins::SpotOn::API::Login5::mock_fail_reason = undef;
+    $Plugins::SpotOn::API::SpClient::gate_mode = 'pass';
+    $Slim::Networking::SimpleAsyncHTTP::read_content = build_content(5);
+    Plugins::SpotOn::API::SpClient::release_held();
+    is($prefs->client($client)->get('soloistQualityPending'), 0, 'start 2 is written and closed');
+    is(scalar(writes_to($UA)), 1, 'one write over HTTP: the write without a token sent none');
+    is(scalar(@Plugins::SpotOn::API::SpClient::gate_calls), 3, 'the read-back goes through the spclient gate too');
+    assert_cb_ok('gh254-11');
 };
 
 # ============================================================

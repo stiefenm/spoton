@@ -109,6 +109,7 @@ END
 package Plugins::SpotOn::Plugin;
 use constant SPOTON_CACHE_VERSION => 4;
 sub _pluginDataFor { return 'test-basedir' }
+sub _getAccountId { return '' }   # 99-03: getNextTrack asks it for an episode URL (no account, no lock record)
 1;
 END
 );

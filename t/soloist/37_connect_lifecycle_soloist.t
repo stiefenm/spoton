@@ -789,6 +789,8 @@ for my $name (qw(_liveCaps _itemUri _itemUrl _playUrlFor bindConnectClaim _accou
 }
 my ($hang_src) = slurp("$project_dir/Plugins/SpotOn/Plugin.pm") =~ /(sub _prefetchHangCheck \{.*?\n\})\n/s;
 $src3{_prefetchHangCheck} = $hang_src;
+# 99.1-04 A1-CR-1: the hang check leaves a song handed to LMS alone; the real helper comes along
+($src3{_handedToLms}) = slurp("$project_dir/Plugins/SpotOn/Plugin.pm") =~ /(sub _handedToLms \{.*?\n\})\n/s;
 my @missing3 = grep { !defined $src3{$_} } sort keys %src3;
 my $h3 = !@missing3 && eval(
     "package Test::RoleHarness3;\n"

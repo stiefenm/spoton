@@ -1195,16 +1195,26 @@ sub deviceNameForClient {
     return substr($client->name, 0, 60);
 }
 
+# _handedToLms($song) -> 1 for an episode handed to LMS (99.1-03): LMS plays the
+# publisher's stream, no daemon serves it (99.1-04 A1-WR-4)
+sub _handedToLms {
+    my ($song) = @_;
+    return $song && $song->can('pluginData') && $song->pluginData('externalStream') ? 1 : 0;
+}
+
+# _daemonServes($song) -> 1 for a SpotOn title whose audio comes from the daemon
+sub _daemonServes {
+    my ($song) = @_;
+    return 0 unless $song && !_handedToLms($song);
+    return (($song->track->url // '') =~ /^spoton/) ? 1 : 0;
+}
+
 # WR-01: live LMS-side check as primary signal, health snapshot as fallback.
 # _lastHealthSession is polled only every ~60s and absent for young daemons,
 # so relying on it alone leaves a window where sync changes kill active streams.
 sub _isStreamActive {
     my ($class, $helper, $client) = @_;
-    if ($client && $client->isPlaying
-        && $client->playingSong
-        && ($client->playingSong->track->url // '') =~ /^spoton/) {
-        return 1;
-    }
+    return 1 if $class->_isLivePlayback($client);
     my $health = $helper->_lastHealthSession or return 0;
     return 0 unless defined $health->{idle_secs};
     return 0 if time() - ($health->{checked_at} // 0) > 120;
@@ -1219,9 +1229,11 @@ sub _isStreamActive {
 # combined answer.
 sub _isLivePlayback {
     my ($class, $client) = @_;
-    return 1 if $client && $client->isPlaying
-        && $client->playingSong
-        && ($client->playingSong->track->url // '') =~ /^spoton/;
+    return 0 unless $client && $client->isPlaying;
+    my $song = $client->playingSong or return 0;
+    return 1 if _daemonServes($song);
+    # behind an episode handed to LMS the daemon can already stream the next title
+    return 1 if _handedToLms($song) && $client->can('streamingSong') && _daemonServes(scalar $client->streamingSong);
     return 0;
 }
 
@@ -3601,7 +3613,9 @@ sub _onAudioKeyHalt {
     # Connect.pm _playsOwnLiveConnectStream reads it, so the streamUrl decides.
     my $url = $client ? eval {
         my $song = $client->streamingSong || $client->playingSong;
-        return undef unless $song;
+        # an episode handed to LMS is not the daemon's: judge the title the daemon serves
+        $song = $client->playingSong if _handedToLms($song);
+        return undef unless $song && !_handedToLms($song);
         my $streamUrl = $song->can('streamUrl') ? ($song->streamUrl || '') : '';
         return $streamUrl if $streamUrl =~ m{^spoton://(?:track|episode):};
         my $track = $song->track;

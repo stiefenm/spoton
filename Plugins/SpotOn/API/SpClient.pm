@@ -55,6 +55,9 @@ use constant TRACK_META_RETRY_DELAYS => [1, 3];
 use constant TRACK_BATCH_SIZE        => 200;
 use constant EXTMETA_PATH            => 'extended-metadata/v0/extended-metadata';
 use constant EXTMETA_KIND_TRACK_V4   => 10;   # extension_kind.proto: ARTIST_V4=8 ALBUM_V4=9 TRACK_V4=10
+use constant EXTMETA_KIND_EPISODE_V4 => 12;   # 99.1-03: the Episode message (audio files 12, external_url 83)
+use constant EPISODE_EXTERNAL_TTL    => 3600; # 99.1-03: lookup cache, also for "not external" (CLAUDE.md: metadata)
+use constant EPISODE_EXTERNAL_URL_MAX => 2048;
 # 79-27 (D-19): a metadata/4/track entry lives 90 days. The expiry is ABSOLUTE (time() + 90 days):
 # Slim::Utils::DbCache::_canonicalize_expiration_time (DbCache.pm:214) reads any number above 2592000 as a
 # unix time, so a numeric TTL of 7776000 would expire in 1970. A hit older than 30 days (the DbCache
@@ -1732,6 +1735,151 @@ sub getEpisode {
     });
 }
 
+# getEpisodeExternalUrl($class, $accountId, $episodeId, $cb, $playerId) -- 99.1-03 (D-30, D-35)
+# $cb->($publisherUrl) for an episode hosted outside Spotify, else $cb->(undef). External: the
+# Episode message (extended-metadata, EPISODE_V4) has no audio file (field 12) and its
+# external_url (field 83) passes _externalUrlAccepted. The answer is cached per episode, '' for
+# not external; errors, timeouts and non-2xx answers are not cached and count as not external.
+# The callback fires exactly once.
+sub getEpisodeExternalUrl {
+    my ($class, $accountId, $episodeId, $cb, $playerId) = @_;
+    my $who = $playerId ? " ($playerId)" : '';   # which player asked: the verdict lines of two players mix
+
+    my $fired = 0;
+    my $answer = sub { return if $fired++; $cb->(@_) };
+
+    unless ($class->_hasLogin5Creds($accountId)) {
+        $log->warn('SpClient: external episode lookup ' . ($episodeId // '') . ": failed (reason no_credentials)$who");
+        $answer->(undef);
+        return;
+    }
+    unless ($class->idToHex($episodeId)) {
+        my $safe = ($episodeId // '') =~ /\A[A-Za-z0-9]{1,40}\z/ ? $episodeId : '?';
+        $log->warn("SpClient: external episode lookup $safe: failed (reason invalid_id)$who");
+        $answer->(undef);
+        return;
+    }
+
+    my $key    = "spoton_episode_external_$episodeId";
+    my $cached = $cache->get($key);
+    if (defined $cached) {
+        if (length $cached) {
+            main::INFOLOG && $log->info("SpClient: external episode lookup $episodeId: external (host "
+                . _urlHost($cached) . ", source cache)$who");
+            $answer->($cached);
+        }
+        else {
+            main::INFOLOG && $log->info("SpClient: external episode lookup $episodeId: not external (reason cached, source cache)$who");
+            $answer->(undef);
+        }
+        return;
+    }
+
+    my $query = Plugins::SpotOn::API::ProtobufLite::encode_field(1, 0, EXTMETA_KIND_EPISODE_V4);
+    my $body  = Plugins::SpotOn::API::ProtobufLite::encode_field(2, 2,
+        Plugins::SpotOn::API::ProtobufLite::encode_field(1, 2, "spotify:episode:$episodeId")
+      . Plugins::SpotOn::API::ProtobufLite::encode_field(2, 2, $query));
+
+    my $failed = sub {
+        my ($reason) = @_;
+        $log->warn("SpClient: external episode lookup $episodeId: failed (reason $reason)$who");
+        $answer->(undef);
+    };
+
+    $class->_request('post', EXTMETA_PATH, {
+        _accountId   => $accountId,
+        _accept      => PROTOBUF_CONTENT_TYPE,
+        _contentType => PROTOBUF_CONTENT_TYPE,
+        _body        => $body,
+        _raw         => 1,
+        _noCache     => 1,   # the lookup cache above is this path's cache
+    }, sub {
+        my ($raw, $err) = @_;
+        eval {
+            if ($err) {
+                $failed->('request_error');
+            }
+            else {
+                my ($url, $why, $reason) = $class->_decodeEpisodeExternal($raw, $episodeId);
+                if (defined $why) {
+                    $failed->($why);
+                }
+                else {
+                    $cache->set($key, $url // '', EPISODE_EXTERNAL_TTL);
+                    if (defined $url) {
+                        main::INFOLOG && $log->info("SpClient: external episode lookup $episodeId: external (host "
+                            . _urlHost($url) . ", source request)$who");
+                    }
+                    else {
+                        main::INFOLOG && $log->info("SpClient: external episode lookup $episodeId: not external (reason $reason, source request)$who");
+                    }
+                    $answer->($url);
+                }
+            }
+            1;
+        } or do {
+            # a die before the callback answers it; a die from inside it fires nothing more
+            $failed->('undecodable') unless $fired;
+        };
+    });
+}
+
+# _decodeEpisodeExternal($class, $raw, $episodeId) -> ($url, undef, $reason) for a readable answer
+# ($url undef: not external, $reason says why), or (undef, $failure) for an answer that says nothing.
+# Same walk as _decodeExtendedTracks.
+sub _decodeEpisodeExternal {
+    my ($class, $raw, $episodeId) = @_;
+    return (undef, 'undecodable') unless defined $raw && length $raw;
+
+    my $top = Plugins::SpotOn::API::ProtobufLite::parse_fields($raw) or return (undef, 'undecodable');
+
+    for my $arrBytes (@{ $top->{2} || [] }) {
+        my $arr = Plugins::SpotOn::API::ProtobufLite::parse_fields($arrBytes) or return (undef, 'undecodable');
+        for my $dataBytes (@{ $arr->{3} || [] }) {
+            my $e = Plugins::SpotOn::API::ProtobufLite::parse_fields($dataBytes) or return (undef, 'undecodable');
+            my $uri = Plugins::SpotOn::API::ProtobufLite::field_first($e, 2);
+            next unless defined $uri && $uri eq "spotify:episode:$episodeId";
+
+            if (defined(my $hdrBytes = Plugins::SpotOn::API::ProtobufLite::field_first($e, 1))) {
+                my $hdr    = Plugins::SpotOn::API::ProtobufLite::parse_fields($hdrBytes);
+                my $status = $hdr ? Plugins::SpotOn::API::ProtobufLite::field_first($hdr, 1) : undef;
+                return (undef, "entity_status_$status") if defined $status && ($status < 200 || $status > 299);
+            }
+
+            my $anyBytes = Plugins::SpotOn::API::ProtobufLite::field_first($e, 3);
+            return (undef, 'undecodable') unless defined $anyBytes;
+            my $any = Plugins::SpotOn::API::ProtobufLite::parse_fields($anyBytes) or return (undef, 'undecodable');
+            my $msgBytes = Plugins::SpotOn::API::ProtobufLite::field_first($any, 2);
+            return (undef, 'undecodable') unless defined $msgBytes;
+            my $msg = Plugins::SpotOn::API::ProtobufLite::parse_fields($msgBytes) or return (undef, 'undecodable');
+
+            # Spotify's own audio files win over an external_url
+            return (undef, undef, 'spotify_audio') if $msg->{12};
+            my $url = Plugins::SpotOn::API::ProtobufLite::field_first($msg, 83);
+            return (undef, undef, 'no_external_url') unless defined $url && length $url;
+            return (undef, undef, 'invalid_url') unless _externalUrlAccepted($url);
+            return ($url, undef, undef);
+        }
+    }
+    return (undef, 'no_entity');
+}
+
+# _externalUrlAccepted($value) -- the publisher URL LMS may open: http or https, no white space
+# or control character, at most EPISODE_EXTERNAL_URL_MAX characters
+sub _externalUrlAccepted {
+    my ($value) = @_;
+    return 0 unless defined $value && length($value) <= EPISODE_EXTERNAL_URL_MAX;
+    return $value =~ m{\Ahttps?://[^\s\x00-\x1f\x7f]+\z}i ? 1 : 0;
+}
+
+# _urlHost($url) -- the only part of a publisher URL that goes into a log line
+sub _urlHost {
+    my ($url) = @_;
+    my $host = eval { require URI; URI->new($url)->host };
+    # URI->host decodes percent escapes: only what a host name or an address is made of reaches a log line
+    return defined $host && $host =~ /\A[A-Za-z0-9._\-\[\]:]+\z/ ? $host : 'unknown';
+}
+
 # getShow($class, $accountId, $showId, $cb)
 # $cb->(\%show) or $cb->(undef, \%err) per _pfFacadeError. The kind ('podcast' | 'audiobook') rides in the hash and is
 # cached separately for getShowEpisodes.
@@ -1862,7 +2010,7 @@ sub search {
 sub _searchDegraded {
     my ($class, $accountId, $params, $cb) = @_;
 
-    my %key = (track => 'tracks', album => 'albums', artist => 'artists', playlist => 'playlists', show => 'shows', episode => 'episodes');
+    my %key = (track => 'tracks', album => 'albums', artist => 'artists', playlist => 'playlists', show => 'shows', episode => 'episodes', audiobook => 'audiobooks');
     my (@types, %seen);
     for my $t (split /,/, ($params->{type} // '')) {
         $t =~ s/\A\s+|\s+\z//g;
@@ -2280,6 +2428,9 @@ sub getFollowedArtists {
     });
 }
 
+use constant KIND_PARTITION_TTL => 120;
+our %_kindPartition;   # 99-04: "accountId:kind" => { list, ts }, see getSavedShows ("our": test seam)
+
 # getSavedShows($class, $accountId, $params, $cb)
 # Same offset/limit contract as the other saved-collection feeds. Saved Shows
 # live under the collection/v2 set 'show' (S-07). The collection holds only the
@@ -2288,6 +2439,16 @@ sub getFollowedArtists {
 # rest. A show whose request fails keeps its slot as a minimal id/uri stub
 # (CR-01), so one broken show never hides the others and the slot count
 # survives (85-15, D-01).
+# params->{kind} 'audiobook' or 'podcast' (99-02, D-02) restricts the list to
+# that kind BEFORE it is sliced, so total, offset and limit count the kept
+# shows only. A show whose kind cannot be read counts as 'podcast'.
+# 99-04 (A1-WR-1): for 'audiobook' such a show may be a book. A reply with
+# other books then carries partial => 1, a reply without any is the lookup's
+# error. A show Spotify no longer has is not a book.
+# 99-04 (A1-WR-2): the kept list is remembered per account and kind for
+# KIND_PARTITION_TTL after it was last read. A later block (offset > 0) or a click
+# (params->{_keptKinds}) reads it, so a lookup that heals in between moves no
+# row. A listing from row 0 builds it anew.
 sub getSavedShows {
     my ($class, $accountId, $params, $cb) = @_;
     $params ||= {};
@@ -2298,6 +2459,52 @@ sub getSavedShows {
         main::INFOLOG && $log->info('SpClient: getSavedShows without stored credentials');
         $cb->(undef, { error => 'no_credentials' });
         return;
+    }
+
+    # $looked: id => the getShow answer (undef on failure) of the kind
+    # partition, so naming the slice sends no second request for it
+    my $name = sub {
+        my ($shows, $looked, $partial) = @_;
+        my %flag = $partial ? (partial => 1) : ();
+        my ($slice, $total) = $class->_sliceAsPage($shows, $offset, $limit);
+
+        unless (@$slice) {
+            $cb->({ items => [], total => $total, offset => $offset, limit => $limit, %flag });
+            return;
+        }
+
+        my @results   = (undef) x scalar(@$slice);
+        my $remaining = scalar @$slice;
+        for my $i (0 .. $#$slice) {
+            my $entry = $slice->[$i];
+            my ($id)  = ($entry->{uri} // '') =~ /^spotify:show:(.+)\z/;
+            my $stub  = { id => $id, uri => ($entry->{uri} // 'spotify:show:'), name => undef };
+            my $finish = sub {
+                my ($show) = @_;
+                $results[$i] = { added_at => $entry->{added_at}, show => ($show || $stub) };
+                $cb->({ items => \@results, total => $total, offset => $offset, limit => $limit, %flag })
+                    if --$remaining == 0;
+            };
+            if (!($id && $class->idToHex($id))) {
+                $finish->(undef);
+            } elsif (exists $looked->{$id}) {
+                $finish->($looked->{$id});
+            } else {
+                $class->getShow($accountId, $id, sub { $finish->($_[0]) });
+            }
+        }
+    };
+
+    my $partKey = $params->{kind} ? "$accountId:$params->{kind}" : undef;
+    if ($partKey) {
+        my $kept = $_kindPartition{$partKey};
+        if ($offset == 0 && !$params->{_keptKinds}) {
+            delete $_kindPartition{$partKey};
+        } elsif ($kept && time() - $kept->{ts} < KIND_PARTITION_TTL && $offset < @{ $kept->{list} }) {
+            $kept->{ts} = time();   # 99-04 (RR1-IN-1): the lifetime counts from the last read
+            $name->($kept->{list}, {});
+            return;
+        }
     }
 
     # WR-02: honor $params->{_noCache} (Plugin.pm:2088's call shape) --
@@ -2312,30 +2519,55 @@ sub getSavedShows {
         }
 
         my @showsOnly = grep { ($_->{uri} // '') =~ /^spotify:show:/ } @$list;
-        my ($slice, $total) = $class->_sliceAsPage(\@showsOnly, $offset, $limit);
 
-        unless (@$slice) {
-            $cb->({ items => [], total => $total, offset => $offset, limit => $limit });
+        unless ($partKey && @showsOnly) {
+            $name->(\@showsOnly, {});
             return;
         }
 
-        my @results   = (undef) x scalar(@$slice);
-        my $remaining = scalar @$slice;
-        for my $i (0 .. $#$slice) {
-            my $entry = $slice->[$i];
-            my ($id)  = ($entry->{uri} // '') =~ /^spotify:show:(.+)\z/;
-            my $stub  = { id => $id, uri => ($entry->{uri} // 'spotify:show:'), name => undef };
-            my $finish = sub {
-                my ($show) = @_;
-                $results[$i] = { added_at => $entry->{added_at}, show => ($show || $stub) };
-                $cb->({ items => \@results, total => $total, offset => $offset, limit => $limit })
-                    if --$remaining == 0;
+        # kind partition: the entries whose show is an audiobook (kind
+        # 'audiobook') or is not known to be one (any other kind), in
+        # collection order. A show with a cached kind (30 d) costs no request;
+        # the others are read through getShow, so Pathfinder's queue throttles
+        # them.
+        my $wantBooks = $params->{kind} eq 'audiobook';
+        my @kinds;
+        my %looked;
+        my $unread;   # the error of a kind lookup that told nothing
+        my $pending = scalar @showsOnly;
+        for my $i (0 .. $#showsOnly) {
+            my $known = sub {
+                $kinds[$i] = $_[0];
+                return if --$pending;
+                my @kept = map  { $showsOnly[$_] }
+                           grep { (($kinds[$_] // '') eq 'audiobook') == $wantBooks } 0 .. $#showsOnly;
+                my $partial = ($wantBooks && $unread) ? 1 : 0;
+                if ($partial && !@kept) {
+                    $cb->(undef, $unread);
+                    return;
+                }
+                $_kindPartition{$partKey} = { list => \@kept, ts => time() };
+                $name->(\@kept, \%looked, $partial);
             };
+            my ($id) = ($showsOnly[$i]{uri} // '') =~ /^spotify:show:(.+)\z/;
             unless ($id && $class->idToHex($id)) {
-                $finish->(undef);
+                $known->(undef);
                 next;
             }
-            $class->getShow($accountId, $id, sub { $finish->($_[0]) });
+            if (my $cached = $cache->get("spoton_pf_showkind_$id")) {
+                $known->($cached);
+                next;
+            }
+            $class->getShow($accountId, $id, sub {
+                my ($show, $err) = @_;
+                $looked{$id} = $show;
+                unless ($show || ($err && ($err->{error} // '') eq 'not_found')) {
+                    # the rate limit keeps its own message in the menu
+                    $unread = ($err && ($err->{pf_error} // '') eq 'rate_limited')
+                        ? { error => 'rate_limited' } : ($unread || $err || { error => 'pathfinder_unavailable' });
+                }
+                $known->($show ? $show->{kind} : undef);
+            });
         }
     }, $params->{_noCache});
 }

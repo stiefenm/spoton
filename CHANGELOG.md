@@ -5,6 +5,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [4.2.1-beta.6] - 2027-01-01
+
+**Installing this beta.** This is the sixth beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta6 as an update over 4.2.1beta5. Restart LMS after the update. Each entry below says which backend it is for.
+
+### Added
+- **Audiobooks in the SpotOn menus (both backends).** "New Search" has an "Audiobooks" section, and Library has its own "Audiobooks" entry for your saved books; "My Podcasts" no longer lists books. A book opens its chapter list. Chapters your account cannot play stay listed with "(not available)" and show a message instead of starting. While a chapter plays, its info menu offers "SpotOn: Go to Audiobook".
+- **librespot: podcast episodes that Spotify does not host itself (for example Radio France) now play from the SpotOn menus.** SpotOn hands the publisher's audio file to LMS, which streams, seeks and skips it with its own means; the playlist entry keeps the Spotify title, cover and length. Starting such an episode from the Spotify app (Connect) does not work yet. ([#239](https://github.com/stiefenm/spoton/issues/239))
+
+### Fixed
+- **Soloist: after each start of a player's Soloist daemon (an LMS restart, or switching the backend to librespot and back), Spotify delivered OGG 160 instead of the quality set in SpotOn until SpotOn noticed it after three titles.** SpotOn now writes the quality setting once on every daemon start; a quality chosen for this player in the Spotify app is replaced by SpotOn's setting at the next daemon start. ([#254](https://github.com/stiefenm/spoton/issues/254))
+
 ## [4.2.1-beta.5] - 2026-12-28
 
 **Installing this beta.** This is the fifth beta of SpotOn 4.2.1. It comes through the beta repository URL `https://stiefenm.github.io/spoton/beta/repo.xml`; if you removed it, add it again under **Settings > Plugins > Additional Repositories** and save. The Plugins page then offers SpotOn 4.2.1beta5 as an update over 4.2.1beta4. Restart LMS after the update. Each entry below says which backend it is for.

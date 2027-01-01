@@ -815,7 +815,8 @@ subtest '79-68 T3 item-bridge' => sub {
     # a: the item serves the display, no request (episode and chapter use the same path)
     $role = Test::Role7968->new($mkitem->());
     my $m = $go->();
-    is(scalar(@ep_calls), 0, '79-68 T3 item-bridge a: the item serves the display - no getEpisode call');
+    # 99-03 (D-08): one getEpisode backfill for showId follows; the display below is still the item's, not its answer
+    is_deeply(\@ep_calls, [ $EP ], '79-68 T3 item-bridge a: the item serves the display - the one getEpisode is the 99-03 backfill');
     is($m && $m->{title}, 'Vier Engel', '79-68 T3 item-bridge a: title = the item name');
     is($m && $m->{artist}, 'Der Show', '79-68 T3 item-bridge a: artist = the show');
     is($m && $m->{album}, 'Der Show', '79-68 T3 item-bridge a: album = the show');

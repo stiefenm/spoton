@@ -1,0 +1,227 @@
+{
+  "_trim": {
+    "description": "cut to 120 characters (4 cut)",
+    "dropped_keys_at_any_depth": [
+      "accessInfo",
+      "preReleaseEndDateTime",
+      "topics",
+      "visualIdentity"
+    ],
+    "items": "items 10 -> 4 (totalCount 264 kept)",
+    "sections": "only data.searchV2.audiobooks kept",
+    "source": "85-04 sd1 searchDesktop 2026-10-16"
+  },
+  "data": {
+    "searchV2": {
+      "audiobooks": {
+        "items": [
+          {
+            "__typename": "AudiobookResponseWrapper",
+            "data": {
+              "__typename": "Audiobook",
+              "audiobookDuration": {
+                "totalMilliseconds": 61546148
+              },
+              "authorsV2": [
+                {
+                  "name": "Miles Davis",
+                  "uri": "spotify:author:7JQoHadvubPONgzGKGHRII"
+                }
+              ],
+              "coverArt": {
+                "extractedColors": {
+                  "colorDark": {
+                    "hex": "#535353",
+                    "isFallback": true
+                  }
+                },
+                "sources": [
+                  {
+                    "height": 64,
+                    "url": "https://i.scdn.co/image/ab6766630000703b8ffc0fced8dc0291c34d7fba",
+                    "width": 64
+                  },
+                  {
+                    "height": 300,
+                    "url": "https://i.scdn.co/image/ab6766630000db5b8ffc0fced8dc0291c34d7fba",
+                    "width": 300
+                  },
+                  {
+                    "height": 640,
+                    "url": "https://i.scdn.co/image/ab676663000022a88ffc0fced8dc0291c34d7fba",
+                    "width": 640
+                  }
+                ]
+              },
+              "description": "Author(s): Miles Davis\nNarrator(s): Dion Graham, Cary Hite\n\nA special centennial edition of Miles Davis’s classic memoir",
+              "isPreRelease": false,
+              "mediaType": "AUDIO",
+              "name": "Miles",
+              "publishDate": {
+                "isoString": "2026-05-26T00:00:00Z",
+                "precision": "MINUTE"
+              },
+              "uri": "spotify:show:6b97c5DkcWC0AULVWzJOIK"
+            }
+          },
+          {
+            "__typename": "AudiobookResponseWrapper",
+            "data": {
+              "__typename": "Audiobook",
+              "audiobookDuration": {
+                "totalMilliseconds": 464309
+              },
+              "authorsV2": [
+                {
+                  "name": "David Williams",
+                  "uri": "spotify:author:5Grft5Aof8NGGxdr8xHAlD"
+                }
+              ],
+              "coverArt": {
+                "extractedColors": {
+                  "colorDark": {
+                    "hex": "#885850",
+                    "isFallback": false
+                  }
+                },
+                "sources": [
+                  {
+                    "height": 64,
+                    "url": "https://i.scdn.co/image/ab6766630000703bb4ed0578377196d0e5bd5a6a",
+                    "width": 64
+                  },
+                  {
+                    "height": 300,
+                    "url": "https://i.scdn.co/image/ab6766630000db5bb4ed0578377196d0e5bd5a6a",
+                    "width": 300
+                  },
+                  {
+                    "height": 640,
+                    "url": "https://i.scdn.co/image/ab676663000022a8b4ed0578377196d0e5bd5a6a",
+                    "width": 640
+                  }
+                ]
+              },
+              "description": "Author(s): David Williams\nNarrator(s): David Williams\n\nRediscover Miles Davis' genius as lost recordings resurface, spar",
+              "isPreRelease": false,
+              "mediaType": "AUDIO",
+              "name": "Miles Beyond: The Unfinished Legacy of Miles Davis",
+              "publishDate": {
+                "isoString": "2026-03-25T00:00:00Z",
+                "precision": "MINUTE"
+              },
+              "uri": "spotify:show:3ZsRUf4t9gq6duFfTFPSl0"
+            }
+          },
+          {
+            "__typename": "AudiobookResponseWrapper",
+            "data": {
+              "__typename": "Audiobook",
+              "audiobookDuration": {
+                "totalMilliseconds": 1068439
+              },
+              "authorsV2": [
+                {
+                  "name": "Miles Davis",
+                  "uri": "spotify:author:7JQoHadvubPONgzGKGHRII"
+                }
+              ],
+              "coverArt": {
+                "extractedColors": {
+                  "colorDark": {
+                    "hex": "#008098",
+                    "isFallback": false
+                  }
+                },
+                "sources": [
+                  {
+                    "height": 64,
+                    "url": "https://i.scdn.co/image/ab6766630000703b5b5604250ecb930b93a0ade3",
+                    "width": 64
+                  },
+                  {
+                    "height": 300,
+                    "url": "https://i.scdn.co/image/ab6766630000db5b5b5604250ecb930b93a0ade3",
+                    "width": 300
+                  },
+                  {
+                    "height": 640,
+                    "url": "https://i.scdn.co/image/ab676663000022a85b5604250ecb930b93a0ade3",
+                    "width": 640
+                  }
+                ]
+              },
+              "description": "Author(s): Miles Davis\nNarrator(s): Miles Davis\n\nMiles Dewey Davis III (May 26, 1926 - September 28, 1991) was an Americ",
+              "isPreRelease": false,
+              "mediaType": "AUDIO",
+              "name": "A Classic Interview with Music Icon Miles Davis",
+              "publishDate": {
+                "isoString": "2025-05-12T00:00:00Z",
+                "precision": "MINUTE"
+              },
+              "uri": "spotify:show:5Kp0MT50LQiuAWJmQrhpL8"
+            }
+          },
+          {
+            "__typename": "AudiobookResponseWrapper",
+            "data": {
+              "__typename": "Audiobook",
+              "audiobookDuration": {
+                "totalMilliseconds": 308859
+              },
+              "authorsV2": [
+                {
+                  "name": "5 Minuten",
+                  "uri": "spotify:author:6OeTfqMKpUGt9OZY1bjLQO"
+                },
+                {
+                  "name": "5 Minuten Biografien",
+                  "uri": "spotify:author:0ouVkFlkebflLLoaX1PWDY"
+                },
+                {
+                  "name": "Ralf Erkel",
+                  "uri": "spotify:author:4oX9RJt0cfz7evijXl7Ho7"
+                }
+              ],
+              "coverArt": {
+                "extractedColors": {
+                  "colorDark": {
+                    "hex": "#B00028",
+                    "isFallback": false
+                  }
+                },
+                "sources": [
+                  {
+                    "height": 64,
+                    "url": "https://i.scdn.co/image/ab6766630000703ba3beb08217202ea2c5a56e5f",
+                    "width": 64
+                  },
+                  {
+                    "height": 300,
+                    "url": "https://i.scdn.co/image/ab6766630000db5ba3beb08217202ea2c5a56e5f",
+                    "width": 300
+                  },
+                  {
+                    "height": 640,
+                    "url": "https://i.scdn.co/image/ab676663000022a8a3beb08217202ea2c5a56e5f",
+                    "width": 640
+                  }
+                ]
+              },
+              "description": "Author(s): 5 Minuten, 5 Minuten Biografien, Ralf Erkel\nNarrator(s): Ralf Erkel\n\nMiles Davis, Trompeter und Jazz-Legende:",
+              "isPreRelease": false,
+              "mediaType": "AUDIO",
+              "name": "Miles Davis: Kurzbiografie kompakt: 5 Minuten: Schneller hören – mehr wissen!",
+              "publishDate": {
+                "isoString": "2024-01-04T00:00:00Z",
+                "precision": "MINUTE"
+              },
+              "uri": "spotify:show:4CEHUN170txiDtN5muOdjO"
+            }
+          }
+        ],
+        "totalCount": 264
+      }
+    }
+  }
+}

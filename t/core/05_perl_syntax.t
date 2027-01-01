@@ -275,6 +275,15 @@ sub can      { 1 }
 1;
 END
 
+# Stub: Slim::Player::Protocols::HTTPS (base of ProtocolHandler/External.pm)
+write_stub($stub_dir, 'Slim::Player::Protocols::HTTPS', <<'END');
+package Slim::Player::Protocols::HTTPS;
+sub new      { bless {}, shift }
+sub AUTOLOAD { }
+sub can      { 1 }
+1;
+END
+
 # Stub: Slim::Player::ProtocolHandlers
 write_stub($stub_dir, 'Slim::Player::ProtocolHandlers', <<'END');
 package Slim::Player::ProtocolHandlers;

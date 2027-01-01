@@ -262,6 +262,15 @@ sub can           { 1 }
 1;
 END
 
+# 99-03: Pathfinder.pm (required for the real _mapEpisode) uses it
+write_stub($stub_dir, 'Slim::Networking::SimpleAsyncHTTP', <<'END');
+package Slim::Networking::SimpleAsyncHTTP;
+sub new  { bless {}, shift }
+sub get  { }
+sub post { }
+1;
+END
+
 # Stub: Slim::Player::ProtocolHandlers
 write_stub($stub_dir, 'Slim::Player::ProtocolHandlers', <<'END');
 package Slim::Player::ProtocolHandlers;
@@ -747,6 +756,223 @@ ok( !defined(&Plugins::SpotOn::ProtocolHandler::trackInfoURL),
 }
 
 # ============================================================
+# 99-03 T2 (D-08): 'Zum Buch' in the info menu of a playing chapter. The label follows the show kind; a record
+# built from the Soloist daemon item (no showId, spike 015) gets a lazy link at once and is completed by one
+# debounced getEpisode backfill.
+# ============================================================
+{
+    require JSON::PP;
+    require Plugins::SpotOn::API::Pathfinder;   # the real _mapEpisode gives the getEpisode answer its shape
+    my $fx = do {
+        my $f = "$project_dir/t/fixtures/pathfinder/79-71-podcasts.json";
+        open(my $fh, '<:raw', $f) or BAIL_OUT("cannot read fixture $f: $!");
+        local $/; JSON::PP->new->utf8->decode(<$fh>);
+    };
+    my $mapped = Plugins::SpotOn::API::Pathfinder::_mapEpisode({ data => $fx->{chapter}{data}{episodeUnionV2} });
+    my $BOOK   = '01DbzJA9caChG3VDgVmnFc';
+    my $CH     = $mapped->{id};
+    my $client = MockClient->new('player-9903');
+    my $cache  = Slim::Utils::Cache->new();
+
+    my $key  = sub { return 'spoton_meta_' . md5_hex("spoton://episode:$_[0]") };
+    my $menu = sub { return Plugins::SpotOn::Plugin::trackInfoMenu($client, "spoton://episode:$_[0]", {}, {}) || [] };
+    my $item_named = sub { my ($m, $name) = @_; my ($i) = grep { ($_->{name} // '') eq $name } @$m; return $i };
+    my $labels = sub { return [ grep { /\APLUGIN_SPOTON_(?:BOOK|SHOW)_VIEW\z/ } map { $_->{name} // '' } @{ $_[0] } ] };
+    my $follow_pt = sub { my $i = $item_named->($_[0], 'PLUGIN_SPOTON_MANAGE_FOLLOW'); return $i ? $i->{passthrough}[0] : {} };
+    my $seed = sub {
+        my ($id, %extra) = @_;
+        $cache->set($key->($id), { title => 'Track 1', artist => 'Ein Hoerbuch', showName => 'Ein Hoerbuch', duration => 17, %extra });
+        return $id;
+    };
+    $cache->remove("spoton_pf_showkind_$BOOK");
+
+    my $m = $menu->($seed->('ch9903a', showId => $BOOK, showKind => 'audiobook'));
+    my $link = $item_named->($m, 'PLUGIN_SPOTON_BOOK_VIEW') || {};
+    is_deeply([ $labels->($m), (($link->{url} // '') eq \&Plugins::SpotOn::Plugin::_showFeed ? 'showFeed' : 'other'), $link->{passthrough}[0]{showId} ],
+        [ [ 'PLUGIN_SPOTON_BOOK_VIEW' ], 'showFeed', $BOOK ],
+        '99-03 T2 menu: a chapter of kind audiobook has "Zum Buch" to its chapter list and no show link');
+    is_deeply($follow_pt->($m), { showUri => "spotify:show:$BOOK", accountId => 'test-account-id' },
+        '99-04 A1-IN-2: the follow item of a chapter passes only what SpotOnManageFollow reads');
+
+    $cache->set("spoton_pf_showkind_$BOOK", 'audiobook', 3600);
+    is_deeply($labels->($menu->($seed->('ch9903b', showId => $BOOK))), [ 'PLUGIN_SPOTON_BOOK_VIEW' ],
+        '99-03 T2 menu: without showKind in the record the show kind cache decides');
+
+    $m = $menu->($seed->('ch9903c', showId => $BOOK, showKind => 'podcast'));
+    is_deeply($labels->($m), [ 'PLUGIN_SPOTON_SHOW_VIEW' ],
+        '99-03 T2 menu: a record of kind podcast keeps the show link, whatever the cache says');
+    $cache->remove("spoton_pf_showkind_$BOOK");
+
+    $m = $menu->($seed->('ch9903d', showId => $BOOK));
+    is_deeply($labels->($m), [ 'PLUGIN_SPOTON_SHOW_VIEW' ],
+        '99-03 T2 menu: with no kind anywhere the podcast wording stays');
+
+    $m = $menu->($seed->('ch9903e'));
+    my $lazy = $item_named->($m, 'PLUGIN_SPOTON_SHOW_VIEW') || {};
+    is_deeply([ (($lazy->{url} // '') eq \&Plugins::SpotOn::Plugin::_episodeInfoFeed ? 'lazy' : 'none'), $lazy->{passthrough} ],
+        [ 'lazy', [ { episodeId => 'ch9903e', episodeUri => 'spotify:episode:ch9903e', line2 => 'Ein Hoerbuch' } ] ],
+        '99-03 T2 cold: a record without showId offers the lazy link instead of nothing');
+
+    # ---- the daemon item and its backfill ----
+    my $daemon_item = sub {
+        my ($id) = @_;
+        return { uri => "spotify:episode:$id", name => 'Daemon Title', artists => [], duration_ms => 17159,
+            album => { name => 'Daemon Parent', images => [ { url => 'https://i.scdn.co/daemon.jpg', width => 640 } ] } };
+    };
+    my ($current, @ep_calls, @held);
+    no warnings qw(redefine once);
+    local *Plugins::SpotOn::Unified::DaemonManager::StubBackend::query = sub { return $_[1] eq 'currentItem' ? $current : undef };
+    local *Plugins::SpotOn::API::SpClient::getEpisode = sub { my (undef, $acct, $id, $cb) = @_; push @ep_calls, [ $acct, $id ]; push @held, $cb; return };
+    local $INC{'Slim/Control/Request.pm'} = $INC{'Slim/Control/Request.pm'} // 'stub-9903';
+    local *Slim::Control::Request::notifyFromArray = sub { return };
+    my $from_item = sub {
+        my ($id) = @_;
+        $current = $daemon_item->($id);
+        return Plugins::SpotOn::ProtocolHandler::_episodeFromRoleItem($client, "spoton://episode:$id", "spoton://episode:$id", $id);
+    };
+
+    $cache->remove($key->($CH));
+    my @served = ($from_item->($CH), $from_item->($CH));
+    is_deeply([ \@served, \@ep_calls ], [ [ 1, 1 ], [ [ 'test-account-id', $CH ] ] ],
+        '99-03 T2 backfill: the daemon item serves the display twice and asks getEpisode once within 60 s');
+
+    $held[0]->($mapped) if $held[0];
+    my $rec = $cache->get($key->($CH)) || {};
+    is_deeply([ @$rec{qw(showId showName showKind title cover)} ],
+        [ $BOOK, $mapped->{show}{name}, 'audiobook', 'Daemon Title', 'https://i.scdn.co/daemon.jpg' ],
+        '99-03 T2 backfill: showId, showName and showKind are merged, title and cover stay the daemon\'s');
+    is_deeply($labels->($menu->($CH)), [ 'PLUGIN_SPOTON_BOOK_VIEW' ],
+        '99-03 T2 backfill: after it the info menu offers "Zum Buch"');
+
+    # 99-04 (A2-IN-1): in the plugin only a record of an older format gets here with a showId, a current one is
+    # never refetched. The cell calls the writer directly and pins that the known showId is kept and not asked.
+    %Plugins::SpotOn::ProtocolHandler::_episodeBackfillAt = ();   # 99-04: the known showId alone holds it back
+    $from_item->($CH);
+    $rec = $cache->get($key->($CH)) || {};
+    is_deeply([ @$rec{qw(showId showKind)}, scalar @ep_calls ], [ $BOOK, 'audiobook', 1 ],
+        '99-03 T2 backfill: a later daemon item keeps showId and showKind and sends no request');
+
+    my $ERR = 'ch9903err0000000000000';
+    $from_item->($ERR);
+    my $before = { %{ $cache->get($key->($ERR)) || {} } };
+    my $lived = eval { $held[-1]->(undef, { error => 'pathfinder_unavailable' }); 1 };
+    is_deeply([ $lived, $cache->get($key->($ERR)), scalar @ep_calls ], [ 1, $before, 2 ],
+        '99-03 T2 backfill: an error writes nothing and does not die');
+
+    # ---- 99-04 A2-WR-2, A3-WR-6: a failed backfill is tried again, a bounded number of times ----
+    {
+        local @Slim::Utils::Timers::queue;
+        my $run = sub {
+            my @q = splice @Slim::Utils::Timers::queue;
+            for my $t (@q) { my ($obj, undef, $cb, @args) = @$t; $cb->($obj, @args) }
+            return;
+        };
+        my $transient = { error => 'pathfinder_unavailable' };
+        my $start = sub {
+            my ($id) = @_;
+            @Slim::Utils::Timers::queue = ();
+            @ep_calls = @held = ();
+            delete $Plugins::SpotOn::ProtocolHandler::_episodeBackfillAt{$id};
+            $cache->remove($key->($id));
+            $from_item->($id);
+            return;
+        };
+
+        $start->('ch9904retry00000000000');
+        $held[-1]->(undef, $transient);
+        my @wait = map { $_->[1] - time() } @Slim::Utils::Timers::queue;
+        $run->();
+        $held[-1]->($mapped);
+        is_deeply([ scalar @ep_calls, ($cache->get($key->('ch9904retry00000000000')) || {})->{showId},
+                (grep { $_ >= 59 } @wait) ? 'a minute later' : 'none' ],
+            [ 2, $BOOK, 'a minute later' ],
+            '99-04 A2-WR-2: a failed getEpisode is asked again after a minute and then gives "Zum Buch"');
+
+        $start->('ch9904bound00000000000');
+        for (1 .. 5) { $held[-1]->(undef, $transient) if @held == @ep_calls; $run->() }
+        is(scalar @ep_calls, 3, '99-04 A2-WR-2: three tries, then no more');
+
+        $start->('ch9904gone000000000000');
+        $held[-1]->(undef, { error => 'not_found', code => 404 });
+        $run->();
+        is(scalar @ep_calls, 1, '99-04 A2-WR-2: an episode Spotify no longer has is not asked again');
+
+        # 99-04 RR1-IN-3: the retry looks before it asks, and only asks again where asking can help
+        $start->('ch9904done000000000000');
+        $held[-1]->(undef, $transient);
+        my $done = $cache->get($key->('ch9904done000000000000'));
+        $cache->set($key->('ch9904done000000000000'), { %$done, showId => $BOOK });
+        $run->();
+        is(scalar @ep_calls, 1, '99-04 RR1-IN-3: a retry for a record that has its showId by then sends nothing');
+
+        for my $code (qw(no_credentials invalid_id)) {
+            $start->('ch9904dead000000000000');
+            $held[-1]->(undef, { error => $code });
+            $run->();
+            is(scalar @ep_calls, 1, "99-04 RR1-IN-3: after $code nothing is asked again");
+        }
+
+        for my $case ([ 59, 0 ], [ 61, 1 ]) {
+            my ($age, $want) = @$case;
+            $start->('ch9904age0000000000000');
+            @ep_calls = ();
+            $Plugins::SpotOn::ProtocolHandler::_episodeBackfillAt{'ch9904age0000000000000'} = time() - $age;
+            $cache->remove($key->('ch9904age0000000000000'));
+            $from_item->('ch9904age0000000000000');
+            is(scalar @ep_calls, $want,
+                "99-04 A3-WR-6: a backfill $age s ago " . ($want ? 'allows' : 'still blocks') . ' the next one');
+        }
+    }
+
+    # ---- 99-04 RR1-WR-1: the info menu completes a record the retries left without showId ----
+    {
+        my $ID    = 'ch9904heal00000000000';
+        my $names = sub { return [ map { $_->{name} // '' } @{ $_[0] } ] };
+        $seed->($ID);
+        delete $Plugins::SpotOn::ProtocolHandler::_episodeBackfillAt{$ID};
+        @ep_calls = @held = ();
+        my $open  = $names->($menu->($ID));
+        my @asked = map { $_->[1] } @ep_calls;
+        $menu->($ID);
+        is_deeply([ \@asked, scalar @ep_calls ], [ [ $ID ], 1 ],
+            '99-04 RR1-WR-1: the info menu of a record without showId asks getEpisode, once within 60 s');
+
+        $held[0]->($mapped) if $held[0];
+        my $rec = $cache->get($key->($ID)) || {};
+        is_deeply([ $rec->{showId}, $names->($menu->($ID)), scalar @ep_calls ], [ $BOOK, $open, 1 ],
+            '99-04 RR1-WR-1: the record is completed, the menu a user is clicking in keeps its rows');
+
+        $cache->set($key->($ID), { %$rec, showFrom => time() - 1 });
+        is_deeply($labels->($menu->($ID)), [ 'PLUGIN_SPOTON_BOOK_VIEW' ],
+            '99-04 RR1-WR-1: later the info menu offers "Zum Buch"');
+
+        my $NONE = 'ch9904none00000000000';
+        $cache->remove($key->($NONE));
+        @ep_calls = @held = ();
+        $menu->($NONE);
+        is(scalar @ep_calls, 0, '99-04 RR1-WR-1: without a record nothing is asked');
+    }
+
+    # ---- the other episode writers carry the kind ----
+    my $EX = 'spoton://episode:ch9903explode';
+    Plugins::SpotOn::ProtocolHandler::_cacheExplodedEpisode($EX, $mapped);
+    is(($cache->get('spoton_meta_' . md5_hex($EX)) || {})->{showKind}, 'audiobook',
+        '99-03 T2 writers: an exploded chapter record carries showKind');
+
+    my $row = Plugins::SpotOn::Plugin::_episodeItem($client, $mapped);
+    is(($cache->get($key->($CH)) || {})->{showKind}, 'audiobook',
+        '99-03 T2 writers: a list row record carries showKind');
+
+    local *Plugins::SpotOn::API::SpClient::getEpisode = sub { $_[3]->($mapped); return };
+    $current = undef;
+    $cache->remove($key->($CH));
+    %Plugins::SpotOn::ProtocolHandler::_pendingRefetch = ();
+    Plugins::SpotOn::ProtocolHandler->_asyncRefetch($client, "spoton://episode:$CH", "spoton://episode:$CH");
+    is(($cache->get($key->($CH)) || {})->{showKind}, 'audiobook',
+        '99-03 T2 writers: a refetched chapter record carries showKind');
+}
+
+# ============================================================
 # 85-08 -- _homeFeed Made For You visibility (decision-D17 pathfinder-login5-plus-
 # rootlist): listed whenever the account has login5-capable credentials, with no
 # WebPlayer read deciding anything. Replaces the Phase 52 sp_dc state gate
@@ -959,7 +1185,7 @@ ok( !defined(&Plugins::SpotOn::ProtocolHandler::trackInfoURL),
     undef $r;
     Plugins::SpotOn::Plugin::_searchFeed($client, sub { $r = shift }, { search => 'jazz' });
     ok( scalar(@Plugins::SpotOn::API::SpClient::search_calls) == 1
-        && $Plugins::SpotOn::API::SpClient::search_calls[0][1]{type} eq 'track,album,artist,playlist',
+        && $Plugins::SpotOn::API::SpClient::search_calls[0][1]{type} eq 'track,album,artist,playlist,audiobook',
         'CTX-SEARCH: the overview issues ONE SpClient->search call with the type list (one request instead of four)' );
     my @names = map { $_->{name} } @{ $r->{items} };
     ok( (grep { $_ eq 'PLUGIN_SPOTON_TOP_RESULT' } @names) && (grep { $_ eq 'PLUGIN_SPOTON_ALBUMS' } @names) && (grep { $_ eq 'PLUGIN_SPOTON_PLAYLISTS' } @names)
@@ -1651,13 +1877,14 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
 #   WR02-3  _playlistFeed: fill, XMLBrowser-style writes, slice -> clean item
 #   WR02-4  _artistAlbumsFeed: the review's fill, single walk, slice
 #   WR02-S  no direct cache assignment or inline slice outside the two helpers;
-#           9 store, 6 keep and 10 slice call sites (quick 261224-gww review
+#           9 store, 7 keep and 11 slice call sites (quick 261224-gww review
 #           WR-02: the three sites of _userPlaylistsFeed and _showFeed keep their list
 #           through _playAllCacheKeep, which stores a complete list only; its own
 #           store call is one of the 9, and a failed listing of _userPlaylistsFeed
 #           drops the older list through it. WR-01: the add-to-playlist picker keeps
 #           the list it showed, two keep sites. IN-03: the slice sites are pinned to their
-#           number too, so a reply built without the slice helper is noticed)
+#           number too, so a reply built without the slice helper is noticed; 99-02:
+#           _savedAudiobooksFeed adds one keep and one slice site)
 # ============================================================
 {
     require Scalar::Util;
@@ -1780,8 +2007,8 @@ my @gone_hints = qw(PLUGIN_SPOTON_MIGRATION_REQUIRED PLUGIN_SPOTON_REAUTH_REQUIR
             $keeps++  if $l =~ /_playAllCacheKeep\(/;
             $slices++ if $l =~ /_playAllCacheSlice\(/;
         }
-        ok(!@direct && !@inline && $stores == 9 && $keeps == 6 && $slices == 10,
-            "WR02-S: Plugin.pm has no direct %_playAllItemCache assignment or inline slice outside the helpers; store calls=$stores (want 9), keep calls=$keeps (want 6), slice calls=$slices (want 10)")
+        ok(!@direct && !@inline && $stores == 9 && $keeps == 7 && $slices == 11,
+            "WR02-S: Plugin.pm has no direct %_playAllItemCache assignment or inline slice outside the helpers; store calls=$stores (want 9), keep calls=$keeps (want 7), slice calls=$slices (want 11)")
             or diag("direct assignments:\n" . join('', @direct) . "inline slices:\n" . join('', @inline));
     }
 }

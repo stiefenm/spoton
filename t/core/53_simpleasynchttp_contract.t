@@ -23,7 +23,13 @@ use File::Find;
 # Two sweeps over the sweep root (Plugins/SpotOn by default,
 # $SPOTON_CONTRACT_SWEEP_DIR to override for the MUST-FAIL dry run):
 #   (1) no `->response` method call anywhere (full-line comments excluded --
-#       a comment documenting the ecb signature is not a defect).
+#       a comment documenting the ecb signature is not a defect). The one
+#       exemption (99.1-06): the redirect resolver of ProtocolHandler.pm works
+#       on Slim::Networking::Async::HTTP, a different class whose `response` IS
+#       an rw accessor. It is exempt only inside the subs listed in
+#       %RESPONSE_EXEMPT, and what makes that true is pinned too: the number of
+#       calls, who calls those subs, which class builds the object, and the
+#       accessor in the installed class file.
 #   (2) every accessor called on a SimpleAsyncHTTP success-callback object --
 #       found in the tree's two real shapes, INLINE multi-line callbacks and
 #       NAMED hand-offs -- must be in the allowed set. Minimum match-count
@@ -54,6 +60,12 @@ use File::Find;
 use constant BASE_PM     => '/usr/share/perl5/Slim/Networking/SimpleHTTP/Base.pm';
 use constant ASYNC_PM    => '/usr/share/perl5/Slim/Networking/SimpleAsyncHTTP.pm';
 use constant ACCESSOR_PM => '/usr/share/perl5/Slim/Utils/Accessor.pm';
+use constant ASYNC_HTTP_PM => '/usr/share/perl5/Slim/Networking/Async/HTTP.pm';
+
+# 99.1-06: path below the sweep root => the subs that hold an Async::HTTP object, and their ->response sites
+my %RESPONSE_EXEMPT = (
+    'ProtocolHandler.pm' => { subs => { _sendResolveRequest => 1, _resolveErrorReason => 1 }, sites => 3 },
+);
 
 my $test_dir    = dirname(abs_path($0));
 my $project_dir = dirname(dirname($test_dir));   # t/<group>/x.t -> repo root
@@ -186,24 +198,58 @@ sub resolve_named_sub_var {
     return { vars => \@vars, body => $body };
 }
 
-# sweep_response_ban(\@files) -- sweep (1): zero non-comment lines calling
-# ->response anywhere under the sweep root.
+# sweep_response_ban(\@files, $root, \%exemption) -- sweep (1): zero non-comment lines calling
+# ->response anywhere under the sweep root, outside the exempted subs.
+# Returns (\@offenders, \%exempted) with the exempted site count per file.
 sub sweep_response_ban {
-    my ($files) = @_;
-    my @offenders;
+    my ($files, $root, $exemption) = @_;
+    my (@offenders, %exempted);
     for my $file (@$files) {
         open(my $fh, '<', $file) or next;
+        (my $rel = $file) =~ s{\A\Q$root\E/}{};
+        my $exempt = $exemption->{$rel};
         my $lineno = 0;
+        my $sub = '';
         while (my $line = <$fh>) {
             $lineno++;
+            if    ($line =~ /^sub\s+(\w+)/) { $sub = $1 }
+            elsif ($line =~ /^\}/)          { $sub = '' }
             next if $line =~ /^\s*#/;    # full-line comment -- excluded
             if ($line =~ /->\s*response\b/) {
-                push @offenders, "$file:$lineno";
+                if ($exempt && $exempt->{subs}{$sub}) {
+                    $exempted{$rel} += () = $line =~ /->\s*response\b/g;   # calls, not lines
+                }
+                else { push @offenders, "$file:$lineno" }
             }
         }
         close($fh);
     }
-    return @offenders;
+    return (\@offenders, \%exempted);
+}
+
+# sweep_exempt_pins(\@files, $root) -- what keeps the exempted objects Async::HTTP ones:
+# every non-comment reference to an exempted sub as "file:sub it stands in", and the bodies of the subs.
+sub sweep_exempt_pins {
+    my ($files, $root) = @_;
+    my (%refs, %body);
+    my @subs = map { keys %{ $_->{subs} } } values %RESPONSE_EXEMPT;
+    for my $file (@$files) {
+        open(my $fh, '<', $file) or next;
+        (my $rel = $file) =~ s{\A\Q$root\E/}{};
+        my $sub = '';
+        while (my $line = <$fh>) {
+            if    ($line =~ /^sub\s+(\w+)/) { $sub = $1 }
+            elsif ($line =~ /^\}/)          { $sub = '' }
+            next if $line =~ /^\s*#/;
+            $body{"$rel:$sub"} .= $line if $RESPONSE_EXEMPT{$rel} && $RESPONSE_EXEMPT{$rel}{subs}{$sub};
+            for my $name (@subs) {
+                next if $line =~ /^sub\s+\Q$name\E\b/;
+                push @{ $refs{$name} }, "$rel:$sub" if $line =~ /\b\Q$name\E\b/;
+            }
+        }
+        close($fh);
+    }
+    return (\%refs, \%body);
 }
 
 # sweep_accessor_shapes(\@files, \%allowed) -- sweep (2): every accessor
@@ -366,10 +412,49 @@ unlike('$http->post($url);', $INLINE_SHAPE_RE,
 my @files = find_pm_files($sweepRoot);
 diag("sweep root: $sweepRoot (" . scalar(@files) . " .pm files)");
 
-my @offenders1 = sweep_response_ban(\@files);
-diag("sweep(1) offender: $_") for @offenders1;
-is(scalar(@offenders1), 0,
+# the exemption belongs to the real tree, where its pins run: an override root gets the blanket ban
+my ($offenders1, $exempted) = sweep_response_ban(\@files, $sweepRoot, $overrideMode ? {} : \%RESPONSE_EXEMPT);
+diag("sweep(1) offender: $_") for @$offenders1;
+is(scalar(@$offenders1), 0,
     "sweep(1): zero '->response' calls (excluding full-line comments) under $sweepRoot");
+
+unless ($overrideMode) {
+    for my $rel (sort keys %RESPONSE_EXEMPT) {
+        is($exempted->{$rel} // 0, $RESPONSE_EXEMPT{$rel}{sites},
+            "sweep(1): $rel holds exactly $RESPONSE_EXEMPT{$rel}{sites} exempted Async::HTTP sites");
+    }
+    my ($refs, $body) = sweep_exempt_pins(\@files, $sweepRoot);
+    is_deeply([ sort @{ $refs->{_resolveErrorReason} || [] } ], [ 'ProtocolHandler.pm:_sendResolveRequest' ],
+        'sweep(1) exemption: _resolveErrorReason gets its object from _sendResolveRequest alone');
+    is_deeply([ sort @{ $refs->{_sendResolveRequest} || [] } ],
+        [ 'ProtocolHandler.pm:_resolvePublisherUrl', 'ProtocolHandler.pm:_sendResolveRequest' ],
+        'sweep(1) exemption: _sendResolveRequest is called by the resolver and by its own 308 hop');
+    like($body->{'ProtocolHandler.pm:_sendResolveRequest'} // '', qr/Slim::Networking::Async::HTTP->new\b/,
+        'sweep(1) exemption: the object is an Async::HTTP one');
+    unlike(join('', values %$body), qr/SimpleAsyncHTTP/, 'sweep(1) exemption: no SimpleAsyncHTTP in the exempted subs');
+    # The exemption is for one object: the Async::HTTP one and the callback argument that carries it.
+    my $all = join('', values %$body);
+    $all =~ s{\s+#[^\n]*}{}g;   # trailing comments carry no code
+    is(scalar(() = $all =~ m{\$http->response\b}g), scalar(() = $all =~ m{->\s*response\b}g),
+        'sweep(1) exemption: every exempted call is on $http');
+    # The bindings as an exact set: a further one, anywhere on a line, is a further object.
+    my @bind = $all =~ m{\b(my\s*\(?[^;=(){}\n]*\$http\b[^;\n]*;?)}g;
+    is_deeply([ sort @bind ], [ sort 'my $http = Slim::Networking::Async::HTTP->new;', 'my ($http, @rest) = @_;',
+                                     'my ($http) = @_;', 'my ($http, $error) = @_;', 'my ($http, $error) = @_;' ],
+        'sweep(1) exemption: $http is bound five times, the new Async::HTTP object and its four callback arguments');
+    is(scalar(() = $all =~ m{(?<!my )(?<!my \()\$http\b(?:\s*,[^;=()\n]*)?\)?\s*(?:\|\||//|&&)?=(?![=~>])}g), 0,
+        'sweep(1) exemption: $http is not assigned again');
+    is_deeply([ $all =~ m{(\S+)->send_request\(}g ], [ '$http' ],
+        'sweep(1) exemption: the callbacks are handed to that object alone');
+    like($all, qr{\b_resolveErrorReason\(\$http, \$error\)}, 'sweep(1) exemption: the helper gets that object');
+}
+if (-f ASYNC_HTTP_PM) {
+    like(read_file(ASYNC_HTTP_PM), qr/mk_accessor\s*\(\s*rw\s*=>\s*qw\([^)]*\bresponse\b/s,
+        'sweep(1) exemption: response is an accessor of the installed Async::HTTP');
+}
+else {
+    diag('sweep(1) exemption: no installed Async::HTTP, its response accessor is not checked');
+}
 
 my $result = sweep_accessor_shapes(\@files, \%allowed, $sweepRoot);
 diag("site: $_") for @{ $result->{site_diag} };

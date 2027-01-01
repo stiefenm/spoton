@@ -7,14 +7,19 @@ package Plugins::SpotOn::Soloist::Quality;
 # server-to-client push (that direction is never sent from here, see the
 # module header note below).
 #
-# D-12: the app can change this server-side value at any time. SpotOn only
-# writes (a) when the LMS setting is actually changed and (b) once after the
-# first CONFIRMED pairing AND login of a device (quick 261112-ca5, reworked by
-# R1): the logged_in 0 -> 1 flank writes the wished level once and
-# UNCONDITIONALLY -- also when the server already reads it, because the daemon
-# takes the level only from the server push such a write triggers -- and
-# soloistQualityVerifiedPaired (carrying the device id) closes it. Never
-# again, so this module never fights the app. D-13: the default is Automatic
+# D-12: the app can change this server-side value at any time. SpotOn writes
+# (a) when the LMS setting is actually changed and (b) once per Soloist daemon
+# start (quick 261112-ca5, reworked by R1; per start since GH #254):
+# onDaemonReady re-opens the reconcile (Pending), the logged_in 0 -> 1 flank
+# writes the wished level once and UNCONDITIONALLY -- also when the server
+# already reads it, because the daemon takes the level only from the server
+# push such a write triggers -- and soloistQualityVerifiedPaired (carrying the
+# device id) with Pending 0 closes it until the next daemon start. A freshly
+# started daemon plays the base level until a write's push reaches it, also
+# when it was verified before (GH #254). This replaces a level chosen in the
+# Spotify app once per daemon start (accepted by the user 2026-12-30); inside
+# a daemon start this module does not fight the app (onDeliveredMismatch,
+# outcome app_choice). D-13: the default is Automatic
 # (level 0). D-14: a write is verified with a one-second read-back; a
 # "rejected" answer (grpc-status != 0, an HTTP error code, or a read-back that
 # differs from what was written) shows a notice and, ONLY on a settings change
@@ -108,6 +113,7 @@ my $RECONCILE_BUSY_MAC;
 my $RECONCILE_GEN = 0;
 my %HANDLED;    # 98-06: mac => 1 once the delivered-format net acted in this daemon start
 my %GEN;        # 98-06: mac => daemon start counter (a read-back from an older start is stale)
+my %NET_OPEN;   # GH #254: mac => daemon start counter whose flank write failed for good
 
 # ============================================================
 # Pure helpers
@@ -577,25 +583,31 @@ sub _loggedInNow {
     return $ok ? 1 : 0;
 }
 
-# _markVerified($class, $mac, $level) -- the server holds the wanted level.
+# _markVerified($class, $mac, $level, $gen) -- the server holds the wanted level.
 # Only when the device is confirmed paired at this moment AND its own daemon is
-# logged in (the push reached it) the reconcile is closed (VerifiedPaired);
-# otherwise it is just noted (Pending) and the next logged_in flank writes
-# again (BL-01: the read-back says nothing about the daemon).
+# logged in (the push reached it) AND no new daemon start happened since the
+# write was sent ($gen, the %GEN value at send time; GH #254: the push went to
+# the old daemon otherwise) the reconcile is closed (VerifiedPaired); otherwise
+# it is noted (Pending); if the start moved, the run callback in _reconcileOne
+# attempts again (99.1-06 A2-WR-1), else the next logged_in flank writes again
+# (BL-01: the read-back says nothing about the daemon). $gen is required; a call
+# without it never closes the reconcile (99.1-06 A2-IN-4).
 sub _markVerified {
-    my ($class, $mac, $level) = @_;
+    my ($class, $mac, $level, $gen) = @_;
     $class->_storeEffectiveCache($mac, $level);
     $class->clearNotice($mac);
     $class->_markInitialised($mac);
 
     my $client = Slim::Player::Client::getClient($mac) or return;
-    if (($class->_pairedNow($mac) // 0) == 1 && $class->_loggedInNow($mac)) {
+    my $sameStart = defined $gen && ($GEN{$mac} // 0) == $gen;
+    if ($sameStart && ($class->_pairedNow($mac) // 0) == 1 && $class->_loggedInNow($mac)) {
         # WR-07: the server value lives per DEVICE ID, so the flag carries it --
         # a new .device_id is a new device and is reconciled again.
         $prefs->client($client)->set('soloistQualityVerifiedPaired', $class->deviceIdForMac($mac) || 1);
         $prefs->client($client)->set('soloistQualityPending', 0);
         $prefs->client($client)->set('soloistQualityRejectCount', 0);
         $class->_cancelUnreachableRetry($mac);
+        delete $NET_OPEN{$mac};
     }
     else {
         $prefs->client($client)->set('soloistQualityPending', 1);
@@ -675,6 +687,7 @@ sub _handleUnreachable {
 sub _writeAndVerify {
     my ($class, $mac, $level, $scope, $cb, $opts) = @_;
 
+    my $gen = $GEN{$mac} // 0;    # GH #254: the daemon start this write goes to
     $class->write($mac, $level, sub {
         my ($ok, $err) = @_;
 
@@ -707,7 +720,7 @@ sub _writeAndVerify {
                 my ($readLevel, $readErr) = @_;
 
                 if (defined $readLevel && $readLevel == $level) {
-                    $class->_markVerified($mac, $readLevel);
+                    $class->_markVerified($mac, $readLevel, $gen);
                     $cb->(1) if $cb;
                     return;
                 }
@@ -752,6 +765,10 @@ sub applyChange {
         my $mac    = $client->id;
         return unless $class->deviceIdForMac($mac);    # first-start hook will write once it exists
         $prefs->client($client)->set('soloistQualityRejectCount', 0);
+        # 99.1-06 A2-IN-2: a settings change is a new occasion; while it is
+        # pending the delivered-format net stays neutral (a verified write closes
+        # it as before).
+        delete $NET_OPEN{$mac};
         $class->_writeAndVerify($mac, $level, { kind => 'client', client => $client });
         return;
     }
@@ -767,6 +784,7 @@ sub applyChange {
         next unless $class->deviceIdForMac($mac);          # first-start hook will write once it exists
 
         $prefs->client($c)->set('soloistQualityRejectCount', 0);
+        delete $NET_OPEN{$mac};
         push @macs, $mac;
     }
 
@@ -803,9 +821,10 @@ sub _applyGlobalSerial {
 
 # _needsReconcile($class, $client) -- does this player still need the
 # reconcile write? Not once it is verified paired FOR ITS CURRENT DEVICE ID and
-# nothing is pending (D-12: never fight the app; a flag without the current id,
-# e.g. the 1 an interim build stored, counts as open); not once the rejection
-# cap is reached.
+# nothing is pending (a flag without the current id, e.g. the 1 an interim build
+# stored, counts as open); not once the rejection cap is reached. Since GH #254
+# onDaemonReady sets Pending at every daemon start, so the first condition only
+# closes repeated flanks inside one daemon start.
 sub _needsReconcile {
     my ($class, $client) = @_;
 
@@ -907,7 +926,8 @@ sub onDeliveredMismatch {
 # SoloistDaemon's on_found. R1 (quick 261112-ca5 rework): the daemon is not
 # logged in at this point, so this occasion posts NOTHING -- a write before the
 # login never reaches the daemon (it takes the level only from the server push
-# a write on a paired, logged-in device triggers). It only notes an open player
+# a write on a paired, logged-in device triggers). It re-opens the reconcile on
+# every daemon start (GH #254), also for a player verified before, by noting it
 # as Pending; the logged_in flank (onLoginFlank) does the work.
 sub onDaemonReady {
     my ($class, $mac) = @_;
@@ -926,16 +946,15 @@ sub onDaemonReady {
     } or $log->warn("Soloist::Quality: FormatGuard reset failed: " . ($@ // 'unknown'));
 
     my $client = Slim::Player::Client::getClient($mac) or return;
-    return unless $class->_needsReconcile($client);
-
     $prefs->client($client)->set('soloistQualityPending', 1);
 }
 
 # onLoginFlank($class, $mac) -- the one occasion that writes: the daemon's
 # logged_in went 0 -> 1 (SoloistWS), right after a pairing or on a start of an
-# already paired daemon. The pairing folder may lag behind the flank, so wait
-# LOGIN_SETTLE_S, and a result "still unpaired" is retried up to LOGIN_RETRY_MAX
-# times, LOGIN_RETRY_S apart (no permanent timer).
+# already paired daemon. It writes once per daemon start (GH #254): the verified
+# write closes later flanks of the same start. The pairing folder may lag behind
+# the flank, so wait LOGIN_SETTLE_S, and a result "still unpaired" is retried up
+# to LOGIN_RETRY_MAX times, LOGIN_RETRY_S apart (no permanent timer).
 sub onLoginFlank {
     my ($class, $mac) = @_;
 
@@ -946,9 +965,19 @@ sub onLoginFlank {
 
     $FLANK_RETRIES{$mac} = LOGIN_RETRY_MAX;
     $class->_cancelUnreachableRetry($mac);    # a new flank is a new occasion with a fresh budget
+    delete $NET_OPEN{$mac};
     Slim::Utils::Timers::setTimer($class, Time::HiRes::time() + LOGIN_SETTLE_S, sub {
         $class->_attemptReconcile($mac);
     });
+}
+
+# netOpen($class, $mac) -- GH #254: the flank write of this daemon start failed
+# and no retry is left. Pending stays set (the next flank writes again), but
+# FormatGuard judges titles again, so its read-back/rewrite can still rescue the
+# player in this start.
+sub netOpen {
+    my ($class, $mac) = @_;
+    return (defined $NET_OPEN{$mac} && $NET_OPEN{$mac} == ($GEN{$mac} // 0)) ? 1 : 0;
 }
 
 # 96.4 CROSSFADE_BEGIN
@@ -1182,7 +1211,8 @@ sub _attemptReconcile {
 # ended "unreachable" (and only that: a rejection is the cap's business, a missing
 # token or device id is not transient) gets at most UNREACHABLE_RETRY_S attempts,
 # one one-shot timer at a time. _attemptReconcile re-checks player, backend, need
-# and login, so a retry that no longer applies simply ends.
+# and login, so a retry that no longer applies simply ends. True when a retry
+# was queued.
 sub _scheduleUnreachableRetry {
     my ($class, $mac, $err) = @_;
 
@@ -1205,6 +1235,7 @@ sub _scheduleUnreachableRetry {
     };
     $UNREACH_TIMER{$mac} = $cb;
     Slim::Utils::Timers::setTimer($class, Time::HiRes::time() + $delay, $cb);
+    return 1;    # a retry is queued
 }
 
 sub _killUnreachableTimer {
@@ -1295,6 +1326,7 @@ sub _resetReconcileQueue {
     %FLANK_RETRIES        = ();
     %UNREACH_TRIES        = ();
     %UNREACH_TIMER        = ();
+    %NET_OPEN             = ();
     $RECONCILE_BUSY_SINCE = 0;
     $RECONCILE_BUSY_MAC   = undef;
     $RECONCILE_GEN++;    # a callback of the forgotten run is stale from now on
@@ -1310,11 +1342,12 @@ sub _logReconcile {
 }
 
 # _reconcileOne($class, $mac, $done) -- R1: no read first. Only a device that
-# is confirmed paired (called from the logged_in flank, so the login is given)
-# gets the wished level written ONCE UNCONDITIONALLY, also when the server
-# already reads it (the daemon takes the level only from the push such a write
-# triggers), read-back verified by _writeAndVerify. An unconfirmed pairing
-# posts nothing, only Pending. A write that ends "unreachable" is retried, bounded
+# is confirmed paired and whose own daemon is logged in (re-checked here at
+# dequeue, because a queue wait can outlast a daemon restart) gets the wished
+# level written ONCE UNCONDITIONALLY, also when the server already reads it (the
+# daemon takes the level only from the push such a write triggers), read-back
+# verified by _writeAndVerify. An unconfirmed pairing posts nothing, only
+# Pending. A write that ends "unreachable" is retried, bounded
 # (_scheduleUnreachableRetry). $done runs exactly once per branch.
 sub _reconcileOne {
     my ($class, $mac, $done) = @_;
@@ -1352,6 +1385,16 @@ sub _reconcileOne {
         return;
     }
 
+    # 99.1-06 A2-IN-1: a queue wait can outlast a daemon restart; a write now
+    # would reach nobody, and the new daemon's own flank writes.
+    unless ($class->_loggedInNow($mac)) {
+        $class->_logReconcile($mac, undef, $paired, 'skipped_no_login');
+        delete $FLANK_RETRIES{$mac};
+        $class->_cancelUnreachableRetry($mac);    # no budget is inherited by a later run
+        $done->();
+        return;
+    }
+
     # The wish is formed here, immediately before the write (WR-02): nothing
     # asynchronous sits between this line and the write call.
     my $wanted       = $class->effectiveLevelForClient($client);
@@ -1362,10 +1405,22 @@ sub _reconcileOne {
 
     $class->_logReconcile($mac, $wanted, $paired, 'write');
     delete $FLANK_RETRIES{$mac};
+    my $gen = $GEN{$mac} // 0;
     $class->_writeAndVerify($mac, $wanted, $scope, sub {
         my ($ok, $err) = @_;
         $done->();    # first: the queue dedupe would swallow the retry otherwise
-        $class->_scheduleUnreachableRetry($mac, $err) unless $ok;
+        if (($GEN{$mac} // 0) != $gen) {
+            # 99.1-06 A2-WR-1: the write went to an older daemon start, and the
+            # flank of the new start may have been swallowed by the dedupe while
+            # this run was in flight. _attemptReconcile re-checks player, backend,
+            # need and login, so a new daemon that is not logged in yet is left to
+            # its own flank. At most one extra write per overtaken run.
+            $class->_attemptReconcile($mac);
+            return;
+        }
+        return if $ok;
+        # GH #254: no retry left -- the delivered-format net may judge this start again
+        $NET_OPEN{$mac} = $gen unless $class->_scheduleUnreachableRetry($mac, $err);
     }, { reconcile => 1 });
 }
 

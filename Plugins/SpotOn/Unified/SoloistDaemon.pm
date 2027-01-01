@@ -1323,9 +1323,9 @@ sub _pollWsPort {
 			# device triggers); it only notes an open player as Pending. The write
 			# itself comes from the WS login flank (SoloistWS auth_state logged_in
 			# 0 -> 1, once per daemon start and right after a pairing), once and
-			# unconditionally, for a confirmed pairing only. A verified paired
-			# player costs no request on any later start (D-12: never fight the
-			# app).
+			# unconditionally, for a confirmed pairing only. Since GH #254 every
+			# daemon start re-opens the reconcile, so the flank writes once per
+			# start (user decision 2026-12-30).
 			eval {
 				require Plugins::SpotOn::Soloist::Quality;
 				Plugins::SpotOn::Soloist::Quality->onDaemonReady($self->mac);
